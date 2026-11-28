@@ -34,6 +34,12 @@ pub(crate) fn heading(line:&str)->Option<(usize,&str)>{
     let c=rx!(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$").captures(line)?;
     Some((c.get(1)?.as_str().len(),c.get(2)?.as_str()))
 }
+pub(crate) fn direct_subheading(parent:&str,child:&str)->bool{
+    match (heading(parent),heading(child)){
+        (Some((p,_)),Some((c,_)))=>(2..=5).contains(&p)&&c==p+1,
+        _=>false,
+    }
+}
 pub(crate) fn entry(line:&str)->Option<(&str,usize)>{
     let c=rx!(r"^ {0,3}([1-9][0-9]*)\.[ \t]+").captures(line)?;
     Some((c.get(1)?.as_str(),c.get(0)?.end()))

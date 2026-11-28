@@ -12,6 +12,7 @@ pub struct Inventory{
     pub resources:Vec<(String,usize,&'static str)>,pub targets:Vec<(&'static str,String,usize)>,
     pub headings:HashMap<String,usize>,pub events:BTreeMap<usize,Vec<(&'static str,usize)>>,
     pub grid_findings:Vec<grid::GridFinding>,
+    pub rich_tables:Vec<(usize,Value)>,
 }
 impl Inventory{
     fn event(&mut self,kind:&'static str,start:usize,end:usize){self.events.entry(end).or_default().push((kind,start));}
@@ -104,6 +105,7 @@ pub fn inspect(text:&str)->Result<Inventory>{
                 }
             }
             if let Some(anchor)=visible.get(idx+1).and_then(|s|validate::whole_anchor(s)){inv.dimensions.insert(anchor.into(),json!(sizes));}
+            inv.rich_tables.push((opening+1,data));
             continue;
         }
         if let Some((mark,width,"rich-table"))=validate::fence(table_line){inv.count("tables");fence=Some((mark,width,idx));continue;}

@@ -450,7 +450,12 @@ fn extract_fig_id(caption:&str)->Option<String>{
                 }));
             }
         }
-        if d.garbled{
+        if d.garbled && is_matrix_delimiter_fragment(&d.text){
+            visual_required=true;
+            visual_reason=Some("matrix_delimiter_fragment");
+            visual_regions.push(json!({"page":page,"block_id":id,"kind":"matrix_delimiter_fragment","bbox":d.bbox,
+                "reason":"Check the complete formula on the source page; isolated extensible parentheses cannot establish matrix structure.","visual_required":true}));
+        }else if d.garbled{
             visual_required=true;
             visual_reason=Some("garbled_glyphs");
             visual_regions.push(json!({"page":page,"block_id":id,"kind":"garbled_glyphs","bbox":d.bbox,"reason":"mojibake, replacement or private-use unicode glyph detected","visual_required":true}));
@@ -538,6 +543,27 @@ fn extract_fig_id(caption:&str)->Option<String>{
         "page_visual_reason":page_visual_reason,
         "classification":classification,
     })
+}
+
+// Adobe Symbol maps the pieces of large parentheses to these six private-use glyphs.
+// Require both sides and a restricted matrix interior. Other private-use text still needs OCR.
+fn is_matrix_delimiter_fragment(text:&str)->bool{
+    let (mut left,mut right)=(false,false);
+    let mut previous_greek=false;
+    for c in text.chars(){
+        let greek=matches!(c,'Α'..='Ρ'|'Σ'..='Ω'|'α'..='ω');
+        if greek&&previous_greek{return false;}
+        previous_greek=greek;
+        match c{
+            '\u{f8eb}'..='\u{f8ed}'=>left=true,
+            '\u{f8f6}'..='\u{f8f8}'=>right=true,
+            '0'..='9'|'+'|'-'|'−'|'='|','|'.'=>{},
+            'Α'..='Ρ'|'Σ'..='Ω'|'α'..='ω'=>{},
+            c if c.is_whitespace()=>{},
+            _=>return false,
+        }
+    }
+    left&&right
 }
 
 fn write_atomic_new(p:&Path,bytes:&[u8])->Result<Value>{
@@ -661,6 +687,7 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
     let pages_started=std::time::Instant::now();
     let mut ocr_pages=BTreeSet::new();
     let mut ocr_attempts=0usize;
+    let mut matrix_fragments_for_review=0usize;
     let mut ocr_time=std::time::Duration::ZERO;
     let mut render_time=std::time::Duration::ZERO;
     for n in 1..=total_pages{
@@ -674,7 +701,10 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
         let pq=pdf_quality_report.as_ref().and_then(|r|r.pages.get(&page));
         let mut page_doc=analyze_page_with_quality(source_id,page,bounds,&native,&structure,&mut in_references,pq);
 
-        let has_garbled_blocks=page_doc["blocks"].as_array().is_some_and(|arr|arr.iter().any(|b|b["garbled"]==true));
+        let blocks=page_doc["blocks"].as_array().context("expected analyzed page blocks")?;
+        matrix_fragments_for_review+=blocks.iter().filter(|b|b["visual_reason"]=="matrix_delimiter_fragment").count();
+        let needs_block_ocr=|b:&Value|b["garbled"]==true && b["visual_reason"]!="matrix_delimiter_fragment";
+        let has_garbled_blocks=blocks.iter().any(needs_block_ocr);
         if has_garbled_blocks && crate::ocr_backend::discover_bundled_package().is_some(){
             if bundled_ocr.is_none(){
                 bundled_ocr=Some(match crate::ocr_backend::open_bundled_engine("off"){
@@ -688,7 +718,7 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
                 if let Some(blocks_arr)=page_doc["blocks"].as_array_mut(){
                     let mut repaired_ids=BTreeSet::<String>::new();
                     for (idx,blk) in blocks_arr.iter_mut().enumerate(){
-                        if blk["garbled"]!=true{continue;}
+                        if !needs_block_ocr(blk){continue;}
                         let Some(bbox)=box4(&blk["bbox"]).and_then(|b|expand_box(b,6.0,bounds)) else{continue;};
                         let png=ocr_tmp.path().join(format!("p{page}-b{idx}.png"));
                         let Ok(raster)=backend.render(page,Some(bbox),300,&png) else{continue;};
@@ -867,7 +897,7 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
         "visual_required_count":visual_required_items.len(),
         "visual_required_items":visual_required_items,
         "ocr_verify_sheet":verify_sheet,
-        "counts":{"ocr_pages":ocr_pages.len(),"ocr_calls":ocr_attempts,"raw_lines":raw_line_total,"clustered_blocks":block_total,"visual_review_regions":all_regions.len(),"visual_required":visual_required_items.len(),"rendered_pages":rendered_pages.len(),"exported_image_objects":exported_objects.len()},
+        "counts":{"ocr_pages":ocr_pages.len(),"ocr_calls":ocr_attempts,"matrix_fragments_for_review":matrix_fragments_for_review,"raw_lines":raw_line_total,"clustered_blocks":block_total,"visual_review_regions":all_regions.len(),"visual_required":visual_required_items.len(),"rendered_pages":rendered_pages.len(),"exported_image_objects":exported_objects.len()},
         "image_objects":exported_objects,"pages":analyzed,"boundary":BOUNDARY
     });
     let mut layout_bytes=serde_json::to_vec_pretty(&layout_doc)?;layout_bytes.push(b'\n');
@@ -978,11 +1008,11 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     if let Some(expected)=opt.expected_pdf_sha256{ensure!(pdf_sha==Some(expected),"Source PDF SHA-256 mismatch");}
     let render=if opt.render_pages=="auto"{"selective"}else{opt.render_pages};
     let ocr_package=opt.pdf_path.and_then(|_|crate::ocr_backend::discover_bundled_package()).map(|(_,sha)|sha);
-    let layout_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,pdf_binding,render,opt.dpi,ocr_package]))?);
+    let layout_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"matrix-fragment-review-v1",pdf_binding,render,opt.dpi,ocr_package]))?);
     let layout_dir=evidence.join("pdf-layout").join(layout_key);
     let local_tex=opt.tex_target.and_then(Value::as_str).map(str::trim).map(Path::new).filter(|p|p.is_file());
     let tex_binding=local_tex.map(check_ledger::bind_file).transpose()?;
-    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,opt.tex_target,tex_binding,pdf_sha]))?);
+    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v1",opt.tex_target,tex_binding,pdf_sha]))?);
     let tex_dir=evidence.join("tex").join(tex_key);
     let matched_glossary_file=evidence.join("matched-glossary.md");
     fs::create_dir_all(&evidence)?;
@@ -1145,6 +1175,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     let performed=|key:&str|if cached{0}else{pdf_summary["counts"][key].as_u64().unwrap_or(0)};
     let metrics=json!({"tex_cache_hit":tex_summary["status"]=="cached","layout_cache_hit":cached,
         "rendered_pages":performed("rendered_pages"),"ocr_pages":performed("ocr_pages"),"ocr_calls":performed("ocr_calls"),
+        "matrix_fragments_for_review":pdf_summary["counts"]["matrix_fragments_for_review"],
         "visual_required_count":pdf_summary["visual_required_count"]});
     let timings=json!({"tex":tex_ms,"pdf_layout":pdf_ms,"pdf_detail":pdf_summary["timings_ms"],"glossary":glossary_ms,
         "prepare_total":started.elapsed().as_millis()});
@@ -1173,6 +1204,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     let batches=crop_regions.chunks(32).map(|rows|save("crop-regions",&json!(rows))).collect::<Result<Vec<_>>>()?;
     Ok(json!({"schema_version":1,"status":"ok","source_fidelity":"not_assessed","metrics":metrics,"timings_ms":timings,
         "tex_status":tex_summary["status"],"tex_reason":tex_summary["reason"],"tex_clean_markdown":tex_summary["clean_markdown"],
+        "tex_structure":tex_summary.get("tex_structure").or_else(||tex_summary.get("structure_json")),
         "pdf_clean_markdown":pdf_summary["clean_markdown"],"visual_review_regions":pdf_summary["visual_review_regions"],
         "ocr_verify_sheet":pdf_summary["ocr_verify_sheet"]["contact_sheet"]["asset"],"matched_glossary":matched_glossary,
         "crop_count":crop_regions.len(),"crop_batches":batches,"crop_contact_sheet_destination":report["crop_contact_sheet_destination"],
@@ -1209,6 +1241,24 @@ mod tests{
         let texts:Vec<&str>=p2["blocks"].as_array().unwrap().iter().map(|b|b["text"].as_str().unwrap()).collect();
         assert!(texts[0].starts_with("Left column line 0"));
         assert!(texts[1].starts_with("Right column line 0"));
+    }
+
+    #[test]
+    fn only_paired_matrix_delimiter_fragments_bypass_block_ocr(){
+        for text in ["   ", "1 0 0 ξ 0 ", "01011 1 0"]{
+            let native=json!({"glyphs":[{"glyph_index":0,"line_index":0,"text":text,"space_before":false,"bbox":[70,100,180,115]}]});
+            let page=analyze_page("main",2,[0.0,0.0,600.0,800.0],&native,&json!({"occurrences":[]}),&mut false);
+            let block=&page["blocks"][0];
+            assert_eq!(block["visual_reason"],"matrix_delimiter_fragment","{page}");
+            assert_eq!(block["text"],text);
+            assert_eq!(block["garbled"],true);
+            assert_eq!(block["visual_required"],true);
+            assert!(page["visual_review_regions"].as_array().unwrap().iter().any(|r|
+                r["kind"]=="matrix_delimiter_fragment" && r["bbox"]==block["bbox"] && r["block_id"]==block["id"]));
+        }
+        for text in ["word", "αλφα", "�", "B1A = ", "10011", "\u{e000} 0 \u{e001}","(0 1)"]{
+            assert!(!is_matrix_delimiter_fragment(text),"{text}");
+        }
     }
 
     #[test]
@@ -1275,6 +1325,8 @@ mod tests{
         assert_eq!(compact["metrics"]["layout_cache_hit"],true);
         assert_eq!(compact["metrics"]["rendered_pages"],0);
         assert_eq!(compact["metrics"]["ocr_calls"],0);
+        assert_eq!(compact["metrics"]["matrix_fragments_for_review"],0);
+        assert_eq!(compact["tex_structure"],prep["tex"]["tex_structure"]);
         let receipt=crate::pipeline::read_json(Path::new(compact["receipt"]["path"].as_str().unwrap())).unwrap();
         assert_eq!(receipt["crop_regions"],prep["crop_regions"]);
         assert!(compact.get("figure_candidates").is_none());

@@ -764,7 +764,7 @@ pub struct PublishStandaloneOptions<'a>{
     pub report_output:Option<&'a Path>,
 }
 
-pub(crate) fn verify_acceptance(receipt:&Path,candidate_sha:&str)->Result<()>{
+pub(crate) fn verify_acceptance(receipt:&Path,candidate_sha:&str)->Result<Value>{
     let result=crate::pipeline::read_json(receipt)?;
     let directory=receipt.parent().context("pipeline receipt directory")?;
     let acceptance=fs::read(directory.join("acceptance.json"))?;
@@ -773,7 +773,9 @@ pub(crate) fn verify_acceptance(receipt:&Path,candidate_sha:&str)->Result<()>{
     ensure!(audit["mechanical_status"]=="pass","Candidate failed mechanical acceptance");
     ensure!(result["outputs"]["normalized.md"]["sha256"]==candidate_sha && audit["inputs"]["candidate_sha256"]==candidate_sha,
         "Planned note differs from accepted candidate; run the note pipeline on the final candidate before publishing");
-    Ok(())
+    Ok(json!({"pipeline_status":result["status"],"mechanical_status":audit["mechanical_status"],
+        "source_coverage":audit["source_coverage"],"source_fidelity":audit["source_fidelity"],
+        "review_prompts_total":audit["review_prompts"].as_array().map(Vec::len)}))
 }
 pub fn publish_standalone(opt:PublishStandaloneOptions<'_>,progress:impl FnMut(usize,usize,&str))->Result<Value>{
     publish_standalone_checked(opt,None,progress)
@@ -807,7 +809,8 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
     let kwargs=&plan["commit_request"]["kwargs"];
     let cand_path=path(&kwargs["candidate_path"])?;
     let cand_sha=kwargs["expected_candidate_sha256"].as_str().context("planned candidate_sha256")?;
-    if let Some(receipt)=receipt{verify_acceptance(receipt,cand_sha).with_context(||format!("Check acceptance for planned candidate {}",cand_path.display()))?;}
+    let acceptance=receipt.map(|path|verify_acceptance(path,cand_sha)).transpose()
+        .with_context(||format!("Check acceptance for planned candidate {}",cand_path.display()))?;
     let commit_res=commit(CommitOptions{
         vault:&root,
         backup_root:opt.backup_root,
@@ -832,7 +835,13 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
     if let Some(rep_path)=opt.report_output{
         if let Some(parent)=rep_path.parent().filter(|p|!p.as_os_str().is_empty()){fs::create_dir_all(parent)?;}
         let mut md=format!("# 文献发布回执（{}）\n\n",opt.note_relative);
-        md.push_str(&format!("- 状态：`{}`\n",commit_res["status"].as_str().unwrap_or("")));
+        md.push_str(&format!("- 写入回读：`{}`\n",commit_res["status"].as_str().unwrap_or("")));
+        if let Some(a)=&acceptance{
+            for (label,key) in [("流水线状态","pipeline_status"),("机械验收","mechanical_status"),("来源覆盖","source_coverage"),("来源语义核对","source_fidelity")]{
+                md.push_str(&format!("- {label}：`{}`\n",a[key].as_str().unwrap_or("not_assessed")));
+            }
+            if let Some(count)=a["review_prompts_total"].as_u64(){md.push_str(&format!("- 验收回执中的复核提示：{count} 条\n"));}
+        }else{md.push_str("- 验收回执：未提供\n- 来源语义核对：`not_assessed`\n");}
         md.push_str(&format!("- 目标笔记：`{target_path}`\n"));
         md.push_str(&format!("- 笔记 SHA-256：`{note_sha256}`\n"));
         md.push_str(&format!("- 新建附件数：{created_count}，复用附件数：{reused_count}\n"));
@@ -850,6 +859,8 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
         "schema_version":1,
         "status":commit_res["status"],
         "vault_write_verified":true,
+        "full_workflow_accepted":commit_res["full_workflow_accepted"],
+        "acceptance":acceptance,
         "target_path":target_path,
         "note_sha256":note_sha256,
         "resource_counts":{"created":created_count,"reused":reused_count},
@@ -874,13 +885,14 @@ mod tests{
         let result=tmp.path().join("result.json");
         let accepted=crate::files::digest(b"accepted");
         let write_receipt=|status:&str|{
-            let bytes=serde_json::to_vec(&json!({"mechanical_status":status,"inputs":{"candidate_sha256":accepted}})).unwrap();
+            let bytes=serde_json::to_vec(&json!({"mechanical_status":status,"source_coverage":"not_assessed","source_fidelity":"not_assessed","review_prompts":[{"code":"SOURCE_FIDELITY"}],"inputs":{"candidate_sha256":accepted}})).unwrap();
             fs::write(&audit,&bytes).unwrap();
-            fs::write(&result,json!({"outputs":{"normalized.md":{"sha256":accepted},
+            fs::write(&result,json!({"status":"needs_attention","outputs":{"normalized.md":{"sha256":accepted},
                 "acceptance.json":{"sha256":crate::files::digest(&bytes)}}}).to_string()).unwrap();
         };
         write_receipt("pass");
-        verify_acceptance(&result,&accepted).unwrap();
+        let facts=verify_acceptance(&result,&accepted).unwrap();
+        assert_eq!(facts,json!({"pipeline_status":"needs_attention","mechanical_status":"pass","source_coverage":"not_assessed","source_fidelity":"not_assessed","review_prompts_total":1}));
         assert!(verify_acceptance(&result,&crate::files::digest(b"edited")).is_err());
         fs::write(&audit,b"{}").unwrap();
         assert!(verify_acceptance(&result,&accepted).is_err());

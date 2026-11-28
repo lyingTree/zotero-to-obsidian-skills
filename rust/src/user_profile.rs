@@ -387,8 +387,11 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
                 "header: # 原题\\n中文译名\\n\\n[Name](mailto:addr)${}^{1,\\ast}$; Name2${}^{1,2}$\\n\\n${}^{1}$ 单位1  \\n${}^{2}$ 单位2",
                 "citations: <sup>\\[[1](<#^ref-1>)-[5](<#^ref-5>)\\]</sup> 或 [Author (Year)](<#^ref-1>)",
                 "figures: ![[<asset_bucket>/figN.png]]\\n**图N：** 题注\\n^fig-N（块内无空行）",
-                "tables: **表N：** 题注 + 标准 GFM 表格 + ^tbl-N（convert_markdown_tables 自动转 Rich Table v2）",
-                "equations: $$\\n... \\tag{n}\\n$$\\n^eq-n",
+                "sections: H2–H5 后紧跟直接下级标题时零空行",
+                "references: 标题后紧接 Markdown 有序列表，每条以 ^ref-n 结尾，条间零空行",
+                "correspondence: 原文通讯作者说明与邮箱保留在单位后",
+                "tables: 简单表用 GFM；多层表头和合并格直接按原跨度生成 Rich Table。无原号只加导航锚",
+                "equations: 数学阵列保留完整 TeX。仅原编号式加 \\tag{n}，导航锚用 ^eq-n",
                 "footer: ---\\n\\n## [Zotero原条目](zotero://select/library/items/<KEY>)"
             ]
         });

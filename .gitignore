@@ -23,3 +23,7 @@ Thumbs.db
 /.z2o-install-*/
 /.z2o-stage-*/
 /rust/target/
+
+# Skill-local profile and downloaded runtime
+/runtime/
+/literature-zotero2obsidian/user/

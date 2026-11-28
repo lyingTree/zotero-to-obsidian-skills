@@ -13,7 +13,7 @@ macro_rules! fx {($s:expr)=>{{static R:OnceLock<Fancy>=OnceLock::new();R.get_or_
 const UNITS:&str=r"小时|分钟|秒钟|千米|公里|厘米|毫米|米|秒|节|年|milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|min|km|cm|mm|ms|kg|mg|kPa|Pa|Hz|m|h|s|g|[%％]";
 const NUMBER:&str=r"[+−-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)";
 fn quantities()->&'static Fancy{fx!(&format!(r"(?<![A-Za-z0-9_.:/+−-])(?P<n>{NUMBER})[ \t]*(?P<u>{UNITS})(?![A-Za-z0-9_])"))}
-fn wrapped()->&'static Fancy{fx!(&format!(r"\$(?P<n>{NUMBER})\$[ \t]*(?P<u>{UNITS})(?![A-Za-z0-9_])"))}
+fn wrapped()->&'static Fancy{fx!(&format!(r"\A\$(?P<n>{NUMBER})\$[ \t]*(?P<u>{UNITS})(?![A-Za-z0-9_])"))}
 fn split_percent()->&'static Fancy{fx!(r"(?<![A-Za-z0-9_.:/+−-])(?P<a>[+−-]?[0-9]+\.)\$(?P<b>[0-9]+)\\?[%％]\$")}
 fn token()->&'static Fancy{fx!(concat!(
     r"(?m)^ {0,3}#{1,6}[ \t]+[^\r\n]*|^ {0,3}>[^\r\n]*|^ {0,3}(?:\x60{3,}|~{3,})[^\r\n]*|^(?: {4}|\t)[^\r\n]*|",
@@ -53,6 +53,18 @@ fn math(n:&str,u:&str)->String{
     if matches!(u,"%"|"％"){return format!("{}{n}\\%$",'$');}
     let cmd=if u.chars().any(|c|('\u{3400}'..='\u{9fff}').contains(&c)){"text"}else{"mathrm"};
     format!("{}{n}\\,\\{cmd}{{{u}}}$",'$')
+}
+// Only link unambiguous, complete DOI tokens. Leave unfamiliar suffix syntax for review.
+fn bare_doi(raw:&str)->Option<&str>{
+    let token=raw.split(['，','。','；','：','）','】','”']).next()?.trim_end_matches(['.',',',';',':']);
+    let mut doi=token;
+    let opens=doi.bytes().filter(|b|*b==b'(').count();
+    let closes=doi.bytes().filter(|b|*b==b')').count();
+    for _ in opens..closes{doi=doi.strip_suffix(')')?;}
+    if !rx!(r"^10\.[0-9]{4,9}/[A-Za-z0-9._;()/:-]+$").is_match(doi){return None;}
+    let mut depth=0usize;
+    for b in doi.bytes(){match b{b'('=>depth+=1,b')'=>depth=depth.checked_sub(1)?,_=>{}}}
+    (depth==0).then_some(doi)
 }
 fn is_cjk(c:char)->bool{('\u{3400}'..='\u{9fff}').contains(&c)}
 fn is_latin_math(c:char)->bool{c.is_ascii_alphanumeric()||c=='$'}
@@ -433,10 +445,15 @@ impl<'a> Pass<'a>{
                 }
                 kind=match raw{"$"=>"math","$$"=>"display",_=>"comment"};
                 if raw=="$"{
-                    if let Some(c)=wrapped().captures_from_pos(text,a)?.filter(|c|c.get(0).unwrap().start()==a){
-                        let wm=c.get(0).unwrap();let n=c.name("n").unwrap().as_str();let u=c.name("u").unwrap().as_str();
-                        if allowed(text,&self.offsets,a,wm.end(),n,u)?{end=Some(wm.end());self.edit(a,wm.end(),"split_quantity",math(n,u));}
+                    if let Some(c)=wrapped().captures(&text[a..])?{
+                        let finish=a+c.get(0).unwrap().end();let n=c.name("n").unwrap().as_str();let u=c.name("u").unwrap().as_str();
+                        if allowed(text,&self.offsets,a,finish,n,u)?{end=Some(finish);self.edit(a,finish,"split_quantity",math(n,u));}
                     }
+                }
+            }else if raw.starts_with("10."){
+                if let Some(doi)=bare_doi(raw){
+                    end=Some(a+doi.len());
+                    self.edit(a,a+doi.len(),"doi_link",format!("[{doi}](https://doi.org/{doi})"));
                 }
             }else if raw.ends_with('['){
                 end=syntax::balanced(text,b-1,'[',']');
@@ -586,7 +603,37 @@ impl<'a> Pass<'a>{
             if rx!(r"(?i)^\*\*(?:图|Fig(?:ure)?\.?)\s*[\w.-]*[：:.]").is_match(s){return "caption".into();}
             if s.starts_with([' ','\t','>','|']){"other".into()}else{"text".into()}
         };
-        let roles:Vec<_>=occupied.iter().map(|i|role(*i)).collect();
+        let mut roles:Vec<_>=occupied.iter().map(|i|role(*i)).collect();
+        let ref_definitions:HashSet<_>=self.spans.iter().filter_map(|span|{
+            rx!(r"^ {0,3}\[([1-9][0-9]{0,8})\]:").captures(&text[span.a..span.b]).map(|c|c[1].to_owned())
+        }).collect();
+        let mut in_references=false;
+        let mut ordinal=0usize;
+        for (j,&i) in occupied.iter().enumerate(){
+            let line=syntax::body(text,self.rows[i]);
+            if matches!(roles[j].as_str(),"heading"|"h1"){
+                in_references=crate::validate::heading(line).is_some_and(|(_,title)|
+                    rx!(r"(?i)^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|references|bibliography)[:：]?$").is_match(title));
+                ordinal=0;
+            }else if !protected.contains(&i)&&line.trim()=="---"{in_references=false;}
+            else if in_references&&!protected.contains(&i){
+                if let Some(c)=rx!(r"^( {0,3})\[([1-9][0-9]{0,8})\][ \t]+\S").captures(line){
+                    let n=c.get(2).unwrap();let start=self.rows[i].start+n.start()-1;
+                    ordinal=n.as_str().parse().unwrap_or(ordinal);
+                    if ref_definitions.contains(n.as_str()){
+                        // A shortcut link uses this label. Keep the original link and prepend its list number.
+                        self.edit(start,start,"reference_list_marker",format!("{}. ",n.as_str()));
+                    }else{self.edit(start,start+n.len()+2,"reference_list_marker",format!("{}.",n.as_str()));}
+                    roles[j]="reference".into();
+                }else if let Some((number,_))=crate::validate::entry(line){ordinal=number.parse().unwrap_or(ordinal);roles[j]="reference".into();}
+                else if roles[j]=="text"&&crate::validate::anchor(line).is_some()&&crate::validate::whole_anchor(line).is_none()
+                    && !line.starts_with(['<','`','%','$','!','^'])&& !rx!(r"^\[[^\]]+\]:").is_match(line){
+                    ordinal=ordinal.saturating_add(1);
+                    self.edit(self.rows[i].start,self.rows[i].start,"reference_list_marker",format!("{ordinal}. "));
+                    roles[j]="reference".into();
+                }
+            }
+        }
         let author=rx!(r"(?i)^(?:\*\*)?(?:作者|Authors?)\s*[:：]|\(mailto:|\$\{\}\^");
         let title=rx!(r"^(?:\*\*)?(?:中译名|中文译名|中文题名|译名|中文标题|译题)\s*[:：]");
         for j in 0..occupied.len().saturating_sub(1){
@@ -599,7 +646,17 @@ impl<'a> Pass<'a>{
                 let raw=syntax::body(text,self.rows[i]);let stripped=raw.trim_end_matches([' ','\t']);
                 if !stripped.ends_with('\\')&&raw!=format!("{stripped}  "){self.edit(self.rows[i].start+stripped.len(),self.rows[i].body_end,"image_hard_break","  ");}
             }
-            let blank=if matches!(right,"heading"|"h1")||left.starts_with("anchor_"){Some(true)}
+            let left_line=syntax::body(text,self.rows[i]);
+            let right_line=syntax::body(text,self.rows[k]);
+            let eol=&text[self.rows[i].body_end..self.rows[i].end];
+            if right=="heading"&&j+2==occupied.len()&&rx!(r"^ {0,3}##[ \t]+(?:Zotero原条目|\[Zotero原条目\]\(zotero://select/[^\s)]+\))[ \t]*#*[ \t]*$").is_match(right_line)
+                &&(left_line.trim()!="---"||protected.contains(&i)){
+                self.edit(self.rows[i].end,self.rows[k].start,"zotero_separator",format!("{eol}---{eol}{eol}"));
+                continue;
+            }
+            let blank=if left=="heading"&&right=="heading"&&crate::validate::direct_subheading(left_line,right_line){Some(false)}
+                else if right=="reference"&&matches!(left,"heading"|"reference"){Some(false)}
+                else if matches!(right,"heading"|"h1")||left.starts_with("anchor_"){Some(true)}
                 else if left=="h1"&&right=="text"{
                     let line=syntax::whole(text,self.rows[k]);
                     if title.is_match(line){Some(false)}else if author.is_match(line){Some(true)}
@@ -736,6 +793,32 @@ pub fn normalize_file(source:&Path,destination:&Path)->Result<Value>{
 mod tests{
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn paper_layout_keeps_source_numbers_protected_text_and_links(){
+        let protected="```md\n### Heading\n\n#### Inside\n[2] 10.9999/code\n```";
+        let input=format!("## Parent\n\n### Child\n\n#### Detail\n\n##### Next\n\n###### Last\n#### Sibling\n{protected}\n\n## 10 参考文献\n\n[13] A. 10.3934/fods.2026025. ^old-42\n\n14. B. (10.1000/x(y)). `[2] 10.9999/raw` ^ref-14\n\n## [Zotero原条目](zotero://select/library/items/ABCD1234)\n");
+        let input=input.replace('\n',"\r\n");
+        let result=normalize(&input).unwrap();
+        let out=result["text"].as_str().unwrap();
+        assert!(out.contains("## Parent\r\n### Child\r\n#### Detail\r\n##### Next\r\n###### Last\r\n\r\n#### Sibling"),"{out}");
+        assert!(out.contains(&protected.replace('\n',"\r\n")));
+        assert!(out.contains("参考文献\r\n13. A. [10.3934/fods.2026025](https://doi.org/10.3934/fods.2026025). ^old-42\r\n14. B. ([10.1000/x(y)](https://doi.org/10.1000/x(y))). `[2] 10.9999/raw` ^ref-14\r\n\r\n---\r\n\r\n## [Zotero原条目]"),"{out}");
+        assert_eq!(normalize(out).unwrap()["changes"],json!([]));
+        let prompts=crate::presentation::lint(out).unwrap();
+        assert!(prompts.iter().all(|p|!matches!(p.code,"PARENT_CHILD_HEADING_GAP"|"HEADING_GAP_MISSING"|"ZOTERO_SEPARATOR_MISSING"|"NAKED_DOI")),"{prompts:?}");
+    }
+
+    #[test]
+    fn bibliography_keeps_existing_reference_links_and_doi_boundaries(){
+        let input="[2]: old.md\n\n正文 [2] 10.1234/prose。\n\n## References\n\n[2] Author and Co. ^old-id\n\n[Name](https://example.com) et al. ^ref-3\n\n## Appendix\n\n[4] normal paragraph\n\n<!-- 10.1234/comment -->\n\n$$10.1234/math$$\n\n[DOI](https://dx.doi.org/10.1234/old)\n";
+        let r=normalize(input).unwrap();let text=r["text"].as_str().unwrap();
+        assert!(text.contains("正文 [2] [10.1234/prose](https://doi.org/10.1234/prose)。"));
+        assert!(text.contains("## References\n2. [2] Author and Co. ^old-id\n3. [Name](https://example.com) et al. ^ref-3"));
+        assert!(text.contains("## Appendix\n[4] normal paragraph"));
+        for preserved in ["[2]: old.md","<!-- 10.1234/comment -->","$$10.1234/math$$","[DOI](https://dx.doi.org/10.1234/old)"]{assert!(text.contains(preserved));}
+        assert_eq!(normalize(text).unwrap()["changes"],json!([]));
+    }
 
     #[test]
     fn citation_brackets_heading_cjk_wrapper_spaces_and_display_punct(){

@@ -9,7 +9,7 @@ use std::{collections::{BTreeMap,BTreeSet,HashMap},fs,path::{Path,PathBuf,Compon
 fn compile_rx(pat:&str)->Regex{Regex::new(pat).expect("acceptance regex")}
 macro_rules! rx{($pat:expr)=>{{static R:OnceLock<Regex>=OnceLock::new();R.get_or_init(||compile_rx($pat))}}}
 const KINDS:&[&str]=&["header","heading","list","metadata","paragraph","translator_note","figure","formula","table","reference","bibliography","zotero_link"];
-const FIELDS:&[&str]=&["schema_version","sources","required_units","required_anchors","counts","table_dimensions","resources","plan_sha256"];
+const FIELDS:&[&str]=&["schema_version","sources","required_units","required_anchors","counts","table_dimensions","resources","plan_sha256","tex_structure"];
 fn hash(v:&Value)->String{files::digest(&serde_json::to_vec(v).expect("JSON value"))}
 fn text(v:&Value)->bool{v.as_str().is_some_and(|s|!s.trim().is_empty())}
 fn digest(v:&Value)->bool{v.as_str().is_some_and(|s|rx!(r"^[a-f0-9]{64}$").is_match(s))}
@@ -253,47 +253,89 @@ pub(crate) fn missing_resources(text:&str,root:&Path)->Result<Vec<Value>>{
     }
     Ok(audit.checks.into_iter().filter(|check|check["status"]=="fail").collect())
 }
+/// Run-local reuse of candidate-only checks. File observations belong to each audit.
+#[derive(Default)]
+pub(crate) struct TextCache(Option<TextAnalysis>);
+struct TextAnalysis {
+    digest: String,
+    checks: Vec<Value>,
+    prompts: Vec<Value>,
+    inventory: inventory::Inventory,
+}
 pub fn accept(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value)->Result<Value>{
+    accept_cached(path,contract,resource_root,rendering,&mut TextCache::default(),&mut Map::new())
+}
+pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value,cache:&mut TextCache,timings:&mut Map<String,Value>)->Result<Value>{
     let mut audit=Audit{path:path.to_path_buf(),root:resource_root.unwrap_or_else(||path.parent().unwrap_or(Path::new("."))).to_path_buf(),
         checks:vec![],prompts:vec![],hashes:HashMap::new()};
     let mut fingerprints=json!({"candidate_sha256":null,"contract_sha256":if contract.is_null(){Value::Null}else{json!(hash(contract))},
         "rendering_sha256":if rendering.is_null(){Value::Null}else{json!(hash(rendering))}});
     let mut counts=BTreeMap::new();let mut coverage="not_assessed";
     let result=(||->Result<()>{
-        let raw=fs::read(path)?;fingerprints["candidate_sha256"]=json!(files::digest(&raw));
+        let raw=fs::read(path)?;
+        let candidate_hash=files::digest(&raw);
+        fingerprints["candidate_sha256"]=json!(candidate_hash);
         let raw=std::str::from_utf8(&raw)?;
-        audit.canonical_format(raw)?;
-        let text=raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n","\n").replace('\r',"\n");
+        let hit=cache.0.as_ref().is_some_and(|entry|entry.digest==candidate_hash);
+        timings.insert("text_cache_hit".into(),json!(hit));
+        if !hit {
+            let started=std::time::Instant::now();
+            audit.canonical_format(raw)?;
+            timings.insert("canonical_format".into(),json!(started.elapsed().as_millis()));
+        }
         audit.root=resolve(&audit.root)?;
-        let first=text.split('\n').next().unwrap_or("").trim();
-        audit.check("FRONTMATTER_PRESENT","line 1",json!("---"),json!(first),None);
-        let findings=validate::validate_note(&text);
-        if first=="---"&&!findings.iter().any(|f|f.code.starts_with("FRONTMATTER")){
-            let lines:Vec<_>=text.split('\n').collect();
-            if let Some(end)=lines.iter().enumerate().skip(1).find_map(|(i,l)|matches!(l.trim(),"---"|"...").then_some(i)){
-                let v=properties::parse_yaml(lines[1..end].join("\n").as_bytes())?;
-                let typename=match v{Value::Object(_)=>"dict",Value::Array(_)=>"list",Value::Null=>"NoneType",Value::Bool(_)=>"bool",Value::Number(_)=>"number",Value::String(_)=>"str"};
-                audit.check("FRONTMATTER_MAPPING","line 1",json!("mapping"),json!(typename),Some(v.is_object()));
+        if hit {
+            let entry=cache.0.as_ref().expect("matched cache entry");
+            audit.checks.clone_from(&entry.checks);
+            audit.prompts.clone_from(&entry.prompts);
+        } else {
+            let text=raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n","\n").replace('\r',"\n");
+            let started=std::time::Instant::now();
+            let first=text.split('\n').next().unwrap_or("").trim();
+            audit.check("FRONTMATTER_PRESENT","line 1",json!("---"),json!(first),None);
+            let findings=validate::validate_note(&text);
+            if first=="---"&&!findings.iter().any(|f|f.code.starts_with("FRONTMATTER")){
+                let lines:Vec<_>=text.split('\n').collect();
+                if let Some(end)=lines.iter().enumerate().skip(1).find_map(|(i,l)|matches!(l.trim(),"---"|"...").then_some(i)){
+                    let v=properties::parse_yaml(lines[1..end].join("\n").as_bytes())?;
+                    let typename=match v{Value::Object(_)=>"dict",Value::Array(_)=>"list",Value::Null=>"NoneType",Value::Bool(_)=>"bool",Value::Number(_)=>"number",Value::String(_)=>"str"};
+                    audit.check("FRONTMATTER_MAPPING","line 1",json!("mapping"),json!(typename),Some(v.is_object()));
+                }
             }
+            audit.check("NOTE_STRUCTURE","candidate",json!(0),json!(findings.iter().filter(|f|f.level=="error").count()),None);
+            for f in findings{
+                if f.level=="error"{audit.check(f.code,&format!("line {}",f.line),json!("satisfies structural rule"),json!(f.message),Some(false));}
+                else{let mut v=serde_json::to_value(f)?;v["status"]=json!("pending");audit.prompts.push(v);}
+            }
+            timings.insert("validate_note".into(),json!(started.elapsed().as_millis()));
+            let started=std::time::Instant::now();
+            for p in presentation::lint(&text)?{let mut v=serde_json::to_value(p)?;v["status"]=json!("pending");audit.prompts.push(v);}
+            timings.insert("presentation".into(),json!(started.elapsed().as_millis()));
+            let started=std::time::Instant::now();
+            let inv=inventory::inspect(&text)?;
+            timings.insert("inventory".into(),json!(started.elapsed().as_millis()));
+            for f in &inv.grid_findings{audit.check(f.code,&f.identity,json!("valid Rich Table grid"),json!(f.message),Some(false));}
+            for(kind,target,line)in &inv.targets{
+                let hits=if *kind=="block"{usize::from(inv.anchors.contains_key(target))}else{*inv.headings.get(target).unwrap_or(&0)};
+                audit.check("INTERNAL_TARGET",&format!("line {line}: {target}"),json!(1),json!(hits),None);
+            }
+            cache.0=Some(TextAnalysis{digest:candidate_hash,checks:audit.checks.clone(),prompts:audit.prompts.clone(),inventory:inv});
         }
-        audit.check("NOTE_STRUCTURE","candidate",json!(0),json!(findings.iter().filter(|f|f.level=="error").count()),None);
-        for f in findings{
-            if f.level=="error"{audit.check(f.code,&format!("line {}",f.line),json!("satisfies structural rule"),json!(f.message),Some(false));}
-            else{let mut v=serde_json::to_value(f)?;v["status"]=json!("pending");audit.prompts.push(v);}
-        }
-        for p in presentation::lint(&text)?{let mut v=serde_json::to_value(p)?;v["status"]=json!("pending");audit.prompts.push(v);}
-        let inv=inventory::inspect(&text)?;
+        let inv=&cache.0.as_ref().expect("completed text analysis").inventory;
         counts=inv.counts.clone();
-        for f in &inv.grid_findings{audit.check(f.code,&f.identity,json!("valid Rich Table grid"),json!(f.message),Some(false));}
-        for(kind,target,line)in &inv.targets{
-            let hits=if *kind=="block"{usize::from(inv.anchors.contains_key(target))}else{*inv.headings.get(target).unwrap_or(&0)};
-            audit.check("INTERNAL_TARGET",&format!("line {line}: {target}"),json!(1),json!(hits),None);
-        }
+        let external_started=std::time::Instant::now();
         let mut hashes=Map::new();
         if !contract.is_null()&&audit.shape(contract.is_object(),"contract","mapping"){
             audit.check("CONTRACT_FIELDS","contract",json!([]),extras(contract,FIELDS),None);
             audit.check("CONTRACT_VERSION","contract",json!(1),contract["schema_version"].clone(),Some(contract["schema_version"].as_u64()==Some(1)));
-            let sources=audit.sources(&contract["sources"]);
+            let structure=contract.get("tex_structure");
+            if let Some(binding)=structure {
+                let source=crate::tex_source::bound_structure(binding,path.parent().unwrap_or(Path::new(".")))?;
+                let (checks,prompts)=crate::tex_source::check_structure(&source,raw,inv);
+                audit.checks.extend(checks);
+                audit.prompts.extend(prompts);
+            }
+            let sources=if structure.is_some() && contract.get("sources").is_none(){Map::new()}else{audit.sources(&contract["sources"])};
             if let Some(v)=contract.get("plan_sha256"){audit.shape(digest(v),"plan_sha256","SHA-256");audit.shape(!rendering.is_null(),"rendering","mapping bound to plan digest");}
             audit.units(contract.get("required_units").unwrap_or(&json!([])),&sources,rendering,raw,contract,&inv);
             hashes=audit.expectations(contract,&inv);
@@ -301,6 +343,7 @@ pub fn accept(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&
             if has_expectation{coverage="verified_against_contract";}
         }else if !rendering.is_null(){audit.check("UNBOUND_MAPPING","rendering",json!("source-bound required units"),json!("no contract"),Some(false));}
         for(href,line,syntax)in &inv.resources{audit.resource(href,*line,syntax,&hashes,false);}
+        timings.insert("contract_and_resources".into(),json!(external_started.elapsed().as_millis()));
         Ok(())
     })();
     if let Err(e)=result{audit.check("INPUT_INVALID","candidate or supplied evidence",json!("readable supported data"),json!(e.to_string()),Some(false));}
@@ -320,4 +363,42 @@ pub fn accept(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&
     Ok(json!({"schema_version":1,"mechanical_status":if failed{"fail"}else{"pass"},"source_coverage":coverage,
         "source_fidelity":"not_assessed","inputs":fingerprints,"input_sha256":input_hash,"rules_sha256":rules,
         "counts":counts,"checks":audit.checks,"review_prompts":audit.prompts}))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_text_rechecks_candidate_sources_and_resources() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path();
+        let note=root.join("note.md");
+        let source=root.join("source.txt");
+        let resource=root.join("figure.png");
+        fs::write(&note,"---\na: 1\n---\n\n![[figure.png]]\n").unwrap();
+        fs::write(&source,b"original").unwrap();
+        fs::write(&resource,b"original").unwrap();
+        let digest=files::digest(b"original");
+        let contract=json!({"schema_version":1,"sources":{"main":{"path":"source.txt","sha256":digest}},"resources":{"figure.png":digest}});
+        let mut cache=TextCache::default();
+        let mut run=|| {
+            let mut timings=Map::new();
+            let result=accept_cached(&note,&contract,Some(root),&Value::Null,&mut cache,&mut timings).unwrap();
+            (result,timings["text_cache_hit"].as_bool().unwrap())
+        };
+        let (first,hit)=run();
+        assert!(!hit);
+        assert_eq!(run(),(first.clone(),true));
+        fs::write(resource,b"modified").unwrap();
+        fs::write(source,b"changed").unwrap();
+        let (changed,hit)=run();
+        assert!(hit);
+        assert_ne!(changed["input_sha256"],first["input_sha256"]);
+        for code in ["SOURCE_HASH","RESOURCE_HASH"] {
+            assert!(changed["checks"].as_array().unwrap().iter().any(|row|row["code"]==code && row["status"]=="fail"));
+        }
+        fs::write(&note,"changed note").unwrap();
+        assert!(!run().1);
+    }
 }

@@ -15,11 +15,14 @@ use std::{
 };
 use crate::{check_ledger,files};
 
+#[path = "tex_objects.rs"]
+mod objects;
+
 const MAX_ARCHIVE:u64=64*1024*1024;
 const MAX_MEMBER:u64=32*1024*1024;
 const MAX_FILES:usize=4096;
 const TEXT_EXT:&[&str]=&["tex","ltx","bbl","bib","sty","cls","clo"];
-const MATH_ENVS:&[&str]=&["equation","equation*","align","align*","gather","gather*","multline","multline*","eqnarray","eqnarray*","displaymath"];
+const MATH_ENVS:&[&str]=&["equation","equation*","align","align*","gather","gather*","multline","multline*","eqnarray","eqnarray*","displaymath","tikzcd"];
 const TABLE_ENVS:&[&str]=&["table","table*","longtable","tabular","tabular*","tabularx","tabulary","array"];
 const FIGURE_ENVS:&[&str]=&["figure","figure*","wrapfigure","subfigure","subfigure*"];
 
@@ -303,7 +306,7 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
             in_bib=false;paragraph_start=line_no+1;continue;
         }
         if let Some(name)=env_name(trimmed,"\\begin{"){
-            if env.is_none()&&(name=="abstract"||MATH_ENVS.contains(&name.as_str())||TABLE_ENVS.contains(&name.as_str())||FIGURE_ENVS.contains(&name.as_str())){
+            if env.is_none()&&math_at.is_none()&&!trimmed.starts_with("\\[")&&!trimmed.starts_with("$$")&&(name=="abstract"||MATH_ENVS.contains(&name.as_str())||TABLE_ENVS.contains(&name.as_str())||FIGURE_ENVS.contains(&name.as_str())){
                 if !paragraph.trim().is_empty(){push("paragraph",&paragraph,paragraph_start,line_no.saturating_sub(1),"",&mut blocks);paragraph.clear();}
                 flush_bib(&mut bib_entry,line_no.saturating_sub(1),&mut blocks,&mut references);
                 env=Some((name.clone(),line_no,String::new()));
@@ -320,7 +323,7 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
             body.push_str(raw);body.push('\n');
             if trimmed.contains(&format!("\\end{{{name}}}")){
                 let env_name=name.clone();let start=*start;let body=std::mem::take(body);env=None;
-                let k=if env_name=="abstract"{"abstract"}else{kind(&env_name,"")};
+                let k=if env_name=="abstract"{"abstract"}else if env_name=="array" && objects::diagram(&body).is_some(){"equation"}else{kind(&env_name,"")};
                 push(k,&body,start,line_no,&env_name,&mut blocks);
                 let record=json!({"kind":k,"environment":env_name,"line_start":start,"line_end":line_no,"raw":body.trim()});
                 match k{
@@ -341,8 +344,7 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
             let close=marker.split('@').next().unwrap();
             let end_marker=if close=="dollar"{"$$"}else{"\\]"};
             let closes=if line_no==*start{
-                let after=trimmed.find(end_marker).map(|i|i+end_marker.len()).unwrap_or(0);
-                after>0&&trimmed[after..].trim().is_empty()
+                trimmed.get(2..).is_some_and(|rest|rest.contains(end_marker))
             }else{trimmed.contains(end_marker)};
             if closes{
                 let marker=marker.clone();let start=*start;let body=std::mem::take(body);math_at=None;
@@ -388,7 +390,12 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
     }
     flush_bib(&mut bib_entry,text.lines().count(),&mut blocks,&mut references);
     if !paragraph.trim().is_empty(){push("paragraph",&paragraph,paragraph_start,text.lines().count(),"",&mut blocks);}
-    Ok(json!({"schema_version":1,"format":"tex","part":name,"blocks":blocks,
+    for rows in [&mut equations,&mut tables] {
+        for (idx,record) in rows.iter_mut().enumerate() { objects::annotate(record,idx+1); }
+    }
+    let uncommented=text.lines().map(strip_comment).collect::<Vec<_>>().join("\n");
+    let correspondence=objects::correspondence(&uncommented);
+    Ok(json!({"schema_version":1,"structure_version":1,"format":"tex","part":name,"blocks":blocks,"correspondence_notes":correspondence,
         "equations":equations,"tables":tables,"figures":figures,"references":references,
         "citations":citations,"labels":labels,"graphics":graphics,
         "source_fidelity":"not_assessed",
@@ -635,6 +642,24 @@ pub fn prepare(source:&Path,id:&str,directory:&Path,expected:Option<&str>)->Resu
     parsed["structure_json"]=write_new(&directory,"tex-structure.json",&json_bytes)?;
     Ok(parsed)
 }
+/// Read a hash-bound structure receipt. Old receipts are upgraded in memory
+/// from the original archive after verifying its recorded hash.
+pub(crate) fn bound_structure(binding:&Value,base:&Path)->Result<Value>{
+    let path=base.join(crate::path(&binding["path"])?);
+    let bytes=fs::read(path)?;
+    ensure!(binding["sha256"]==files::digest(&bytes),"TeX structure hash mismatch");
+    let parsed:Value=serde_json::from_slice(&bytes)?;
+    ensure!(parsed["schema_version"]==1 && parsed["format"]=="tex" && parsed["blocks"].as_array().is_some_and(|v|!v.is_empty())
+        && parsed["source_file"]["sha256"].as_str().is_some_and(|h|h.len()==64 && h.bytes().all(|b|b.is_ascii_hexdigit())),"Expected source-bound TeX structure receipt");
+    if parsed["structure_version"]==1 {
+        ensure!(["tables","equations","correspondence_notes"].iter().all(|k|parsed[*k].is_array()),"Incomplete TeX structure receipt");
+        return Ok(parsed);
+    }
+    ensure!(parsed["structure_version"].is_null(),"Unsupported TeX structure version");
+    let source=&parsed["source_file"];
+    inspect(&crate::path(&source["path"] )?,"main",Some(source["sha256"].as_str().context("TeX source hash")?))
+}
+pub(crate) use objects::check_structure;
 fn path_text_source(binding:&Value)->Result<PathBuf>{
     crate::path(&binding["path"])
 }
@@ -685,6 +710,38 @@ a & b \\
         assert!(p["citations"].as_array().unwrap().contains(&json!("alpha")));
         assert!(p["graphics"].as_array().unwrap().contains(&json!("figs/one.pdf")));
         assert_eq!(p["blocks"][1]["locator"]["part"],"main.tex");
+    }
+    #[test]
+    fn diagram_grid_numbering_and_correspondence_roundtrip(){
+        let tex=r"\documentclass{article}
+\author{Writer\footnote{Corresponding author: \href{mailto:a@example.org}{a@example.org}}}
+\begin{document}
+\[
+\begin{array}{ccc} A & \xrightarrow{d} & B \end{array}
+\]
+\begin{tabular}{lccc}
+ & \multicolumn{3}{c}{Group} \\
+ & \multicolumn{2}{c}{Subgroup} & Last \\
+ & A & B & C \\
+\end{tabular}
+\begin{tikzcd} X \arrow[r] & Y \end{tikzcd}
+\end{document}";
+        let src=parse("main.tex",tex).unwrap();
+        assert_eq!(src["equations"].as_array().unwrap().len(),2);
+        let table=&src["tables"][0];
+        assert_eq!(table["merges"],json!([{"row_start":0,"row_end":0,"column_start":2,"column_end":4},{"row_start":1,"row_end":1,"column_start":2,"column_end":3}]));
+        assert_eq!(table["numbering"],"unnumbered");
+        assert!(table["original_number"].is_null());
+        assert_eq!(table["navigation_index"],1);
+        let candidate="---\n类型: 预印本\n---\n# Title\n\n[Writer](mailto:a@example.org)\n\n## 摘要\nA to B\n";
+        let inv=crate::inventory::inspect(candidate).unwrap();
+        let (checks,prompts)=objects::check_structure(&src,candidate,&inv);
+        for code in ["TEX_DIAGRAM","CORRESPONDENCE_NOTE","SOURCE_TABLE_MISSING"]{assert!(checks.iter().any(|v|v["code"]==code&&v["status"]=="fail"),"{code} {checks:?}");}
+        assert!(prompts.iter().any(|p|p["code"]=="TEX_DIAGRAM_REVIEW"));
+        let note=candidate.replace("## 摘要","通讯作者：[邮箱](mailto:a@example.org)\n\n## 摘要");
+        let note=format!("{note}\n$$\n{}\n$$\n",src["equations"][0]["diagram_tex"].as_str().unwrap());
+        let (ok,_)=objects::check_structure(&src,&note,&crate::inventory::inspect(&note).unwrap());
+        for code in ["TEX_DIAGRAM","CORRESPONDENCE_NOTE"]{assert!(ok.iter().any(|v|v["code"]==code&&v["status"]=="pass"),"{ok:?}");}
     }
     #[test]
     fn targz_source_extracts_main_tex_and_inputs(){

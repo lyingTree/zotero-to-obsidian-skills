@@ -241,8 +241,13 @@ fn event(events:&mut Vec<Event>,kind:&'static str,line:usize,text:&str){events.p
 fn heading_spacing(events:&[Event],out:&mut Vec<Prompt>){
     for(i,e)in events.iter().enumerate(){
         if e.kind!="heading"{continue;}
-        if i>0&&events[i-1].kind!="blank"{add(out,"BODY-C67",e.line,"HEADING_GAP_MISSING",&e.text,"标题前应留一空行；父标题直接接下级标题时也按该间距处理。");}
-        if i>1&&events[i-1].kind=="blank"&&events[i-2].kind=="blank"{add(out,"BODY-C67",e.line,"HEADING_GAP_EXTRA",&e.text,"核对标题前的多余空行，保留一空行。");}
+        let previous=events[..i].iter().rposition(|p|p.kind!="blank");
+        let nested=previous.is_some_and(|p|events[p].kind=="heading"&&
+            e.line-events[p].line==i-p&&validate::direct_subheading(&events[p].text,&e.text));
+        if nested{
+            if events[i-1].kind=="blank"{add(out,"BODY-C276",e.line,"PARENT_CHILD_HEADING_GAP",&e.text,"连续父子标题直接相接。");}
+        }else if i>0&&events[i-1].kind!="blank"{add(out,"BODY-C67",e.line,"HEADING_GAP_MISSING",&e.text,"标题前应留一空行。");}
+        else if i>1&&events[i-1].kind=="blank"&&events[i-2].kind=="blank"{add(out,"BODY-C67",e.line,"HEADING_GAP_EXTRA",&e.text,"核对标题前的多余空行，保留一空行。");}
         let mut following=i+1;while following<events.len()&&events[following].kind=="blank"{following+=1;}
         if following>i+1&&following<events.len()&&events[following].kind=="text"{add(out,"BODY-C68",e.line,"HEADING_BODY_GAP",&e.text,"标题后的普通正文块紧接下一行；下级标题和显示公式按各自间距处理。");}
     }

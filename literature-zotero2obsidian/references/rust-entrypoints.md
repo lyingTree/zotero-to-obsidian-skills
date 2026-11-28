@@ -8,7 +8,7 @@
 
 来源准备传 `compact: true` 时，按返回的文件绑定读取清稿、术语表和完整回执。将 `crop_batches` 中的绑定逐个作为批量裁图的 `regions` 参数。PDF 阶段的页渲染和 OCR 推理耗时包含在逐页处理耗时内。
 
-候选流水线传 `preflight_resources: true` 和实际暂存根 `resource_root`。遇到 `needs_resources` 时按 `issues` 中的行号与解析路径修复。正式发布时将流水线的 `receipt` 作为 `acceptance_receipt` 传入 `publish_standalone` 或 `commit_markdown`。写库计划改写链接后须重新验收计划候选。
+候选流水线传 `preflight_resources: true` 和实际暂存根 `resource_root`。来源准备返回 `tex_structure` 时，将原文件绑定传入 `contract: {schema_version: 1, tex_structure: <绑定>}`，按 `summary` 处理结构差异与各类提示。遇到 `needs_resources` 时按 `issues` 中的行号与解析路径修复。正式发布时将流水线的 `receipt` 作为 `acceptance_receipt` 传入 `publish_standalone` 或 `commit_markdown`。写库计划改写链接后须重新验收计划候选。
 
 需要精确 schema 时仅按操作名查询，**禁止常规流程整份倾倒 `z2o describe`（注意 `z2o describe` 不支持 `--output` 参数）**：
 - `z2o describe`：查看运行器版本及注册的操作清单。

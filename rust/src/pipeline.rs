@@ -260,6 +260,10 @@ fn trunc_str(s:&str,max_chars:usize)->String{
     let mut it=s.char_indices();
     if let Some((idx,_))=it.nth(max_chars){format!("{}...",&s[..idx])}else{s.to_owned()}
 }
+fn numeric_prompt_line(row:&Value)->Option<usize>{
+    let location_line=||row["location"].as_str()?.strip_prefix("line ")?.split([':',',',' ']).next()?.parse().ok();
+    offset(&row["line"]).or_else(location_line).filter(|n|*n>0)
+}
 fn summary(norm:&Option<Value>,audit:&Option<Value>,tables_converted:usize)->Value{
     let norm_changes=norm.as_ref().and_then(|n|n["changes"].as_array()).map_or(0,Vec::len);
     let norm_unresolved=norm.as_ref().and_then(|n|n["unresolved"].as_array()).map_or(0,Vec::len);
@@ -272,6 +276,7 @@ fn summary(norm:&Option<Value>,audit:&Option<Value>,tables_converted:usize)->Val
     let mut failed_checks=Vec::new();
     let mut prompt_total=0usize;
     let mut prompt_counts:BTreeMap<String,usize>=BTreeMap::new();
+    let final_lines:Vec<_>=norm.as_ref().and_then(|n|n["text"].as_str()).unwrap_or("").lines().collect();
     let mut review_prompts_sample=Vec::new();
     if let Some(a)=audit{
         for row in a["checks"].as_array().into_iter().flatten().filter(|r|r["status"]=="fail"){
@@ -288,12 +293,18 @@ fn summary(norm:&Option<Value>,audit:&Option<Value>,tables_converted:usize)->Val
             prompt_total=prompts.len();
             for row in prompts{
                 let code=row["code"].as_str().unwrap_or("UNKNOWN").to_owned();
-                *prompt_counts.entry(code).or_insert(0)+=1;
-                if review_prompts_sample.len()<10{
-                    let mut p=json!({"code":row["code"],"location":row["location"]});
-                    if let Some(msg)=row.get("message").and_then(Value::as_str){p["message"]=json!(trunc_str(msg,160));}
-                    review_prompts_sample.push(p);
+                let count=prompt_counts.entry(code).or_insert(0);
+                *count+=1;
+                if *count>1 { continue; }
+                let line=numeric_prompt_line(row);
+                let mut sample=json!({"code":row["code"],"location":row["location"],"line":line,"excerpt":null});
+                if let Some((number,text))=line.and_then(|n|final_lines.get(n-1).map(|text|(n,*text))){
+                    sample["location"]=json!(format!("line {number}"));
+                    let excerpt=row["excerpt"].as_str().filter(|s|!s.trim().is_empty()&&text.contains(s)).unwrap_or(text);
+                    sample["excerpt"]=json!(trunc_str(excerpt,160));
                 }
+                if let Some(msg)=row["message"].as_str(){sample["message"]=json!(trunc_str(msg,160));}
+                review_prompts_sample.push(sample);
             }
         }
     }
@@ -301,6 +312,8 @@ fn summary(norm:&Option<Value>,audit:&Option<Value>,tables_converted:usize)->Val
         "normalization_changes":norm_changes,
         "normalization_unresolved":norm_unresolved,
         "unresolved_items":unresolved_items,
+        "unresolved_items_basis":"normalizer_stage",
+        "review_prompts_sample_basis":"final_candidate",
         "tables_converted":tables_converted,
         "mechanical_status":audit.as_ref().and_then(|a|a["mechanical_status"].as_str()),
         "source_coverage":audit.as_ref().and_then(|a|a["source_coverage"].as_str()),
@@ -416,11 +429,15 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
         _=> (raw.clone(),0),
     };
     let normalization_started=std::time::Instant::now();
+    let mut normalization_detail=Map::new();
     let normalized=if let Some(s)=&raw_for_norm{
         let (n,fixed_point)=normalize::normalize_with_replay_proof(s,norm_opts)?;
+        normalization_detail.insert("normalize_with_proof".into(),json!(normalization_started.elapsed().as_millis()));
+        let replay_started=std::time::Instant::now();
         let t=n["text"].as_str().context("normalized text")?;
         ensure!(fixed_point&&replay(s,&n["changes"])?==t,
             "Normalization failed replay or idempotence verification");
+        normalization_detail.insert("replay".into(),json!(replay_started.elapsed().as_millis()));
         let mut slim_n=n.clone();
         if let Some(obj)=slim_n.as_object_mut(){obj.remove("text");}
         publish_record(&directory,&mut receipts,"normalization.json",&pretty(&slim_n)?)?;
@@ -439,8 +456,11 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     }else{stage(&mut events,3,"not_available",&mut progress);Value::Null};
     let note=directory.join("normalized.md");
     let acceptance_started=std::time::Instant::now();
+    let mut text_cache=acceptance::TextCache::default();
+    let mut accept_detail=Map::new();
+    let mut recheck_detail=Map::new();
     let audit=if normalized.is_some(){
-        let a=acceptance::accept(&note,&contract,Some(&resource_root),&rendering)?;
+        let a=acceptance::accept_cached(&note,&contract,Some(&resource_root),&rendering,&mut text_cache,&mut accept_detail)?;
         publish_record(&directory,&mut receipts,"acceptance.json",&pretty(&a)?)?;
         stage(&mut events,4,a["mechanical_status"].as_str().context("mechanical status")?,&mut progress);Some(a)
     }else{stage(&mut events,4,"blocked",&mut progress);None};
@@ -449,7 +469,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     let readback_started=std::time::Instant::now();
     stage(&mut events,5,"committing",&mut progress);
     if let Some(a)=&audit{
-        ensure!(acceptance::accept(&note,&contract,Some(&resource_root),&rendering)?==*a,
+        ensure!(acceptance::accept_cached(&note,&contract,Some(&resource_root),&rendering,&mut text_cache,&mut recheck_detail)?==*a,
             "Source, resource, candidate or evidence changed after acceptance; no final receipt was published");
     }
     if let Some(p)=&source_path{ensure!(files::snapshot(p)?["sha256"]==request["input"]["sha256"],"Original changed during processing");}
@@ -495,6 +515,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     }
     let timings=json!({
         "input_and_render":conversion_started.duration_since(started).as_millis(),
+        "normalize_detail":normalization_detail,"accept_detail":accept_detail,"recheck_detail":recheck_detail,
         "convert_tables":normalization_started.duration_since(conversion_started).as_millis(),
         "normalize_and_replay":mapping_started.duration_since(normalization_started).as_millis(),
         "rebase_mapping":acceptance_started.duration_since(mapping_started).as_millis(),
@@ -503,4 +524,27 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
         "total":started.elapsed().as_millis()
     });
     Ok((result,timings))
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn compact_prompts_cover_distinct_codes_and_quote_final_candidate() {
+        let norm=Some(json!({"text":"甲\n乙丙\n丁\n"}));
+        let mut prompts=vec![json!({"code":"RANGE","line":1});18];
+        prompts.push(json!({"code":"DOI","line":2,"excerpt":"丙"}));
+        prompts.push(json!({"code":"SOURCE_FIDELITY"}));
+        let audit=Some(json!({"review_prompts":prompts}));
+        let compact=summary(&norm,&audit,0);
+        let samples=compact["review_prompts_sample"].as_array().unwrap();
+        assert_eq!(samples.len(),3);
+        assert_eq!(samples[0]["location"],"line 1");
+        assert_eq!(samples[0]["excerpt"],"甲");
+        assert_eq!(samples[1]["line"],2);
+        assert_eq!(samples[1]["excerpt"],"丙");
+        assert!(samples[2]["line"].is_null());
+        assert_eq!(compact["review_prompts_by_code"]["RANGE"],18);
+    }
 }

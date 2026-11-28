@@ -333,7 +333,8 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
             }
             _=>unreachable!(),
         };
-        let sep=if previous.is_empty(){""}else if (previous=="heading"&&(matches!(k,"paragraph"|"translator_note"|"metadata"|"list")||ref_kind(k)))||(ref_kind(previous)&&ref_kind(k))||(previous=="metadata"&&k=="metadata"){"\n"}else{"\n\n"};
+        let nested=previous=="heading"&&k=="heading"&&crate::validate::direct_subheading(out.rsplit('\n').next().unwrap_or(""),&block);
+        let sep=if previous.is_empty(){""}else if nested||(previous=="heading"&&(matches!(k,"paragraph"|"translator_note"|"metadata"|"list")||ref_kind(k)))||(ref_kind(previous)&&ref_kind(k))||(previous=="metadata"&&k=="metadata"){"\n"}else{"\n\n"};
         offset+=sep.len();current_line+=sep.len();out.push_str(sep);
         let lines=block.bytes().filter(|b|*b==b'\n').count();let chars=block.chars().count();
         mapping.push(json!({"unit_id":uid,"kind":k,"scope":u["scope"],"source":u["source"],"start_line":current_line,"end_line":current_line+lines,

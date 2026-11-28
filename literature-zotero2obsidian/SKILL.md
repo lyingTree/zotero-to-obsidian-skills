@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.3
+version: v2.1.4
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -26,12 +26,12 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 ## 完整任务的完成入口
 
-1. 单次调用 `user_profile.preflight`（`query`/`item_key` + `create_work_dirs: true`）获取档案、Zotero 条目、`naming_plan`、`suggested_asset_bucket_relative` 与 `template_skeleton`。
+1. 单次调用 `user_profile.preflight`（`query`/`item_key` + `create_work_dirs: true`）从 `result.item_inspection.template_skeleton` 取模板，`result.naming_plan` 取笔记及附件路径，`result.work_dirs` 取工作目录。首次配置只核实候选目录及指定模板。
 2. 读取[写作速查表](references/writing-cheatsheet.md)；仅在遇到特例时按需打开对应子 skill，禁止通读全部 11 个子 skill、41 KB+ 模板 JS 脚本或 328 KB 全量术语表。
 3. 调用 `prepare_source_inventory.prepare_paper`（`compact: true`）准备源码（自动优先获取 arXiv TeX + 选择性 PDF 聚类 + 提取 `figure_candidates` + 输出本篇 `matched-glossary.md`）。
 4. 逐批将 `crop_batches` 中的文件绑定作为 `regions` 传给 `pdf_image_objects.render_page_regions_batch`，用 `crop_contact_sheet_destination` 生成拼图（多批时为各批指定独立文件名）（默认 `transparent: true`、`auto_trim`），仅看拼图微调异常裁框；DOCX 调用 `prepare_sources`。
-5. 按用户选择写完整译文或原文候选稿，在工作区核对译义、图注、公式和书目。需要篇外链接时调用 `vault_library.index`（`use_cache: true`）与 `vault_library.match_references_batch`，可使用[逐段复核入口](../literature-translate-zh/references/translation-review.md#逐段待办与范围计划)。
-6. 运行 `note_pipeline.process_markdown`（`preflight_resources: true`、`compact: true`、`write_normalized_to`、`force_lf: true`、`convert_markdown_tables: true`、`strip_display_trailing_punctuation: true`）。明确传入附件暂存根 `resource_root`。返回 `needs_resources` 时按行号与路径一次补齐，再运行验收。根据 `summary` 集中处理未决项。输入变更后才重跑，查看旧结果时读取回执。
+5. 按用户选择写完整译文或原文。数学图式保留完整 TeX，跨行跨列表头保留层级与合并范围，表号与式号沿用原文。章节紧邻的直接下级标题（H2 至 H6）无空行，参考文献用连续的 Markdown 有序列表。需要篇外链接时调用 `vault_library.index`（`use_cache: true`）与 `vault_library.match_references_batch`，可使用[逐段复核入口](../literature-translate-zh/references/translation-review.md#逐段待办与范围计划)。
+6. 运行 `note_pipeline.process_markdown`（`preflight_resources: true`、`compact: true`、`write_normalized_to`、`force_lf: true`、`convert_markdown_tables: true`、`strip_display_trailing_punctuation: true`）。明确传入附件暂存根 `resource_root`。返回 `needs_resources` 时按行号与路径一次补齐，再运行验收。有 `tex_structure` 时将其文件绑定传入 `contract: {schema_version: 1, tex_structure: <绑定>}`。按 `summary` 中的失败项和各类提示修复或记录核对依据。输入变更后才重跑，查看旧结果时读取回执。
 7. **默认已授权并必须写库收尾**：只要用户请求处理/整理某文献至 Obsidian（且未明确限制为仅要方案、审查或离线候选），请求本身即视为对 `[PIPE-C34]` 的授权；直接调用 `vault_publish.publish_standalone`（传流水线返回的 `receipt` 作为 `acceptance_receipt`、`authorized: true`、`asset_source_dir`、`report_output`）一次完成预检、冲突消歧、备份、写库与 SHA-256 回读，拿到 `verified_file_write` 后即汇报收工。**严禁仅写完部分 `candidate.md`、留有 `<!--PART-->` 占位符或未落盘 Obsidian `.md` 就提前结束对话**。
 
 测试时按 PDF / DOCX 提取、标题、作者单位、翻译、段落拼接、引文身份、链接组装、图表公式、空行格式等环节持续报告具体问题。未观察到的起因保持未知；只有输出缺失不能直接归因到 PDF 提取。
@@ -118,22 +118,13 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 | 10 | [literature-library-links](../literature-library-links/SKILL.md) | 参考文献指向库内其他文献的出链 | drafts/10-library.md、匹配记录 |
 | 11 | [literature-supplement-materials](../literature-supplement-materials/SKILL.md) | 提取 SI 文本、图、表和视频，按用户选择保留原文或翻译，合并为正文后章节（第 8 步前执行） | si.md、si-map.json、drafts/11-supplement.md |
 
-## 执行步骤
-
-1. **单次启动预检**：确认任务范围与配置，调用 `user_profile.preflight`（传 `query` / `item_key` + `create_work_dirs: true`）一次取得路径、Zotero 元数据、`naming_plan`、`suggested_asset_bucket_relative`、`template_skeleton` 与库外工作目录；仅在未初始化或字段失效时 `user_profile.patch`。先读[写作速查表](references/writing-cheatsheet.md)。
-2. **源码准备与术语匹配**：PDF / arXiv 条目优先调用 `prepare_source_inventory.prepare_paper`（传 `compact: true`、`work_dir`、`pdf_path`、`tex_target`、`glossary_path`），一次性完成 TeX 源码获取、选择性 PDF 聚类、`figure_candidates` 提取与本篇 `matched-glossary.md` 生成；DOCX 调用 `prepare_sources`。
-3. **批量裁图与视觉拼图**：逐批将 `crop_batches` 的文件绑定作为 `regions` 传给 `pdf_image_objects.render_page_regions_batch`（默认 `transparent: true`、`auto_trim`，配 `contact_sheet_destination`），集中审阅拼图并仅按需微调个别裁框。
-4. **候选撰写与流水线验收**：按 `template_skeleton` 与 `matched-glossary.md` 撰写候选稿（普通表格可写 GFM 语法），调用 `note_pipeline.process_markdown`（开 `preflight_resources: true`、`compact: true`、`write_normalized_to`、`force_lf: true`、`convert_markdown_tables: true`、`strip_display_trailing_punctuation: true`）或 `process_content`，仅核对返回的 `summary` 与未决位置；若需出链则用 `vault_library.index`（`use_cache: true`）+ `vault_library.match_references_batch`。
-5. **授权一步写库与收尾**：只要任务目标是处理/整理文献入库（未限缩为 `[PIPE-C35]` 离线候选/方案/审查），直接调用 `vault_publish.publish_standalone`（传流水线返回的 `receipt` 作为 `acceptance_receipt`、`authorized: true`、`asset_source_dir`、`report_output`），或 `plan_standalone` + `commit_markdown`（同样传入 `acceptance_receipt`）。写库计划若改写附件链接，先对计划候选重新验收。**必须实际生成 Obsidian 笔记并取得 `verified_file_write` 才可结束；返回后即进入终态，立即汇报实测路径与哈希收工。**
-6. **旧工作目录兼容**：仅当恢复既有 `complete_pdf_candidate_v1` 工作目录时，按该目录已有台账继续步骤（第 1–11 步子 skill、逐段 `run.json` 与 `complete_workflow` 入口）。
-
 ## 禁止事项（效率与收尾铁律）
 
 - **禁止递归扫描代码库或翻读旧笔记**：禁止遍历 `z2o` 源码、`target/`、`runtime/`，禁止预读全部 11 个子 skill，也禁止打开库内已有文献笔记“参考写法”（全部语法已集中在[写作速查表](references/writing-cheatsheet.md)与 `template_skeleton`）。
 - **禁止小步碎读与全量倾倒**：读取 `clean-source.md` / `clean-layout.md` 应按 **400–600 行大块**读取，禁止每次 100–150 行碎读消耗轮次；禁止整份读取 328 KB 全量术语表与 41 KB+ Templater 脚本；大 JSON 输出统一 `--output <file>`（注意 `z2o describe` 不支持 `--output` 且无需整份倾倒）。
 - **禁止未写库提前停在半途**：禁止只写出 PART 1、保留 `<!--PART-->` 占位符或停留在 `candidate.md` 尚未执行 `note_pipeline.process_markdown` 与 `vault_publish.publish_standalone` 时就自行结束。
 - **禁止退化渲染参数**：TeX 已成功时禁止设 `render_pages: "all"`；PDF 切图除像素诊断外禁止设 `transparent: false`。
-- **写库完成即终态**：`vault_publish.publish_standalone` / `commit_markdown` 返回 `verified_file_write` 且完成 SHA-256 / `WRITE-A04` / `WRITE-A05` 回读后，禁止调用 `obsidian` CLI、`Start-Sleep`、刷新客户端缓存或重复重跑检查，直接总结真实结果结束本轮任务。
+- **写库完成即终态**：`vault_publish.publish_standalone` / `commit_markdown` 返回 `verified_file_write` 且完成 SHA-256 / `WRITE-A04` / `WRITE-A05` 回读后，禁止调用 `obsidian` CLI、`Start-Sleep`、刷新客户端缓存或重复重跑检查，汇报文件写入与回读、机械验收、来源覆盖和未决项各自的实际状态。
 
 ## 验收标准
 
