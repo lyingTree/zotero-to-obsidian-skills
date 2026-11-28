@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.4
+version: v2.1.5
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -29,10 +29,10 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 1. 单次调用 `user_profile.preflight`（`query`/`item_key` + `create_work_dirs: true`）从 `result.item_inspection.template_skeleton` 取模板，`result.naming_plan` 取笔记及附件路径，`result.work_dirs` 取工作目录。首次配置只核实候选目录及指定模板。
 2. 读取[写作速查表](references/writing-cheatsheet.md)；仅在遇到特例时按需打开对应子 skill，禁止通读全部 11 个子 skill、41 KB+ 模板 JS 脚本或 328 KB 全量术语表。
 3. 调用 `prepare_source_inventory.prepare_paper`（`compact: true`）准备源码（自动优先获取 arXiv TeX + 选择性 PDF 聚类 + 提取 `figure_candidates` + 输出本篇 `matched-glossary.md`）。
-4. 逐批将 `crop_batches` 中的文件绑定作为 `regions` 传给 `pdf_image_objects.render_page_regions_batch`，用 `crop_contact_sheet_destination` 生成拼图（多批时为各批指定独立文件名）（默认 `transparent: true`、`auto_trim`），仅看拼图微调异常裁框；DOCX 调用 `prepare_sources`。
+4. 逐批将 `crop_batches` 的文件绑定原样作为 `regions` 传给 `pdf_image_objects.render_page_regions_batch`（保留绑定，不重建清单）；用 `crop_contact_sheet_destination` 生成拼图（多批各用独立文件名，默认 `transparent: true`、`auto_trim`），仅看拼图微调异常裁框。裁图目标须在库外暂存目录，发布时复用同一目录作 `asset_source_dir`；DOCX 调用 `prepare_sources`。
 5. 按用户选择写完整译文或原文。数学图式保留完整 TeX，跨行跨列表头保留层级与合并范围，表号与式号沿用原文。章节紧邻的直接下级标题（H2 至 H6）无空行，参考文献用连续的 Markdown 有序列表。需要篇外链接时调用 `vault_library.index`（`use_cache: true`）与 `vault_library.match_references_batch`，可使用[逐段复核入口](../literature-translate-zh/references/translation-review.md#逐段待办与范围计划)。
 6. 运行 `note_pipeline.process_markdown`（`preflight_resources: true`、`compact: true`、`write_normalized_to`、`force_lf: true`、`convert_markdown_tables: true`、`strip_display_trailing_punctuation: true`）。明确传入附件暂存根 `resource_root`。返回 `needs_resources` 时按行号与路径一次补齐，再运行验收。有 `tex_structure` 时将其文件绑定传入 `contract: {schema_version: 1, tex_structure: <绑定>}`。按 `summary` 中的失败项和各类提示修复或记录核对依据。输入变更后才重跑，查看旧结果时读取回执。
-7. **默认已授权并必须写库收尾**：只要用户请求处理/整理某文献至 Obsidian（且未明确限制为仅要方案、审查或离线候选），请求本身即视为对 `[PIPE-C34]` 的授权；直接调用 `vault_publish.publish_standalone`（传流水线返回的 `receipt` 作为 `acceptance_receipt`、`authorized: true`、`asset_source_dir`、`report_output`）一次完成预检、冲突消歧、备份、写库与 SHA-256 回读，拿到 `verified_file_write` 后即汇报收工。**严禁仅写完部分 `candidate.md`、留有 `<!--PART-->` 占位符或未落盘 Obsidian `.md` 就提前结束对话**。
+7. **默认已授权并必须写库收尾**：只要用户请求处理/整理某文献至 Obsidian（且未明确限制为仅要方案、审查或离线候选），请求本身即视为对 `[PIPE-C34]` 的授权；先逐项对照原文贡献、定理原号与交叉引用，交换图逐边核对起点、终点和标签，并留存行号与边表证据，再调用 `vault_publish.publish_standalone`（传流水线返回的 `receipt` 作为 `acceptance_receipt`、`authorized: true`、`asset_source_dir`、`report_output`）一次完成预检、冲突消歧、备份、写库与 SHA-256 回读。汇报写入、机械状态、实际来源复核范围，未核项标待核。**严禁仅写完部分 `candidate.md`、留有 `<!--PART-->` 占位符或未落盘 Obsidian `.md` 就提前结束对话**。
 
 测试时按 PDF / DOCX 提取、标题、作者单位、翻译、段落拼接、引文身份、链接组装、图表公式、空行格式等环节持续报告具体问题。未观察到的起因保持未知；只有输出缺失不能直接归因到 PDF 提取。
 

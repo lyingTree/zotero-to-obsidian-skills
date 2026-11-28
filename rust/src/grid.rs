@@ -20,7 +20,34 @@ fn endpoint(value:&Value,rows:&HashMap<&str,usize>,columns:&HashMap<&str,usize>)
     let first=candidates.next()?;if candidates.next().is_some(){None}else{Some(first)}
 }
 fn nonempty(v:&Value)->bool{!v.is_null()&&!v.as_str().is_some_and(|s|s.trim().is_empty())}
-fn rects(ranges:&[Rect])->String{format!("[{}]",ranges.iter().map(|(a,b,c,d)|format!("({a}, {b}, {c}, {d})")).collect::<Vec<_>>().join(", "))}
+fn one_rect(r:Option<&Rect>)->String{match r{Some((a,b,c,d))=>format!("({a},{b},{c},{d})"),None=>"none".into()}}
+fn header_cells(columns:&[Value])->String{
+    let first=columns.first().and_then(|c|c["id"].as_str());
+    let last=columns.last().and_then(|c|c["id"].as_str());
+    match(first,last){(Some(a),Some(b))if a==b=>format!(" [header.{a}]"),(Some(a),Some(b))=>format!(" [header.{a}..header.{b}]"),_=>String::new()}
+}
+fn uniform_row_shift(expected:&[Rect],actual:&[Rect])->Option<i64>{
+    if expected.is_empty()||expected.len()!=actual.len(){return None;}
+    let mut delta=None;
+    for(s,t)in expected.iter().zip(actual){
+        if s.2!=t.2||s.3!=t.3||s.1-s.0!=t.1-t.0{return None;}
+        let d=t.0 as i64-s.0 as i64;
+        if delta.is_some_and(|x|x!=d){return None;}delta=Some(d);
+    }
+    delta.filter(|d|*d!=0)
+}
+fn mismatch(expected:&[Rect],actual:&[Rect],columns:&[Value])->String{
+    let total=expected.len().max(actual.len());
+    let Some(first)=(0..total).find(|i|expected.get(*i)!=actual.get(*i))else{return String::new();};
+    let other=(0..total).filter(|i|expected.get(*i)!=actual.get(*i)).count();
+    let mut message=format!("Mismatch source {} vs target {}; target header row 0;",one_rect(expected.get(first)),one_rect(actual.get(first)));
+    if let Some(delta)=uniform_row_shift(expected,actual){
+        message.push_str(&format!(" all ranges shifted {delta:+} row{}; source row 0 is header.",if delta.abs()==1{""}else{"s"}));
+    }else{message.push_str(&format!(" {other}/{total} ranges differ."));}
+    let cells=header_cells(columns);
+    if message.chars().count()+cells.chars().count()<=160{message.push_str(&cells);}
+    message
+}
 pub fn check_merges(identity:&str,unit:Option<&Value>,data:&Value)->Vec<GridFinding>{
     let mut out=vec![];
     let(Some(rows),Some(columns))=(data["rows"].as_array(),data["columns"].as_array())else{return out;};
@@ -81,7 +108,7 @@ pub fn check_merges(identity:&str,unit:Option<&Value>,data:&Value)->Vec<GridFind
             expected_ranges.push((a,b,c,d));
         }
         expected_ranges.sort_unstable();
-        if expected_ranges!=ranges{fail(&mut out,"TABLE_MERGES_MISMATCH",identity,format!("Source merged ranges {} differ from target ranges {}.",rects(&expected_ranges),rects(&ranges)));}
+        if expected_ranges!=ranges{fail(&mut out,"TABLE_MERGES_MISMATCH",identity,mismatch(&expected_ranges,&ranges,columns));}
     }out
 }
 pub fn report(identity:&str,unit:Option<&Value>,data:&Value)->Value{

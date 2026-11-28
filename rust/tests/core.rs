@@ -546,6 +546,35 @@ fn grid_rejects_covered_values_overlap_and_ambiguous_dotted_ids(){
 }
 
 #[test]
+fn merge_mismatch_reports_first_pair_header_and_only_uniform_shift(){
+    let columns=json!([{"id":"c_000001","name":""},{"id":"c_000002","name":"$N=2$"},{"id":"c_000003","name":""},
+        {"id":"c_000004","name":"$N=3$"},{"id":"c_000005","name":""},{"id":"c_000006","name":""},{"id":"c_000007","name":""}]);
+    let rows=json!([{"id":"r_000001"},{"id":"r_000002"},{"id":"r_000003"},{"id":"r_000004"},{"id":"r_000005"}]);
+    let source=json!({"merges":[{"row_start":0,"row_end":0,"column_start":2,"column_end":3},
+        {"row_start":0,"row_end":0,"column_start":4,"column_end":7},
+        {"row_start":1,"row_end":1,"column_start":2,"column_end":3},
+        {"row_start":1,"row_end":1,"column_start":4,"column_end":5},
+        {"row_start":1,"row_end":1,"column_start":6,"column_end":7}]});
+    let check=|merges:Value|call("validate_delivery.check_merges",json!(["表1",source,{"columns":columns,"rows":rows,"merges":merges}]),json!({}));
+    let correct=check(json!([{"anchor":"header.c_000002","end":"header.c_000003"},
+        {"anchor":"header.c_000004","end":"header.c_000007"},{"anchor":"r_000001.c_000002","end":"r_000001.c_000003"},
+        {"anchor":"r_000001.c_000004","end":"r_000001.c_000005"},{"anchor":"r_000001.c_000006","end":"r_000001.c_000007"}]));
+    assert_eq!(correct["findings"],json!([]));assert_eq!(correct["source_fidelity"],"not_assessed");
+    let shifted=check(json!([{"anchor":"r_000001.c_000002","end":"r_000001.c_000003"},
+        {"anchor":"r_000001.c_000004","end":"r_000001.c_000007"},{"anchor":"r_000002.c_000002","end":"r_000002.c_000003"},
+        {"anchor":"r_000002.c_000004","end":"r_000002.c_000005"},{"anchor":"r_000002.c_000006","end":"r_000002.c_000007"}]));
+    let message=shifted["findings"][0]["message"].as_str().unwrap();
+    assert!(message.contains("(0,0,2,3) vs target (1,1,2,3)"));assert!(message.contains("target header row 0"));
+    assert!(message.contains("all ranges shifted +1 row"));assert!(message.chars().count()<=160,"{message}");
+    let mixed=check(json!([{"anchor":"header.c_000002","end":"header.c_000003"},{"anchor":"header.c_000004","end":"header.c_000007"},
+        {"anchor":"r_000001.c_000002","end":"r_000001.c_000003"},{"anchor":"r_000001.c_000004","end":"r_000001.c_000005"},
+        {"anchor":"r_000002.c_000006","end":"r_000002.c_000007"}]));
+    let message=mixed["findings"][0]["message"].as_str().unwrap();
+    assert!(message.contains("(1,1,6,7) vs target (2,2,6,7)"));assert!(message.contains("1/5 ranges differ"));
+    assert!(!message.contains("all ranges shifted"));assert!(message.chars().count()<=160,"{message}");
+}
+
+#[test]
 fn complete_native_mechanical_pipeline_preserves_receipts_and_rejects_changed_evidence(){
     use z2o_native::pipeline::{process,build_contract};
     let root=tempdir().unwrap();let source=root.path().join("原始文献.txt");fs::write(&source,b"source bytes").unwrap();

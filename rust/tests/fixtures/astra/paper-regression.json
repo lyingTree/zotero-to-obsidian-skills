@@ -1,0 +1,173 @@
+{
+  "schema_version": 1,
+  "source_fidelity": "not_assessed",
+  "paper": {
+    "citation": "Karaguler and Wei (2026)",
+    "title": "Persistent Mayer path homology and Mayer path Laplacian",
+    "version": "arXiv:2611.26982v1",
+    "locators": {
+      "intro_item_5": "main.tex:174-179",
+      "table_1": "main.tex:407-420",
+      "proposition_3_1": "main.tex:466-484",
+      "corollary_3_2": "main.tex:522-530",
+      "proposition_4_1": "main.tex:561-572",
+      "commutative_diagram": "main.tex:1301-1305"
+    }
+  },
+  "mechanical_checks": [
+    "交换图：节点集合与 (起点, 终点, 标签) 边集合逐项相等",
+    "定理编号：来源 kind/number 生成的目标标签与正文标题文字相等",
+    "交叉引用：每条引言引用文字等于所引结果的正文标题",
+    "引言第五项：两组结论标记同时出现"
+  ],
+  "manual_source_review": {
+    "status": "reviewed_excerpts",
+    "reviewed_at": "2026-11-29",
+    "reviewer": "implementation agent",
+    "method": "逐行阅读下列 main.tex 范围，手工抄录交换图节点和每条边的起终点、标签，以及定理原号和引言结论；不是自动语义判定。",
+    "checked": [
+      "main.tex:1301-1305 交换图有 7 个节点、9 条边；三条纵向映射均为从上往下 G_u 到 G_v 的包含 i",
+      "main.tex:466-484、522-530、561-572 的原号为 Proposition 3.1、Corollary 3.2、Proposition 4.1",
+      "main.tex:174-179 第五项同时给出 H_0^{3,2} 检测首个闭合前馈三角形的接触，以及最小非零特征值指示仅部分形成的前馈三角形组"
+    ],
+    "unverified": [
+      "候选中文译文的数学语义是否与英文原文完全等价（本样例只做结构及字面标记核对）",
+      "所列行号之外的论文内容",
+      "交付笔记中表格之外的排版与链接"
+    ]
+  },
+  "diagram": {
+    "nodes": [
+      "\\Omega_{n+N-q}^N(G_u)",
+      "\\Omega_{n}^N(G_u)",
+      "\\Omega_{n-q}^N(G_u)",
+      "\\Omega_{n+N-q,N-q}^N(u,v)",
+      "\\Omega_{n+N-q}^N(G_v)",
+      "\\Omega_{n}^N(G_v)",
+      "\\Omega_{n-q}^N(G_v)"
+    ],
+    "edges": [
+      {"from": "\\Omega_{n+N-q}^N(G_u)", "to": "\\Omega_{n}^N(G_u)", "label": "\\partial^{N-q}"},
+      {"from": "\\Omega_{n}^N(G_u)", "to": "\\Omega_{n-q}^N(G_u)", "label": "\\partial^{q}"},
+      {"from": "\\Omega_{n+N-q}^N(G_v)", "to": "\\Omega_{n}^N(G_v)", "label": "\\partial^{N-q}"},
+      {"from": "\\Omega_{n}^N(G_v)", "to": "\\Omega_{n-q}^N(G_v)", "label": "\\partial^{q}"},
+      {"from": "\\Omega_{n+N-q}^N(G_u)", "to": "\\Omega_{n+N-q}^N(G_v)", "label": "i"},
+      {"from": "\\Omega_{n}^N(G_u)", "to": "\\Omega_{n}^N(G_v)", "label": "i"},
+      {"from": "\\Omega_{n-q}^N(G_u)", "to": "\\Omega_{n-q}^N(G_v)", "label": "i"},
+      {"from": "\\Omega_{n+N-q,N-q}^N(u,v)", "to": "\\Omega_{n}^N(G_u)", "label": "d_{n+N-q}^{N-q}"},
+      {"from": "\\Omega_{n+N-q,N-q}^N(u,v)", "to": "\\Omega_{n+N-q}^N(G_v)", "label": "i"}
+    ],
+    "description_quote": "The following is a commutative diagram where all vertical maps are inclusion."
+  },
+  "results": [
+    {
+      "id": "functoriality",
+      "kind": "proposition",
+      "number": "4.1",
+      "locator": "main.tex:561-572",
+      "evidence": "f_* restricts to a morphism of N-chain complexes and defines a covariant functor DiGraph -> NCh; consequently H_n^{N,q} is a covariant functor."
+    },
+    {
+      "id": "rank_formula",
+      "kind": "proposition",
+      "number": "3.1",
+      "locator": "main.tex:466-484",
+      "evidence": "dim(im partial_1 o partial_2 | Omega_2^N) = |V| - |C| + rank(T)."
+    },
+    {
+      "id": "betti_formula",
+      "kind": "corollary",
+      "number": "3.2",
+      "locator": "main.tex:522-530",
+      "evidence": "beta_0^{3,1} = |C| - rank(T); beta_2^{3,2} = dim Omega_2^3 - |V| + |C| - rank(T) - rank(partial_3 | Omega_3^3)."
+    }
+  ],
+  "cross_references": [
+    {"id": "intro_functoriality", "result": "functoriality", "locator": "main.tex:149-150"},
+    {"id": "intro_rank", "result": "rank_formula", "locator": "main.tex:154-157"},
+    {"id": "intro_betti", "result": "betti_formula", "locator": "main.tex:154-157"}
+  ],
+  "intro_item_5": {
+    "locator": "main.tex:174-179",
+    "quote": "Comparing N=2 with N=3 separates the contacts that only close cycles from those that close feed-forward triangles, the class of H_0^{3,2} detects the first contact that closes a feed-forward triangle, and the smallest nonzero eigenvalue of the Mayer path Laplacian signals groups of feed-forward triangles that are only partly formed.",
+    "claims": [
+      {"id": "h0_first_contact", "markers": ["$H_0^{3,2}$", "首个闭合前馈三角形"]},
+      {"id": "eigenvalue_partly_formed", "markers": ["最小非零特征值", "仅部分形成"]}
+    ]
+  },
+  "correct": {
+    "headings": {
+      "functoriality": "命题4.1",
+      "rank_formula": "命题3.1",
+      "betti_formula": "推论3.2"
+    },
+    "cross_references": {
+      "intro_functoriality": "命题4.1",
+      "intro_rank": "命题3.1",
+      "intro_betti": "推论3.2"
+    },
+    "diagram": {
+      "nodes": [
+        "\\Omega_{n+N-q}^N(G_u)",
+        "\\Omega_{n}^N(G_u)",
+        "\\Omega_{n-q}^N(G_u)",
+        "\\Omega_{n+N-q,N-q}^N(u,v)",
+        "\\Omega_{n+N-q}^N(G_v)",
+        "\\Omega_{n}^N(G_v)",
+        "\\Omega_{n-q}^N(G_v)"
+      ],
+      "edges": [
+        {"from": "\\Omega_{n+N-q}^N(G_u)", "to": "\\Omega_{n}^N(G_u)", "label": "\\partial^{N-q}"},
+        {"from": "\\Omega_{n}^N(G_u)", "to": "\\Omega_{n-q}^N(G_u)", "label": "\\partial^{q}"},
+        {"from": "\\Omega_{n+N-q}^N(G_v)", "to": "\\Omega_{n}^N(G_v)", "label": "\\partial^{N-q}"},
+        {"from": "\\Omega_{n}^N(G_v)", "to": "\\Omega_{n-q}^N(G_v)", "label": "\\partial^{q}"},
+        {"from": "\\Omega_{n+N-q}^N(G_u)", "to": "\\Omega_{n+N-q}^N(G_v)", "label": "i"},
+        {"from": "\\Omega_{n}^N(G_u)", "to": "\\Omega_{n}^N(G_v)", "label": "i"},
+        {"from": "\\Omega_{n-q}^N(G_u)", "to": "\\Omega_{n-q}^N(G_v)", "label": "i"},
+        {"from": "\\Omega_{n+N-q,N-q}^N(u,v)", "to": "\\Omega_{n}^N(G_u)", "label": "d_{n+N-q}^{N-q}"},
+        {"from": "\\Omega_{n+N-q,N-q}^N(u,v)", "to": "\\Omega_{n+N-q}^N(G_v)", "label": "i"}
+      ]
+    },
+    "intro_item_5": "比较$N=2$与$N=3$可区分仅闭合环路的接触与闭合前馈三角形的接触：$H_0^{3,2}$检测首个闭合前馈三角形的接触，最小非零特征值指示仅部分形成的前馈三角形组。"
+  },
+  "wrong": {
+    "defects": [
+      "交换图三条纵向包含箭头画反，且增加了一个来源没有的 \\Omega_{n,q}^N(u,v) 节点",
+      "漏画对角映射 d_{n+N-q}^{N-q}",
+      "正文与引言的命题/推论编号被重排为 1、2、1",
+      "引言第五项只留下“几乎四倍”而丢掉 H_0^{3,2} 与最小非零特征值两条结论"
+    ],
+    "headings": {
+      "functoriality": "命题2",
+      "rank_formula": "命题1",
+      "betti_formula": "推论1"
+    },
+    "cross_references": {
+      "intro_functoriality": "命题1",
+      "intro_rank": "命题2",
+      "intro_betti": "推论1"
+    },
+    "diagram": {
+      "nodes": [
+        "\\Omega_{n+N-q}^N(G_u)",
+        "\\Omega_{n}^N(G_u)",
+        "\\Omega_{n-q}^N(G_u)",
+        "\\Omega_{n+N-q,N-q}^N(u,v)",
+        "\\Omega_{n,q}^N(u,v)",
+        "\\Omega_{n+N-q}^N(G_v)",
+        "\\Omega_{n}^N(G_v)",
+        "\\Omega_{n-q}^N(G_v)"
+      ],
+      "edges": [
+        {"from": "\\Omega_{n+N-q}^N(G_u)", "to": "\\Omega_{n}^N(G_u)", "label": "\\partial^{N-q}"},
+        {"from": "\\Omega_{n}^N(G_u)", "to": "\\Omega_{n-q}^N(G_u)", "label": "\\partial^{q}"},
+        {"from": "\\Omega_{n+N-q}^N(G_v)", "to": "\\Omega_{n}^N(G_v)", "label": "\\partial^{N-q}"},
+        {"from": "\\Omega_{n}^N(G_v)", "to": "\\Omega_{n-q}^N(G_v)", "label": "\\partial^{q}"},
+        {"from": "\\Omega_{n+N-q,N-q}^N(u,v)", "to": "\\Omega_{n+N-q}^N(G_u)", "label": "i"},
+        {"from": "\\Omega_{n,q}^N(u,v)", "to": "\\Omega_{n}^N(G_u)", "label": "i"},
+        {"from": "\\Omega_{n+N-q}^N(G_v)", "to": "\\Omega_{n+N-q,N-q}^N(u,v)", "label": "i"}
+      ]
+    },
+    "intro_item_5": "比较$N=2$与$N=3$可区分仅闭合环路的接触与闭合前馈三角形的接触，后者在成键骨架形成之后会涉及几乎四倍之多的滤过取值。"
+  }
+}
