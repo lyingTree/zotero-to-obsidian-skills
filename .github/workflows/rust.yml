@@ -126,8 +126,10 @@ jobs:
         run: |
           $asset = (Resolve-Path 'target/${{ matrix.target }}/release/z2o.exe').Path
           $sha = (Get-FileHash $asset).Hash
+          $uncOptions = @()
+          if ('${{ matrix.target }}' -eq 'x86_64-pc-windows-msvc') { $uncOptions += '-RequireUncInstall' }
           foreach ($hostExe in @('powershell.exe', 'pwsh.exe')) {
-            & $hostExe -NoProfile -ExecutionPolicy Bypass -File tests/runtime-state-path.ps1 -LocalAsset $asset -BuiltAsset $asset -LocalExpectedSha $sha -ScratchParent $env:RUNNER_TEMP
+            & $hostExe -NoProfile -ExecutionPolicy Bypass -File tests/runtime-state-path.ps1 -LocalAsset $asset -BuiltAsset $asset -LocalExpectedSha $sha -ScratchParent $env:RUNNER_TEMP @uncOptions
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Stage pinned PP-OCRv6 + ONNX Runtime bundle (releases and workflow_dispatch)

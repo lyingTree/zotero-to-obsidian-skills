@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory)][string]$LocalAsset,
   [Parameter(Mandatory)][string]$LocalExpectedSha,
   [string]$BuiltAsset,
+  [switch]$RequireUncInstall,
   [ValidateRange(1,100)][int]$TimeoutRounds = 1,
   [Parameter(Mandatory)][string]$ScratchParent
 )
@@ -168,15 +169,45 @@ try {
       if ([IO.File]::ReadAllText((Get-NativeIoPath $path)) -cne $raw) { throw "Changed profile on $phase" }
     }
   }
-  if ($scratch -match '^([A-Za-z]):\\') {
-    $share = '\\localhost\' + $Matches[1] + '$'
-    if ([IO.Directory]::Exists((Get-NativeIoPath $share))) {
-      $unc = $share + $scratch.Substring(2)
-      $env:Z2O_HOME = '\\?\unc\' + $unc.Substring(2) + '/shim/../unc-home'
-      $actual = & $bootstrap @argsForInstall
-      if ($actual -cne "$unc\unc-home\.z2o\runtime\$version\$target\z2o.exe" -or
-          ![IO.File]::Exists((Get-NativeIoPath "$unc\unc-home\.z2o\profile.json"))) { throw 'Extended UNC migration failed' }
-    } else { Write-Output "SKIP UNC fixture cannot access $share" }
+  $uncInstalled = $false
+  # shortRoot is a second owned temp directory and may be on a different volume.
+  foreach ($local in @($scratch,$shortRoot)) {
+    if ($local -notmatch '^([A-Za-z]):\\') { continue }
+    $unc = '\\localhost\' + $Matches[1] + '$' + $local.Substring(2)
+    if (![IO.Directory]::Exists((Get-NativeIoPath $unc))) { continue }
+    $src = Get-NativeIoPath "$unc\rename-probe"
+    [IO.File]::WriteAllText($src,'probe')
+    $canRename = $true
+    try { [IO.File]::Move($src,"$src.done") }
+    catch {
+      if ($_.Exception.GetBaseException().HResult -ne -2147024891) { throw }
+      $canRename = $false
+    }
+    $env:Z2O_HOME = '\\?\unc\' + $unc.Substring(2) + '/shim/../unc-home'
+    $dir = "$unc\unc-home\.z2o\runtime\$version\$target"
+    if (!$canRename) {
+      $failure = $null
+      try { & $bootstrap @argsForInstall | Out-Null } catch { $failure = $_ }
+      if (!$failure -or $failure.Exception.Message -notlike '*Atomic runtime rename denied*' -or
+          $failure.Exception.GetBaseException().HResult -ne -2147024891) { throw "Unexpected UNC install outcome: $failure" }
+      foreach ($name in 'z2o.exe','runtime.json') {
+        if ([IO.File]::Exists((Get-NativeIoPath "$dir\$name"))) { throw "Incomplete UNC install published $name" }
+      }
+      Write-Output "PASS denied UNC rename leaves no installed runtime or receipt at $dir"
+      continue
+    }
+    $actual = & $bootstrap @argsForInstall
+    $uncReceipt = Get-Content -LiteralPath (Get-NativeIoPath "$dir\runtime.json") -Raw | ConvertFrom-Json
+    if ($actual -cne "$dir\z2o.exe" -or $uncReceipt.sha256 -ne $LocalExpectedSha -or
+        (Get-FileHash -LiteralPath (Get-NativeIoPath $actual)).Hash -ne $LocalExpectedSha -or
+        ![IO.File]::Exists((Get-NativeIoPath "$unc\unc-home\.z2o\profile.json"))) { throw 'Extended UNC migration failed' }
+    Write-Output "PASS extended UNC installation, receipt and migration at $dir"
+    $uncInstalled = $true
+    break
+  }
+  if (!$uncInstalled) {
+    if ($RequireUncInstall) { throw 'Required positive UNC installation unavailable' }
+    Write-Output 'SKIP positive UNC installation: no accessible test share with verified rename capability'
   }
   foreach ($invalidHome in '\\server','\\server\','\\?\unc\localhost','\\?\UNC\server\','//?/UNC/server','///server','//server') {
     $env:Z2O_HOME = $invalidHome

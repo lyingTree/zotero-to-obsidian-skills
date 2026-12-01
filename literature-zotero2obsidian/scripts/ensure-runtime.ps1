@@ -395,7 +395,7 @@ try {
     $probe = Join-FilePath $stage '.probe-z2o.exe'
     Copy-Item -LiteralPath $source -Destination $probe
     if (-not (Test-Z2oRuntime $probe)) { throw "Staged runtime cannot start" }
-    Copy-Item -LiteralPath $probe -Destination $candidate
+    Copy-Item -LiteralPath $source -Destination $candidate
     if ((Get-Sha256 $candidate) -ne $expected) { throw "Staged runtime checksum mismatch" }
     if (Test-Path -LiteralPath $installed) {
       $backup = Join-FilePath $stage ('z2o-backup-' + [guid]::NewGuid().ToString('N'))
@@ -408,7 +408,15 @@ try {
           Start-Sleep -Milliseconds 250
         }
       }
-    } else { [IO.File]::Move($candidate, $installed) }
+    } else {
+      try { [IO.File]::Move($candidate, $installed) }
+      catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause.HResult -ne -2147024891) { throw }
+        throw [UnauthorizedAccessException]::new(
+          "Atomic runtime rename denied at $installed (0x80070005). Verify rename permission or select a writable Z2O_HOME.", $cause)
+      }
+    }
     Write-RuntimeReceipt (Get-Sha256 $installed)
     Complete-Runtime $region
     return
