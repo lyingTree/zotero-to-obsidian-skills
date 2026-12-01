@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.7
+version: v2.1.8
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -73,7 +73,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 - [PIPE-C17] 每篇文献独立修改候选稿。
 - [PIPE-C18] 每篇文献独立核验。
 - [PIPE-C19] 每篇文献独立记录处理结果。
-- [PIPE-C20] 不同条目可有界并行。
+- [PIPE-C20] 未经用户明确要求，禁止使用子代理。不同条目可有界并行。
 - [PIPE-C21] 按宿主资源、工具限流及用户要求确定并发上限，不使用固定任务数。
 - [PIPE-C22] 同一条目的内容步骤按依赖顺序执行。
 - [PIPE-C23] 提交前取得条目的独占写入权。
@@ -96,6 +96,9 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 - [PIPE-C40] 子步骤可独立调用。
 - [PIPE-C41] 按需读取同一 skills 根下的规则。
 - [PIPE-C42] 按需读取同一 skills 根下的工具说明。
+
+仅恢复既有 `complete_pdf_candidate_v1` 工作目录时执行 PIPE-C43 至 PIPE-C50：
+
 - [PIPE-C43] 完整生成任务采用[分阶段执行路线](references/execution-plan.md)。
 - [PIPE-C44] PDF 内容处理前生成[逐页来源材料](references/delivery-checks.md)。
 - [PIPE-C45] 最终候选建立[来源到交付物的索引](references/delivery-checks.md)。
@@ -104,6 +107,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 - [PIPE-C48] 对检查器的每条提示记录处置依据。
 - [PIPE-C49] 完整生成任务在结束前逐页核对来源覆盖。
 - [PIPE-C50] 完整生成任务在结束前逐对象核对来源内容。
+
 - [PIPE-C51] 只生成离线候选时按[离线候选模式](references/project-profile.md#离线候选模式)规划路径。
 - [PIPE-C52] 新建 PDF/DOCX 全文任务优先使用精简 Rust 流水线（`prepare_source_inventory.fetch_arxiv_tex` / `prepare_pdf_layout` → 撰写候选 → `note_pipeline.process_markdown` 或 `process_content` → `vault_publish.plan_standalone`）；仅在恢复既有 `complete_pdf_candidate_v1` 工作目录时沿用[完整流程入口](references/complete-workflow.md)。
 - [PIPE-C53] 仅当恢复既有 `complete_pdf_candidate_v1` 工作目录时在交付前运行 `inspect_workflow()`；常规精简流程以 `note_pipeline.process_markdown`（或 `process_content`）和 `vault_publish.plan_standalone` / `commit_markdown` 的回执与回读为准。

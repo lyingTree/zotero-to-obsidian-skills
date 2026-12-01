@@ -151,7 +151,8 @@ pub fn prepend_env_path(var:&str,dir:&Path)->std::ffi::OsString{
     }
     std::env::join_paths(paths).unwrap_or_else(|_|dir.as_os_str().to_os_string())
 }
-pub(crate) fn is_name_surrogate_reparse_tag(tag:u32)->bool{
+#[cfg(any(windows, test))]
+fn is_name_surrogate_reparse_tag(tag:u32)->bool{
     (tag&0x2000_0000)!=0||matches!(tag,0xA000_0003|0xA000_000C)
 }
 #[cfg(any(windows, test))]

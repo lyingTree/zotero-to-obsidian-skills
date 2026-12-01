@@ -28,6 +28,7 @@
 |---|---|
 | Zotero Desktop 本地 API | `z2o` 直接读取条目、集合和附件信息。 |
 | Obsidian 库目录 | `z2o` 直接写入并回读核验笔记和资源。 |
+| Obsidian Rich Table 插件 | 在目标库安装并启用此插件，以正确显示笔记中的 `rich-table` 表格。 |
 | `pdf-inspector`、`lopdf`、PdfCraft | PDF 文本与字体映射检查、版面处理及页面渲染。 |
 | `ppocr-rs`、`ort` | 通过 ONNX Runtime 运行 PP-OCRv6 及方向、版面和表格模型。 |
 | `zip`、`roxmltree`、`encoding_rs`、`chardetng` | 文档容器读取、XML 解析和文本编码处理。 |

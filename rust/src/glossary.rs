@@ -8,7 +8,19 @@ use unicode_casefold::UnicodeCaseFold;
 
 fn token_re()->&'static Regex {
     static RE:OnceLock<Regex>=OnceLock::new();
-    RE.get_or_init(||Regex::new(r"[A-Za-z][A-Za-z0-9]*").unwrap())
+    RE.get_or_init(||Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:\[[0-9]+\][A-Za-z][A-Za-z0-9]*)*").unwrap())
+}
+#[cfg(test)]
+mod tests {
+    use super::tokens;
+
+    #[test]
+    fn preserves_internal_ring_size_and_skips_trailing_citation() {
+        assert_eq!(
+            tokens("Cucurbit[6]uril cucurbit[7]uril[9] cucurbit[8]uril model[7]."),
+            ["cucurbit[6]uril", "cucurbit[7]uril", "cucurbit[8]uril", "model"]
+        );
+    }
 }
 fn tokens(text:&str)->Vec<String>{token_re().find_iter(text).map(|m|m.as_str().to_ascii_lowercase()).collect()}
 fn cells(line:&str)->Vec<String>{
