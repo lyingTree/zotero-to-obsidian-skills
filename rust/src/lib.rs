@@ -74,6 +74,11 @@ use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Full Rust target triple of this build (e.g. `x86_64-pc-windows-msvc`).
+const BUILD_TARGET: &str = env!("Z2O_BUILD_TARGET");
+/// The target name used for every `~/.z2o/runtime/<version>/<target>/` path.
+/// It is the full triple so the Rust installer and the bootstrap scripts agree.
+pub fn build_target() -> &'static str { BUILD_TARGET }
 pub const REFERENCE_VERSION: &str = "1.1.0";
 pub const OPERATIONS: &[&str] = &[
     "deterministic_stage_checks.snapshot",
@@ -253,6 +258,7 @@ pub const OPERATIONS: &[&str] = &[
     "user_profile.load",
     "user_profile.save",
     "user_profile.patch",
+    "user_profile.migrate_legacy",
     "user_profile.preflight",
     "prepare_source_inventory.inspect_tex_source",
     "prepare_source_inventory.prepare_tex_source",
@@ -382,7 +388,10 @@ pub fn bytes(v: &Value) -> Result<Vec<u8>> {
 pub fn encoded_bytes(v: &[u8]) -> Value { json!({"$bytes": STANDARD.encode(v)}) }
 
 pub fn path_text(p: &Path) -> Result<String> {
-    p.to_str().map(str::to_owned).ok_or_else(|| anyhow!("non-Unicode path: {p:?}"))
+    files::public_path(p)
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("non-Unicode path"))
 }
 
 pub fn describe() -> Value {
@@ -1121,8 +1130,11 @@ pub fn invoke(request: Value) -> Result<Value> {
         "prepare_source_inventory.install_ocr_package" => {
             let manifest=path(&c.positional("package_manifest")?)?;
             let expected=string(&c.required("expected_package_sha256")?,"expected_package_sha256")?;
-            let store=path(&c.required("store")?)?;c.finish()?;
-            ocr_backend::install_package(&manifest,&expected,&store,|i,n,label|eprintln!("[{i}/{n}] install OCR resource {label}"))?
+            // The store is fixed to ~/.z2o/runtime/<version>/<target>/ocr; a legacy
+            // `store` argument is accepted but ignored so the skill tree stays clean.
+            c.option("store",Value::Null);
+            c.finish()?;
+            ocr_backend::install_package(&manifest,&expected,Path::new(""),|i,n,label|eprintln!("[{i}/{n}] install OCR resource {label}"))?
         }
         "prepare_source_inventory.ocr_hardware_plan" => {
             let profile=string(&c.option("profile",json!("auto")),"profile")?;c.finish()?;
@@ -1460,6 +1472,12 @@ pub fn invoke(request: Value) -> Result<Value> {
             let root=if root.is_null(){None}else{Some(path(&root)?)};
             c.finish()?;
             user_profile::patch(patch,root.as_deref())?
+        }
+        "user_profile.migrate_legacy" => {
+            let root=c.option("skill_root",Value::Null);
+            let root=if root.is_null(){None}else{Some(path(&root)?)};
+            c.finish()?;
+            user_profile::migrate_legacy(root.as_deref())?
         }
         "user_profile.preflight" => {
             let root=c.option("skill_root",Value::Null);

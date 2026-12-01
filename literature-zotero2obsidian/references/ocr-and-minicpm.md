@@ -4,9 +4,9 @@
 
 ## 开箱即用（无首次安装询问）
 
-- 发行版通过 `install.ps1` / `install.sh` 与 `z2o package --ocr-bundle` 一体化安装：12 个 `literature-*` 技能、预编译 `z2o[.exe]` 与内置 PP-OCRv6 + ONNX Runtime（位于 `literature-zotero2obsidian/runtime/ocr/`，含 `package.json` 与 `package.sha256`）一次落盘并通过 SHA-256 完整性校验，**不存在首次运行“是否下载可选 OCR”弹窗**。
+- 发行版通过 `install.ps1` / `install.sh` 与 `z2o package --ocr-bundle` 一体化安装：12 个 `literature-*` 技能装到技能根，预编译 `z2o[.exe]` 与内置 PP-OCRv6 + ONNX Runtime 发布到用户状态目录 `~/.z2o/runtime/<version>/<target>/`（OCR 位于其下 `ocr/`，含 `package.json` 与 `package.sha256`），一次落盘并通过 SHA-256 完整性校验，**不存在首次运行“是否下载可选 OCR”弹窗**。技能目录不保留 `runtime/`，以便 Magpie 正常更新技能。
 - `z2o describe` 中的 `ocr_backend` 字段报告 `"qualification": "bundled_package"` 与实时自动发现结果 `bundled_status`（`available`、`source: "exe_adjacent" | "env" | "absent"`、`manifest_path`、`manifest_sha256`）。
-- 历史遗留的 `user/profile.json` 中若仍存有 `formula_table_enhancement: "unasked"`，运行时自动向后兼容为开箱即用模式，不触发任何阻断或询问。
+- 历史遗留的 `~/.z2o/profile.json`（或旧版技能目录 `user/profile.json`，由每次启动运行的引导脚本 `ensure-runtime` 或显式 `migrate-legacy` 迁移）中若仍存有 `formula_table_enhancement: "unasked"`，运行时自动向后兼容为开箱即用模式，不触发任何阻断或询问。
 - 所有 OCR 与表格结构识别结果均仅作**候选识别草稿**，固定携带 `"source_fidelity": "not_assessed"` 与 `"acceptance_ready": false`，绝不跳过对原页的独立视觉核对。
 
 ## 4 层零乱码防火墙（禁止输出乱码）
@@ -26,7 +26,7 @@
 |---|---|---|
 | `prepare_source_inventory.inspect_pdf_quality` | `source_pdf` | `expected_source_sha256`（可选；返回 `pdf-inspector` + `lopdf` 字体/CMap/乱码/表格/多栏诊断报告） |
 | `prepare_source_inventory.ocr_hardware_plan` | 无 | `profile`（可选，默认 `"auto"`；支持 `"auto"` / `"tiny"` / `"small"` / `"medium"`） |
-| `prepare_source_inventory.install_ocr_package` | `package_manifest` | `expected_package_sha256`（必填）、`store`（必填，目标安装目录；用于离线手工更新或自定义模型包导入） |
+| `prepare_source_inventory.install_ocr_package` | `package_manifest` | `expected_package_sha256`（必填）；固定发布到 `~/.z2o/runtime/<version>/<target>/ocr/`，旧 `store` 参数可传但被忽略（用于离线手工更新或自定义模型包导入，技能目录零写入） |
 | `prepare_source_inventory.inspect_ocr_package` | 无 | `package_manifest`（必填）、`expected_package_sha256`（必填）、`profile`（`"auto"`）、`layout`（`"auto"` / `"on"` / `"off"`） |
 | `prepare_source_inventory.recognize_ocr_png` | `image_path` | `package_manifest`（必填）、`expected_package_sha256`（必填）、`profile`（`"auto"`）、`layout`（`"auto"`）、`expected_image_sha256`（可选；返回含 `mojibake_audit` 与 `< 0.92` 复核提示） |
 | `prepare_source_inventory.recognize_ocr_png_accelerated` | `image_path` | `expected_image_sha256`（必填）、`package_manifest`（必填，CPU 清单）、`expected_package_sha256`（必填）、`gpu_package_manifest`（可选，需与 `expected_gpu_package_sha256` 成对）、`profile`（`"auto"`）、`layout`（`"auto"`）、`acceleration`（`"auto"` / `"cpu"` / `"gpu_required"`）、`timeout_seconds`（默认 `180`） |

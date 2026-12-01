@@ -112,13 +112,29 @@ mkdir -p "$BUNDLE_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR"
 
 MANIFEST="${BUNDLE_DIR}/package.json"
-Z2O_BIN="${BUNDLE_DIR}/skills/literature-zotero2obsidian/runtime/z2o"
+# The packaged executable lives inside the extracted bundle; the installer runs it
+# from this temporary staging area. `z2o install` publishes it into ~/.z2o/runtime,
+# so the skills tree never keeps a runtime subtree.
+Z2O_BIN="${BUNDLE_DIR}/skills/literature-zotero2obsidian/staged/z2o"
 chmod +x "$Z2O_BIN"
 MANIFEST_SHA="$(sha256_file "$MANIFEST")"
 
 mkdir -p "$SKILLS_ROOT"
-echo "==> Installing 12 literature-* skills, runtime/z2o, and any bundled OCR runtime into ${SKILLS_ROOT} ..."
+# Migrate a profile from a previously installed skill tree before the new files
+# replace it; `z2o install` also publishes the runtime to ~/.z2o first. A legacy
+# profile must not be silently dropped: a failed migration aborts the install
+# so the old tree stays intact and the user can retry.
+PREVIOUS_SKILL="$SKILLS_ROOT/literature-zotero2obsidian"
+if [ -f "$PREVIOUS_SKILL/user/profile.json" ]; then
+  if ! "$Z2O_BIN" migrate-legacy "$PREVIOUS_SKILL" >/dev/null; then
+    echo "Cannot migrate the legacy profile from $PREVIOUS_SKILL/user/profile.json" >&2
+    exit 1
+  fi
+fi
+
+echo "==> Installing 12 literature-* skills into ${SKILLS_ROOT} (runtime published to ~/.z2o/runtime) ..."
 "$Z2O_BIN" install "$MANIFEST" "$MANIFEST_SHA" "$SKILLS_ROOT"
-"${SKILLS_ROOT}/literature-zotero2obsidian/runtime/z2o" verify-install "$MANIFEST" "$MANIFEST_SHA" "$SKILLS_ROOT"
+# Verify with the staged executable; the runtime now lives under ~/.z2o, not the skill tree.
+"$Z2O_BIN" verify-install "$MANIFEST" "$MANIFEST_SHA" "$SKILLS_ROOT"
 
 echo "==> Rust skill installation complete (${VERSION}, ${TARGET})."

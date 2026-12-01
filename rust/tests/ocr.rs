@@ -1,6 +1,16 @@
 use serde_json::json;
+use anyhow::Result;
 use std::{fs,path::Path};
 use z2o_native::{ocr_backend,files};
+// install_package publishes into ~/.z2o/runtime/<version>/<target>/ocr; pass an
+// explicit temp home so each test is isolated without touching the process-wide
+// Z2O_HOME environment variable (which would race across parallel tests).
+fn isolated_home()->tempfile::TempDir{
+    tempfile::tempdir().unwrap()
+}
+fn install(home:&Path,manifest:&Path,digest:&str)->Result<serde_json::Value>{
+    ocr_backend::install_package_in(manifest,digest,Some(home),&mut |_,_,_|{})
+}
 fn fixture(root:&Path)->(std::path::PathBuf,String){
     let record=|name:&str| {
         let p=root.join(name);fs::write(&p,name.as_bytes()).unwrap();
@@ -159,6 +169,7 @@ fn actual_cpu_ocr_scan_with_verified_package(){
 
 #[test]
 fn offline_install_checks_every_profile_and_reuses_exact_package(){
+    let home=isolated_home();
     let root=tempfile::tempdir().unwrap();let source=root.path().join("source");fs::create_dir(&source).unwrap();
     let (manifest,_)=fixture(&source);
     let mut data:serde_json::Value=serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
@@ -166,35 +177,39 @@ fn offline_install_checks_every_profile_and_reuses_exact_package(){
     data["profiles"]["medium"]=data["profiles"]["tiny"].clone();
     data["profiles"]["medium"]["detector"]=json!({"path":"medium.onnx","sha256":files::digest(b"medium fixture")});
     let raw=serde_json::to_vec(&data).unwrap();fs::write(&manifest,&raw).unwrap();
-    let digest=files::digest(&raw);let store=root.path().join("store");
-    let install=||ocr_backend::install_package(&manifest,&digest,&store,|_,_,_|{});
-    let a=install().unwrap();assert_eq!(a["resource_count"],5);assert_eq!(a["runtime_loaded"],false);
+    let digest=files::digest(&raw);
+    let a=install(home.path(),&manifest,&digest).unwrap();assert_eq!(a["resource_count"],5);assert_eq!(a["runtime_loaded"],false);
     assert_eq!(a["reused_existing"],false);
-    let b=install().unwrap();assert_eq!(b["reused_existing"],true);
+    let b=install(home.path(),&manifest,&digest).unwrap();assert_eq!(b["reused_existing"],true);
     assert_eq!(b["package_manifest"],a["package_manifest"]);
     let installed=std::path::PathBuf::from(a["package_root"].as_str().unwrap());
     fs::write(installed.join("unexpected.dll"),b"not in manifest").unwrap();
-    assert!(install().is_err());
-    fs::remove_file(installed.join("unexpected.dll")).unwrap();
+    assert_eq!(install(home.path(),&manifest,&digest).unwrap()["reused_existing"],false);
+    assert!(!installed.join("unexpected.dll").exists());
     fs::write(&medium,b"changed").unwrap();
-    assert!(install().is_err());
+    assert!(install(home.path(),&manifest,&digest).is_err());
     assert_eq!(fs::read(installed.join("medium.onnx")).unwrap(),b"medium fixture");
 }
 #[test]
 fn offline_install_rejects_bad_unselected_model_before_creating_store(){
+    let home=isolated_home();
     let root=tempfile::tempdir().unwrap();let source=root.path().join("source");fs::create_dir(&source).unwrap();
     let (manifest,_)=fixture(&source);
     let mut data:serde_json::Value=serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     data["profiles"]["medium"]=data["profiles"]["tiny"].clone();
     data["profiles"]["medium"]["detector"]=json!({"path":"../escape.onnx","sha256":"0".repeat(64)});
     let raw=serde_json::to_vec(&data).unwrap();fs::write(&manifest,&raw).unwrap();
-    let store=root.path().join("store");
-    assert!(ocr_backend::install_package(&manifest,&files::digest(&raw),&store,|_,_,_|{}).is_err());
-    assert!(!store.exists());
+    // The exact store the installer publishes into, so a partial write is caught.
+    let store=home.path().join(".z2o").join("runtime")
+        .join(format!("v{}",z2o_native::ENGINE_VERSION))
+        .join(z2o_native::build_target()).join("ocr");
+    assert!(install(home.path(),&manifest,&files::digest(&raw)).is_err());
+    assert!(!store.exists(),"a rejected package must not create the OCR store");
 }
 
 #[test]
 fn explicit_table_model_resources_are_checked_before_runtime(){
+    let home=isolated_home();
     let root=tempfile::tempdir().unwrap();
     let (manifest,_)=fixture(root.path());
     let mut data:serde_json::Value=serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
@@ -204,14 +219,14 @@ fn explicit_table_model_resources_are_checked_before_runtime(){
         "model":{"path":"table.onnx","sha256":files::digest(b"table fixture")},
         "dictionary":{"path":"table.txt","sha256":files::digest(b"<td>\n</td>\n")}});
     let bytes=serde_json::to_vec(&data).unwrap();fs::write(&manifest,&bytes).unwrap();
-    let installed=ocr_backend::install_package(&manifest,&files::digest(&bytes),&root.path().join("store"),|_,_,_|{}).unwrap();
+    let installed=install(home.path(),&manifest,&files::digest(&bytes)).unwrap();
     assert_eq!(installed["resource_count"],6);
     // An ordinary OCR package inspection never loads optional table resources.
     let inspected=ocr_backend::inspect_package(&manifest,&files::digest(&bytes),"tiny","off").unwrap();
     assert_eq!(inspected["resources"].as_object().unwrap().len(),4);
     fs::write(root.path().join("table.onnx"),b"changed").unwrap();
     assert!(ocr_backend::recognize_table_png(&root.path().join("missing.png"),&manifest,&files::digest(&bytes),"tiny","off",None).is_err());
-    assert!(ocr_backend::install_package(&manifest,&files::digest(&bytes),&root.path().join("other"),|_,_,_|{}).is_err());
+    assert!(install(home.path(),&manifest,&files::digest(&bytes)).is_err());
 }
 
 

@@ -23,6 +23,7 @@ fn usage_json()->serde_json::Value{
             "package":"z2o package <source_root> <destination> [--ocr-bundle <ocr_dir>]",
             "install":"z2o install <package.json> <trusted_sha256> <skills_root>",
             "verify_install":"z2o verify-install <package.json> <trusted_sha256> <skills_root>",
+            "migrate_legacy":"z2o migrate-legacy [skill_root]     Move a legacy skill-local profile into ~/.z2o",
             "version":"z2o --version",
             "help":"z2o --help"
         },
@@ -52,7 +53,7 @@ fn describe_help_json()->serde_json::Value{
 }
 fn run()->Result<serde_json::Value>{
     let mut args=env::args_os().skip(1);
-    let cmd=args.next().ok_or_else(||anyhow!("use describe [operation|--all], invoke <request.json|->, package <source_root> <destination> [--ocr-bundle <ocr_dir>], install <package.json> <trusted_sha256> <skills_root>, verify-install <package.json> <trusted_sha256> <skills_root>, --version, or --help"))?;
+    let cmd=args.next().ok_or_else(||anyhow!("use describe [operation|--all], invoke <request.json|->, package <source_root> <destination> [--ocr-bundle <ocr_dir>], install <package.json> <trusted_sha256> <skills_root>, verify-install <package.json> <trusted_sha256> <skills_root>, migrate-legacy [skill_root], --version, or --help"))?;
     match cmd.to_str(){
         Some("--help"|"-h"|"help")=>{
             ensure!(args.next().is_none(),"unexpected argument; run `z2o --help` for usage");
@@ -73,6 +74,12 @@ fn run()->Result<serde_json::Value>{
             }
         }
         Some("--version")=>{ensure!(args.next().is_none(),"unexpected argument");Ok(json!({"engine":"rust","version":format!("v{ENGINE_VERSION}"),"engine_version":ENGINE_VERSION}))}
+        Some("verify-ocr-package")=>{
+            let dir=PathBuf::from(args.next().ok_or_else(||anyhow!("Expected OCR directory"))?);
+            ensure!(args.next().is_none() && dir.join("package.sha256").is_file(),"Expected sealed OCR directory");
+            let digest=z2o_native::ocr_backend::verify_installed_package(&dir)?;
+            Ok(json!({"sha256":digest}))
+        }
         Some("package")=>{
             let rest:Vec<_>=args.collect();
             let mut pos:Vec<PathBuf>=Vec::new();
@@ -109,6 +116,11 @@ fn run()->Result<serde_json::Value>{
             ensure!(args.next().is_none(),"unexpected argument");
             if cmd=="verify-install" {native_install::verify_install(&manifest,sha,&root)}
             else {native_install::install(&manifest,sha,&root,runtime_reports::progress_line)}
+        }
+        Some("migrate-legacy")=>{
+            let root=args.next().map(PathBuf::from);
+            ensure!(args.next().is_none(),"unexpected argument; usage: z2o migrate-legacy [skill_root]");
+            z2o_native::user_profile::migrate_legacy(root.as_deref())
         }
         Some("ocr-provider-worker")=>{
             let p=PathBuf::from(args.next().ok_or_else(||anyhow!("worker request file required"))?);
@@ -188,10 +200,14 @@ fn main()->ExitCode{
             if serde_json::to_writer(&mut out,&v).is_err() || writeln!(out).is_err(){return ExitCode::FAILURE;}
             ExitCode::SUCCESS
         }
-        Err(e)=>{
-            let stderr=io::stderr();let mut out=stderr.lock();
-            let _=serde_json::to_writer(&mut out,&json!({"schema_version":1,"error":"native_operation_failed","message":format!("{e:#}")}));
-            let _=writeln!(out);
+        Err(e) => {
+            let stderr = io::stderr();
+            let mut out = stderr.lock();
+            let _ = serde_json::to_writer(
+                &mut out,
+                &json!({"schema_version":1,"error":"native_operation_failed","message":files::error_text(&e)}),
+            );
+            let _ = writeln!(out);
             ExitCode::FAILURE
         }
     }

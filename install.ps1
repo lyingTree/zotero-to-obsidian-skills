@@ -112,9 +112,12 @@ try {
     throw "Bundle is missing package.json"
   }
   $manifestSha = Get-FileSha256Hex $manifestPath
-  $z2oExe = Join-Path $extractDir "skills\literature-zotero2obsidian\runtime\z2o.exe"
+  # The packaged executable lives inside the extracted bundle; the installer runs it
+  # from this temporary staging area. `z2o install` publishes it into ~/.z2o/runtime,
+  # so the skills tree never keeps a runtime subtree.
+  $z2oExe = Join-Path $extractDir "skills\literature-zotero2obsidian\staged\z2o.exe"
   if (-not (Test-Path $z2oExe)) {
-    throw "Bundle is missing precompiled runtime/z2o.exe"
+    throw "Bundle is missing its staged z2o.exe"
   }
 
   if (-not (Test-Path $SkillsRoot)) {
@@ -122,15 +125,27 @@ try {
   }
   $resolvedSkillsRoot = (Resolve-Path $SkillsRoot).Path
 
-  Write-Host "==> Installing 12 literature-* skills, runtime/z2o.exe, and any bundled OCR runtime into $resolvedSkillsRoot ..."
+  # Migrate a profile from a previously installed skill tree before the new
+  # files replace it; `z2o install` also publishes the runtime to ~/.z2o first.
+  # A legacy profile must not be silently dropped: a failed migration aborts
+  # the install so the old tree stays intact and the user can retry.
+  $previousSkill = Join-Path $resolvedSkillsRoot "literature-zotero2obsidian"
+  if (Test-Path (Join-Path $previousSkill "user\profile.json")) {
+    & $z2oExe migrate-legacy $previousSkill | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      throw "Cannot migrate the legacy profile from $previousSkill\user\profile.json"
+    }
+  }
+
+  Write-Host "==> Installing 12 literature-* skills into $resolvedSkillsRoot (runtime published to ~/.z2o/runtime) ..."
   $installOutput = & $z2oExe install $manifestPath $manifestSha $resolvedSkillsRoot
   if ($LASTEXITCODE -ne 0) {
     throw "z2o install failed with exit code $LASTEXITCODE"
   }
   Write-Host $installOutput
 
-  $installedZ2o = Join-Path $resolvedSkillsRoot "literature-zotero2obsidian\runtime\z2o.exe"
-  $verifyOutput = & $installedZ2o verify-install $manifestPath $manifestSha $resolvedSkillsRoot
+  # Verify with the staged executable; the runtime now lives under ~/.z2o, not the skill tree.
+  $verifyOutput = & $z2oExe verify-install $manifestPath $manifestSha $resolvedSkillsRoot
   if ($LASTEXITCODE -ne 0) {
     throw "z2o verify-install failed with exit code $LASTEXITCODE"
   }

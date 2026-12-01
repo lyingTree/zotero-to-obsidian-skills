@@ -93,7 +93,7 @@ jobs:
         working-directory: .
         shell: powershell
         run: |
-          foreach ($scriptFile in @('install.ps1', 'literature-zotero2obsidian/scripts/ensure-runtime.ps1')) {
+          foreach ($scriptFile in @('install.ps1', 'literature-zotero2obsidian/scripts/ensure-runtime.ps1', 'literature-zotero2obsidian/scripts/run-paper-stage.ps1')) {
             $tokens = $null
             $parseErrors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
@@ -116,6 +116,16 @@ jobs:
         run: cargo +1.95.0 test --locked --target ${{ matrix.target }}
       - name: Build release executable for the exact target
         run: cargo +1.95.0 build --locked --release --target ${{ matrix.target }}
+      - name: Test Windows reparse tags, offline install and replacement in PowerShell 5.1 and 7
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $asset = (Resolve-Path 'target/${{ matrix.target }}/release/z2o.exe').Path
+          $sha = (Get-FileHash $asset).Hash
+          foreach ($hostExe in @('powershell.exe', 'pwsh.exe')) {
+            & $hostExe -NoProfile -ExecutionPolicy Bypass -File tests/runtime-state-path.ps1 -LocalAsset $asset -BuiltAsset $asset -LocalExpectedSha $sha -ScratchParent $env:RUNNER_TEMP
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Stage pinned PP-OCRv6 + ONNX Runtime bundle (releases and workflow_dispatch)
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.bundle_ocr != false)
         shell: bash
@@ -283,9 +293,12 @@ jobs:
           bundle="$RUNNER_TEMP/z2o-rust-bundle-${{ matrix.target }}"
           ocr_bundle="$RUNNER_TEMP/z2o-ocr-bundle-${{ matrix.target }}"
           installed="$RUNNER_TEMP/z2o rust installed 中文"
+          # Isolate the user state directory so the install publishes the runtime into a
+          # throwaway ~/.z2o instead of the runner's real home.
+          z2o_home="$RUNNER_TEMP/z2o-home-${{ matrix.target }}"
           dist="$RUNNER_TEMP/release-dist-${{ matrix.target }}"
-          rm -rf "$bundle" "$installed" "$dist"
-          mkdir -p "$dist"
+          rm -rf "$bundle" "$installed" "$z2o_home" "$dist"
+          mkdir -p "$dist" "$z2o_home"
 
           "$exe" describe > "$RUNNER_TEMP/z2o-describe.json"
           if [[ -f "$ocr_bundle/package.json" ]]; then
@@ -299,11 +312,20 @@ jobs:
             digest="$(shasum -a 256 < "$bundle/package.json" | awk '{print $1}' | tr -d '\r')"
           fi
           [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-          PATH="" "$exe" install "$bundle/package.json" "$digest" "$installed" > "$RUNNER_TEMP/z2o-install-receipt.json"
+          Z2O_HOME="$z2o_home" PATH="" "$exe" install "$bundle/package.json" "$digest" "$installed" > "$RUNNER_TEMP/z2o-install-receipt.json"
+          # The runtime is published into ~/.z2o/runtime, and the skill tree keeps no runtime subtree.
+          if [[ -e "$installed/literature-zotero2obsidian/runtime" ]]; then
+            echo "skill tree must not contain a runtime subtree" >&2; exit 1
+          fi
+          # Resolve the exact published path rather than any stray executable.
+          # VERSION already carries the leading "v" (e.g. v2.1.5).
+          z2o_engine_version="$(tr -d '[:space:]' < VERSION)"
+          installed_exe="$z2o_home/.z2o/runtime/${z2o_engine_version}/${{ matrix.target }}/z2o${suffix}"
+          [[ -f "$installed_exe" ]] || { echo "runtime not published at $installed_exe" >&2; exit 1; }
           if [[ -f "$ocr_bundle/package.json" ]]; then
-            installed_exe="$installed/literature-zotero2obsidian/runtime/z2o${suffix}"
             "$installed_exe" describe | grep -q '"source":"exe_adjacent"'
           fi
+          export Z2O_HOME="$z2o_home"
           export Z2O_INSTALLED_SKILLS="$installed"
           export Z2O_INSTALL_MANIFEST="$bundle/package.json"
           export Z2O_INSTALL_RECEIPT="$RUNNER_TEMP/z2o-install-receipt.json"
@@ -323,7 +345,8 @@ jobs:
             (cd "$bundle" && zip -qr "$dist/z2o-skills-${{ matrix.target }}.zip" package.json skills)
           fi
           if [[ -f "$ocr_bundle/package.json" ]]; then
-            runtime="$bundle/skills/literature-zotero2obsidian/runtime"
+            # The packaged OCR bundle lives under the skill's staged/ subtree.
+            runtime="$bundle/skills/literature-zotero2obsidian/staged"
             if [[ "$RUNNER_OS" == "Windows" ]]; then
               powershell.exe -NoProfile -Command "Compress-Archive -Path '$runtime/ocr' -DestinationPath '$dist/z2o-ocr-${{ matrix.target }}.zip' -Force"
             else

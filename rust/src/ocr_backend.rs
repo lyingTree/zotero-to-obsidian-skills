@@ -3,7 +3,7 @@
 //! GPU initialisation, legacy process, or acceptance decisions.
 use anyhow::{anyhow,bail,ensure,Context,Result};
 use serde_json::{json,Map,Value};
-use std::{collections::HashSet,fs,io::Cursor,path::{Path,PathBuf},sync::Mutex,panic::{catch_unwind,AssertUnwindSafe}};
+use std::{collections::HashSet,fs,io::{Cursor,Write},path::{Path,PathBuf},sync::Mutex,panic::{catch_unwind,AssertUnwindSafe}};
 use ppocr_rs::{OcrLite,OcrOptions,LayoutAnalyzer,DocOrientationClassifier,Point,TextBlock,TableStructureRecognizer,CellDetector};
 use crate::{check_ledger,check_write,files,path,path_text,parse_json};
 
@@ -26,9 +26,17 @@ fn sha(v:&Value)->Result<&str>{
 fn binding(p:&Path)->Result<Value>{check_ledger::bind_file(p)}
 fn read_small(p:&Path,limit:u64)->Result<(Vec<u8>,Value)>{
     check_write::no_link(p)?;
-    ensure!(fs::metadata(p)?.len()<=limit,"Input exceeds evidence size budget: {}",p.display());
-    let (raw,b)=files::read_bound(p)?;
-    ensure!(raw.len() as u64<=limit&&binding(p)?==b,"File changed during loading");Ok((raw,b))
+    ensure!(
+        fs::metadata(p)?.len() <= limit,
+        "Input exceeds evidence size budget: {}",
+        files::public_path(p).display()
+    );
+    let (raw, b) = files::read_bound(p)?;
+    ensure!(
+        raw.len() as u64 <= limit && binding(p)? == b,
+        "File changed during loading"
+    );
+    Ok((raw, b))
 }
 fn available()->(u64,u64,usize){
     let mut sys=sysinfo::System::new();
@@ -156,15 +164,20 @@ fn verified_manifest(p:&Path,expected:&str)->Result<(Vec<u8>,Value,Value,PathBuf
     let data=parse_json(std::str::from_utf8(&raw)?)?;
     Ok((raw,manifest,data,root))
 }
-fn all_package_files(data:&Value,root:&Path,manifest:&Value)->Result<std::collections::BTreeMap<String,Value>>{
+/// Every declared resource of a package directory whose `package.json` is
+/// exactly the manifest named by `sha`. The manifest digest is re-proved here,
+/// so a caller that only holds a trusted hash cannot be fooled by swapped
+/// contents.
+pub(crate) fn declared_files(data:&Value,root:&Path,sha:&str)->Result<std::collections::BTreeMap<String,Value>>{
     let mut result=std::collections::BTreeMap::<String,Value>::new();
     let mut canonical=std::collections::BTreeMap::<PathBuf,String>::new();
+    let (raw,_)=read_small(&root.join("package.json"),MAX_MANIFEST_BYTES)?;
+    ensure!(files::digest(&raw)==sha,"OCR package manifest does not match its trusted SHA-256");
     for (label,row) in package_records(data)?{
         let raw=str_nonempty(&row["path"],label)?;
         let checked=resource(root,row,label)?;
         let p=path(&checked["path"])?;
-        ensure!(checked["path"]!=manifest["path"]&&raw!="package.json",
-            "Model assets must not alias the package manifest");
+        ensure!(raw!="package.json","Model assets must not alias the package manifest");
         if let Some(previous)=canonical.get(&p){ensure!(previous==raw,"Two different paths alias an OCR resource");}
         canonical.insert(p,raw.to_owned());
         if let Some(previous)=result.get(raw){ensure!(previous==&checked,"Conflicting OCR asset bindings");}
@@ -172,14 +185,30 @@ fn all_package_files(data:&Value,root:&Path,manifest:&Value)->Result<std::collec
     }
     Ok(result)
 }
-fn real_directory(p:&Path)->Result<()>{
-    let meta=fs::symlink_metadata(p)?;
-    ensure!(meta.is_dir()&&!files::is_linked(p,&meta),"OCR store must be a real directory: {}",p.display());
+fn real_directory(p: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(p)?;
+    ensure!(
+        meta.is_dir() && !files::is_linked(p, &meta),
+        "OCR store must be a real directory: {}",
+        files::public_path(p).display()
+    );
     Ok(())
 }
-fn check_installed_contents(root:&Path,expected:&std::collections::BTreeMap<String,Value>)->Result<()>{
+/// Copy resource records into owned values so a package can be re-published
+/// while the original manifest binding is still borrowed elsewhere.
+fn own_paths(assets:&std::collections::BTreeMap<String,Value>)->std::collections::BTreeMap<String,Value>{
+    assets.iter().map(|(k,v)|(k.clone(),v.clone())).collect()
+}
+fn check_installed_contents(root:&Path,expected:&std::collections::BTreeMap<String,Value>,manifest_sha:&str)->Result<()>{
+    check_installed_files(root,expected,manifest_sha,true)
+}
+/// Compare a concrete package directory against its declared resources. The
+/// `package.sha256` seal is our own publication evidence: it must hold the
+/// manifest digest, never be reported as an undeclared asset.
+fn check_installed_files(root:&Path,expected:&std::collections::BTreeMap<String,Value>,manifest_sha:&str,require_seal:bool)->Result<()>{
     let mut todo=vec![root.to_owned()];
     let mut seen=HashSet::new();
+    let mut seal=false;
     while let Some(dir)=todo.pop(){
         real_directory(&dir)?;
         for entry in fs::read_dir(dir)?{
@@ -189,16 +218,29 @@ fn check_installed_contents(root:&Path,expected:&std::collections::BTreeMap<Stri
             check_write::no_link(&p)?;
             let relative=p.strip_prefix(root)?.to_str().context("Non-UTF-8 package path")?.replace('\\',"/");
             if relative=="package.json"{continue;}
+            if relative=="package.sha256"{
+                let (raw,_)=read_small(&p,4096)?;
+                ensure!(std::str::from_utf8(&raw)?.trim()==manifest_sha,
+                    "OCR package seal does not name its manifest");
+                seal=true;continue;
+            }
             let b=expected.get(&relative).context("Unexpected file in installed OCR package")?;
             let current=binding(&p)?;
             ensure!(current["sha256"]==b["sha256"],"Installed OCR resource hash mismatch: {relative}");
             seen.insert(relative);
         }
     }
-    ensure!(seen.len()==expected.len(),"Installed OCR package lost a resource");Ok(())
+    ensure!(seen.len()==expected.len(),"Installed OCR package lost a resource");
+    ensure!(!require_seal||seal,"Installed OCR package lost its package.sha256 seal");Ok(())
 }
 
 pub type VerifiedPackageDir=(PathBuf,String,Vec<u8>,std::collections::BTreeMap<String,Value>);
+
+pub fn verify_installed_package(dir:&Path)->Result<String>{
+    let (_,digest,_,assets)=verify_package_directory(dir)?;
+    check_installed_contents(dir,&assets,&digest)?;
+    Ok(digest)
+}
 
 /// Verify an OCR package directory (`package.json`, optional `package.sha256`,
 /// and every declared runtime/model/dictionary resource) without loading ORT.
@@ -215,7 +257,7 @@ pub fn verify_package_directory(dir:&Path)->Result<VerifiedPackageDir>{
         ensure!(sha(&json!(expected))?==manifest_sha,"OCR_PACKAGE_MANIFEST_HASH_MISMATCH");
     }
     let data=parse_json(std::str::from_utf8(&raw)?)?;
-    let assets=all_package_files(&data,&root,&manifest)?;
+    let assets=declared_files(&data,&root,&manifest_sha)?;
     ensure!(!assets.is_empty(),"Empty OCR package");
     Ok((manifest_path,manifest_sha,raw,assets))
 }
@@ -234,7 +276,8 @@ fn probe_bundled_dir(dir:&Path)->Option<(PathBuf,String)>{
 }
 
 /// Auto-discover the bundled PP-OCRv6 runtime package shipped alongside `z2o`
-/// (`<exe_dir>/ocr/`) or overridden via `Z2O_OCR_PACKAGE_DIR`.
+/// (`<exe_dir>/ocr/`, i.e. `~/.z2o/runtime/<version>/<target>/ocr/`) or
+/// overridden via `Z2O_OCR_PACKAGE_DIR`.
 pub fn discover_bundled_package_with_source()->Option<(PathBuf,String,&'static str)>{
     if let Some(env_dir)=std::env::var_os("Z2O_OCR_PACKAGE_DIR"){
         if !env_dir.is_empty(){
@@ -288,32 +331,53 @@ pub fn open_bundled_engine(layout:&str)->Result<Option<Engine>>{
 /// Does not download, execute, unpack arbitrary archives, or load an ONNX library.
 /// The package's expected hash must be obtained independently of its contents.
 /// Every profile is checked, even if this machine would only select Tiny.
-pub fn install_package(manifest_path:&Path,expected_sha:&str,store:&Path,
+pub fn install_package(manifest_path:&Path,expected_sha:&str,_store:&Path,
     mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+    install_package_in(manifest_path,expected_sha,None,&mut progress)
+}
+/// Like [`install_package`] but resolves `~/.z2o` from an explicit home override
+/// (tests pass a temp dir so they never mutate the process-wide environment).
+pub fn install_package_in(manifest_path:&Path,expected_sha:&str,home:Option<&Path>,
+    progress:&mut dyn FnMut(usize,usize,&str))->Result<Value>{
     let (raw,manifest,data,source_root)=verified_manifest(manifest_path,expected_sha)?;
-    let assets=all_package_files(&data,&source_root,&manifest)?;
+    let digest=str_nonempty(&manifest["sha256"],"Package SHA-256")?.to_owned();
+    let assets=own_paths(&declared_files(&data,&source_root,&digest)?);
     ensure!(!assets.is_empty(),"Empty OCR package");
-    match fs::symlink_metadata(store){
-        Ok(_)=>real_directory(store)?,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>fs::create_dir_all(store)?,
-        Err(e)=>return Err(e.into()),
-    }
-    real_directory(store)?;
-    let store=files::canonical(store)?;
-    let digest=manifest["sha256"].as_str().context("Package SHA-256")?;
-    let destination=store.join(digest);
-    ensure!(source_root!=destination,"Use an external package as installation input");
-    let _lock=check_write::lock_target(&destination)?;
-    let reused=match fs::symlink_metadata(&destination){
-        Ok(_)=>{
-            real_directory(&destination)?;
-            let (_,_,installed,installed_root)=verified_manifest(&destination.join("package.json"),digest)?;
-            all_package_files(&installed,&installed_root,&manifest)?;
-            check_installed_contents(&destination,&assets)?;
-            true
-        },
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
-            let staging=tempfile::Builder::new().prefix(".pending-ocr-package-").tempdir_in(&store)?;
+    // The store is created only when it is published; an existing directory is
+    // validated in place and quarantined when it is stale, so a previous
+    // interruption never blocks recovery. The legacy `store` argument is ignored.
+    let store=crate::user_profile::state_root_from(home.map(Path::to_path_buf))?.join("runtime").join(format!("v{}",crate::ENGINE_VERSION))
+        .join(crate::build_target()).join("ocr");
+    let parent=store.parent().context("OCR store parent")?.to_owned();
+    let ready=||->bool{
+        read_small(&store.join("package.sha256"),4096).ok()
+            .and_then(|(raw,_)|String::from_utf8(raw).ok())
+            .is_some_and(|s|s.trim()==digest)
+            && verify_package_directory(&store).is_ok_and(|(_,s,_,_)|s==digest)
+            && check_installed_contents(&store,&assets,&digest).is_ok()
+    };
+    let reused = match fs::symlink_metadata(&store) {
+        Ok(m) => {
+            ensure!(
+                m.is_dir() && !files::is_linked(&store, &m),
+                "OCR store must be a real directory: {}",
+                files::public_path(&store).display()
+            );
+            ready()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => bail!(
+            "Cannot inspect the OCR store {}: {e}",
+            files::public_path(&store).display()
+        ),
+    };
+    if !reused{
+        check_write::ensure_state_path(&parent)?;
+        ensure!(!store.exists() || files::canonical(&source_root)?!=files::canonical(&store)?,"Use an external package as installation input");
+        let _lock=check_write::lock_target(&store)?;
+        let reused=ready();
+        if !reused{
+            let staging=tempfile::Builder::new().prefix(".stage-ocr-").tempdir_in(&parent)?;
             for (i,(relative,b)) in assets.iter().enumerate(){
                 let source=path(&b["path"])?;
                 let dest=staging.path().join(relative);
@@ -326,25 +390,40 @@ pub fn install_package(manifest_path:&Path,expected_sha:&str,store:&Path,
                     "OCR resource changed during installation: {relative}");
                 progress(i+1,assets.len(),relative);
             }
-            let p=staging.path().join("package.json");
-            {
-                use std::io::Write;
+            for (name,body) in [("package.json",raw.as_slice()),("package.sha256",format!("{digest}\n").as_bytes())]{
+                let p=staging.path().join(name);
                 let mut output=fs::OpenOptions::new().write(true).create_new(true).open(&p)?;
-                output.write_all(&raw)?;output.sync_all()?;
+                output.write_all(body)?;output.sync_all()?;
             }
-            check_installed_contents(staging.path(),&assets)?;
+            check_installed_files(staging.path(),&assets,&digest,false)?;
+            ensure!(verify_package_directory(staging.path()).is_ok_and(|(_,s,_,_)|s==digest),
+                "Staged OCR package differs from its manifest");
             ensure!(binding(manifest_path)?==manifest,"Source package manifest changed during installation");
-            ensure!(!destination.exists()&&!destination.is_symlink(),"Package destination appeared during installation");
-            fs::rename(staging.path(),&destination).context("Cannot publish verified OCR package")?;
-            check_installed_contents(&destination,&assets)?;
-            false
-        },
-        Err(e)=>return Err(e.into()),
-    };
-    let installed=binding(&destination.join("package.json"))?;
+            let backup=tempfile::tempdir_in(&parent)?;
+            let old=backup.path().join("ocr");
+            let had_old=store.try_exists()?;
+            if had_old{real_directory(&store)?;fs::rename(&store,&old)?;}
+            if let Err(error)=fs::rename(staging.path(),&store){
+                if had_old{
+                    if let Err(rollback)=fs::rename(&old,&store){
+                        let saved=backup.keep();
+                        bail!("OCR publication failed: {error}; restore failed: {rollback}; previous package at {}",files::public_path(&saved).display());
+                    }
+                }
+                return Err(error.into());
+            }
+            check_installed_contents(&store,&assets,&digest)?;
+        }
+        let installed=binding(&store.join("package.json"))?;
+        ensure!(installed["sha256"]==digest,"Installed manifest changed");
+        return Ok(json!({"schema_version":1,"package_manifest":installed,"package_root":path_text(&store)?,
+            "resource_count":assets.len(),"reused_existing":false,"execution_provider":"CPUExecutionProvider",
+            "runtime_loaded":false,"qualified":false,"boundary":"Hash-verified import only. Actual CPU inference, authenticity of the independent package hash, and distribution licensing are separate qualifications."}));
+    }
+    let installed=binding(&store.join("package.json"))?;
     ensure!(installed["sha256"]==digest,"Installed manifest changed");
-    Ok(json!({"schema_version":1,"package_manifest":installed,"package_root":path_text(&destination)?,
-        "resource_count":assets.len(),"reused_existing":reused,"execution_provider":"CPUExecutionProvider",
+    Ok(json!({"schema_version":1,"package_manifest":installed,"package_root":path_text(&store)?,
+        "resource_count":assets.len(),"reused_existing":true,"execution_provider":"CPUExecutionProvider",
         "runtime_loaded":false,"qualified":false,"boundary":"Hash-verified import only. Actual CPU inference, authenticity of the independent package hash, and distribution licensing are separate qualifications."}))
 }
 
@@ -460,11 +539,17 @@ impl Package{
         self.resources.insert("original_packaged_dictionary".into(),original);
         Ok(())
     }
-    fn verify(&self)->Result<()>{
-        for b in std::iter::once(&self.manifest).chain(self.resources.values()){
-            let p=path(&b["path"])?;check_write::no_link(&p)?;
-            ensure!(binding(&p)?==*b,"OCR_RESOURCE_CHANGED: {}",p.display());
-        }Ok(())
+    fn verify(&self) -> Result<()> {
+        for b in std::iter::once(&self.manifest).chain(self.resources.values()) {
+            let p = path(&b["path"])?;
+            check_write::no_link(&p)?;
+            ensure!(
+                binding(&p)? == *b,
+                "OCR_RESOURCE_CHANGED: {}",
+                files::public_path(&p).display()
+            );
+        }
+        Ok(())
     }
     fn get(&self,name:&str)->Result<PathBuf>{
         path(&self.resources.get(name).with_context(||format!("Missing OCR resource {name}"))?["path"])

@@ -1,24 +1,73 @@
-//! Skill-local persistent configuration. User state lives beside the skill,
-//! never in a generic home-directory config location.
-use anyhow::{anyhow,ensure,Context,Result};
-use serde_json::{json,Map,Value};
-use std::{fs,path::{Path,PathBuf}};
-use crate::{acceptance,check_write,files,path,path_text,pipeline,zotero_local};
+//! User state lives under the per-user runtime root `~/.z2o`, never beside the
+//! skill tree (which Magpie keeps pristine for updates) and never in a generic
+//! home-directory config location.
+#[cfg(not(windows))]
+use crate::acceptance;
+use crate::{check_write, files, path_text, pipeline, zotero_local};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde_json::{json, Map, Value};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
-pub const SKILL:&str="literature-zotero2obsidian";
-pub const RELATIVE:&str="user/profile.json";
-const MAX_BYTES:u64=256*1024;
-const PATH_FIELDS:&[&str]=&[
-    "zotero_local_api","zotero_data_dir","zotero_storage_dir","obsidian_vault_root",
-    "literature_root","template_root","glossary_path","assets_resource_dir","work_root","obsidian_cli",
+pub const SKILL: &str = "literature-zotero2obsidian";
+pub const RELATIVE: &str = "profile.json";
+pub const STATE_DIR: &str = ".z2o";
+/// Legacy skill-local location, migrated into `~/.z2o` on first touch.
+const LEGACY_RELATIVE: &str = "user/profile.json";
+const MAX_BYTES: u64 = 256 * 1024;
+const PATH_FIELDS: &[&str] = &[
+    "zotero_local_api",
+    "zotero_data_dir",
+    "zotero_storage_dir",
+    "obsidian_vault_root",
+    "literature_root",
+    "template_root",
+    "glossary_path",
+    "assets_resource_dir",
+    "work_root",
+    "obsidian_cli",
 ];
 
+pub(crate) fn state_root() -> Result<PathBuf> {
+    state_root_from(None)
+}
+/// Resolve `~/.z2o` from an explicit home override (tests pass a temp dir so
+/// they never mutate the process-wide environment), then `Z2O_HOME`, then the
+/// platform home. Every production entry point goes through this one function
+/// so config, OCR and the runner can never resolve different directories.
+pub(crate) fn state_root_from(home: Option<PathBuf>) -> Result<PathBuf> {
+    let home = home
+        .or_else(|| {
+            std::env::var_os("Z2O_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            std::env::var_os(key)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .context("Cannot resolve the user home directory for ~/.z2o; set Z2O_HOME")?;
+    #[cfg(windows)]
+    let home = files::win32_entry_path(&home)?;
+    #[cfg(not(windows))]
+    let home = std::path::absolute(home)?;
+    Ok(home.join(STATE_DIR))
+}
+/// Resolve the skill directory only to locate legacy state for migration. The
+/// skill tree is never written; all persistent state lives under `~/.z2o`.
 fn skill_root(explicit:Option<&Path>)->Result<PathBuf>{
     if let Some(p)=explicit{
-        let p=files::canonical(p)?;
-        ensure!(p.join("SKILL.md").is_file()&&p.file_name().and_then(|s|s.to_str())==Some(SKILL),
-            "skill_root must name the {SKILL} skill directory");
-        return Ok(p);
+        let c=files::canonical(p)?;
+        let nested=c.join(SKILL);
+        if !c.join("SKILL.md").is_file()&&nested.join("SKILL.md").is_file(){
+            return files::canonical(&nested);
+        }
+        return Ok(c);
     }
     let exe=files::canonical(&std::env::current_exe()?)?;
     let runtime=exe.parent().context("runtime directory")?;
@@ -26,6 +75,91 @@ fn skill_root(explicit:Option<&Path>)->Result<PathBuf>{
     ensure!(root.file_name().and_then(|s|s.to_str())==Some(SKILL),
         "Cannot locate {SKILL} from the running executable; pass skill_root explicitly");
     files::canonical(root)
+}
+/// One-time, idempotent migration of a legacy skill-local profile into
+/// `~/.z2o`. Called by the installer before replacing an old skill and by the
+/// runtime after Magpie hands over a new executable. Never overwrites an
+/// existing `~/.z2o/profile.json` and never writes inside the skill tree.
+pub fn migrate_legacy(skill_root:Option<&Path>)->Result<Value>{
+    migrate_legacy_in(skill_root,None)
+}
+/// Like [`migrate_legacy`] but resolves `~/.z2o` from an explicit home override
+/// (tests pass a temp dir so they never mutate the process-wide environment).
+pub fn migrate_legacy_in(skill_root:Option<&Path>,home:Option<&Path>)->Result<Value>{
+    let root=match skill_root{
+        Some(p)=>self::skill_root(Some(p))?,
+        None=>self::skill_root(None)?,
+    };
+    migrate_legacy_from(&root,home)
+}
+// Existing state is authoritative. Stop on unreadable or invalid state and
+// leave both files untouched so the owner can recover the original profile.
+fn valid_state_present(target: &Path) -> Result<bool> {
+    let inspect = || -> Result<bool> {
+        match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            result => {
+                let meta = result?;
+                ensure!(
+                    meta.is_file() && !files::is_linked(target, &meta),
+                    "expected a regular profile file"
+                );
+                ensure!(meta.len() <= MAX_BYTES, "profile exceeds size budget");
+            }
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(target)?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_BYTES,
+            "profile exceeds size budget"
+        );
+        let mut profile =
+            crate::parse_json(std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}'))?;
+        normalize_profile_paths(&mut profile)?;
+        validate(&profile)?;
+        Ok(true)
+    };
+    inspect().with_context(|| {
+        format!(
+            "Cannot use state profile {}",
+            files::public_path(target).display()
+        )
+    })
+}
+
+fn migrate_legacy_from(root:&Path,home:Option<&Path>)->Result<Value>{
+    let legacy=root.join(LEGACY_RELATIVE);
+    let target=state_root_from(home.map(Path::to_path_buf))?.join(RELATIVE);
+    let state_present = valid_state_present(&target)?;
+    if !legacy.try_exists()?{
+        return Ok(json!({"migrated":false,"reason":"no_legacy"}));
+    }
+    if state_present {
+        return Ok(json!({"migrated":false,"reason":"state_present"}));
+    }
+    ensure!(fs::metadata(&legacy)?.len()<=MAX_BYTES,"legacy profile exceeds size budget");
+    let raw=fs::read(&legacy)?;
+    ensure!(raw.len() as u64<=MAX_BYTES,"legacy profile exceeds size budget");
+    let mut profile = crate::parse_json(std::str::from_utf8(&raw)?.trim_start_matches('\u{feff}'))?;
+    let changed = normalize_profile_paths(&mut profile)?;
+    validate(&profile)?;
+    let parent=target.parent().context("state root")?;
+    let target = check_write::ensure_state_path(parent)?.join(RELATIVE);
+    // Re-check the destination only under the lock so two migrators cannot both publish.
+    let _lock=check_write::lock_target(&target)?;
+    if valid_state_present(&target)? {
+        return Ok(json!({"migrated":false,"reason":"state_present"}));
+    }
+    validate(&profile)?;
+    let raw = if changed {
+        serde_json::to_vec(&profile)?
+    } else {
+        raw
+    };
+    pipeline::publish_replace(&target,&raw)?;
+    Ok(json!({"migrated":true,"from":path_text(&legacy)?,"to":path_text(&target)?}))
 }
 pub fn defaults()->Value{
     json!({
@@ -83,38 +217,255 @@ fn looks_like_item_work_dir(p:&Path)->bool{
     }
     false
 }
-fn work_inside_vault(work:&Path,vault:&Path)->bool{
-    let w=acceptance::resolve(work).unwrap_or_else(|_|work.to_path_buf());
-    let v=acceptance::resolve(vault).unwrap_or_else(|_|vault.to_path_buf());
-    w==v || w.starts_with(&v)
+#[cfg(windows)]
+fn windows_path_within(work: &Path, vault: &Path) -> bool {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct HandleInfo {
+        attrs: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut HandleInfo) -> i32;
+        fn CompareStringOrdinal(a: *const u16, n: i32, b: *const u16, m: i32, ignore: i32) -> i32;
+    }
+    fn ordinal(a: &OsStr, b: &OsStr) -> bool {
+        let a: Vec<_> = a.encode_wide().collect();
+        let b: Vec<_> = b.encode_wide().collect();
+        unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2
+        }
+    }
+    fn identity(path: &Path) -> std::io::Result<(u32, [u32; 2])> {
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(0x02000000)
+            .open(path)?;
+        let mut info = HandleInfo::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info.volume, info.index))
+    }
+    // A local SMB share can start below the vault. Resolve its configured
+    // local root for comparison only; callers continue using the original path.
+    fn local_share(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::{Component, Prefix};
+        #[repr(C)]
+        struct ShareInfo {
+            name: *const u16,
+            kind: u32,
+            remark: *const u16,
+            permissions: u32,
+            max_uses: u32,
+            uses: u32,
+            path: *const u16,
+            password: *const u16,
+        }
+        #[link(name = "netapi32")]
+        extern "system" {
+            fn NetShareGetInfo(
+                server: *const u16,
+                share: *const u16,
+                level: u32,
+                info: *mut *mut ShareInfo,
+            ) -> u32;
+            fn NetApiBufferFree(info: *mut c_void) -> u32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetComputerNameW(name: *mut u16, len: *mut u32) -> i32;
+        }
+        let mut parts = path.components();
+        let Component::Prefix(prefix) = parts.next()? else {
+            return None;
+        };
+        let Prefix::VerbatimUNC(server, share) = prefix.kind() else {
+            return None;
+        };
+        if !ordinal(server, OsStr::new("localhost")) {
+            let mut name = [0; 256];
+            let mut len = name.len() as u32;
+            if unsafe { GetComputerNameW(name.as_mut_ptr(), &mut len) } == 0
+                || !ordinal(server, &OsString::from_wide(&name[..len as usize]))
+            {
+                return None;
+            }
+        }
+        let name: Vec<_> = share.encode_wide().chain(Some(0)).collect();
+        let mut info = std::ptr::null_mut();
+        if unsafe { NetShareGetInfo(std::ptr::null(), name.as_ptr(), 2, &mut info) } != 0 {
+            return None;
+        }
+        // NetShareGetInfo owns a NUL-terminated path until NetApiBufferFree.
+        let root = unsafe {
+            let raw = (*info).path;
+            let mut len = 0;
+            if !raw.is_null() && (*info).kind & 0xff == 0 {
+                while *raw.add(len) != 0 {
+                    len += 1;
+                }
+            }
+            let root = (len > 0).then(|| OsString::from_wide(std::slice::from_raw_parts(raw, len)));
+            NetApiBufferFree(info.cast());
+            root?
+        };
+        parts.next(); // rooted UNC separator
+        Some(Path::new(&root).join(parts.as_path()))
+    }
+    fn split(path: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+        let path = files::windows_path(path, true)?;
+        let path = local_share(&path).unwrap_or(path);
+        for ancestor in path.ancestors() {
+            match fs::canonicalize(ancestor) {
+                Ok(real) => return Ok((real, path.strip_prefix(ancestor).unwrap().to_owned())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+    fn check(work: &Path, vault: &Path) -> std::io::Result<bool> {
+        let (work, tail) = split(work)?;
+        let (vault, suffix) = split(vault)?;
+        let vault_id = identity(&vault)?;
+        for ancestor in work.ancestors() {
+            if identity(ancestor)? == vault_id {
+                let relative = work.strip_prefix(ancestor).unwrap().join(&tail);
+                let mut parts = relative.components();
+                return Ok(suffix.components().all(|v| {
+                    parts
+                        .next()
+                        .is_some_and(|w| ordinal(v.as_os_str(), w.as_os_str()))
+                }));
+            }
+        }
+        Ok(false)
+    }
+    check(work, vault).unwrap_or(true)
 }
-fn validate(profile:&Value)->Result<()>{
-    let m=profile.as_object().context("profile must be a JSON object")?;
-    ensure!(m.get("schema_version").and_then(Value::as_u64)==Some(1),"profile schema_version must be 1");
-    ensure!(m.get("skill").and_then(Value::as_str).unwrap_or(SKILL)==SKILL,"profile skill identity differs");
-    let paths=m.get("paths").and_then(Value::as_object).context("profile paths must be an object")?;
-    for (key,value) in paths{
-        ensure!(PATH_FIELDS.contains(&key.as_str()),"unknown profile path field: {key}");
-        ensure!(value.is_null()||value.as_str().is_some_and(|s|!s.trim().is_empty()&&s.trim()==s),
-            "profile path {key} must be null or nonempty trimmed text");
+
+fn work_inside_vault(work: &Path, vault: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_path_within(work, vault)
+    }
+    #[cfg(not(windows))]
+    {
+        let w = acceptance::resolve(work).unwrap_or_else(|_| work.to_path_buf());
+        let v = acceptance::resolve(vault).unwrap_or_else(|_| vault.to_path_buf());
+        w.starts_with(&v)
+    }
+}
+
+fn ensure_work_outside(work: &Path, vault: Option<&str>) -> Result<()> {
+    let Some(vault) = vault.map(Path::new) else {
+        return Ok(());
+    };
+    #[cfg(windows)]
+    if !vault.is_absolute()
+        && vault
+            .as_os_str()
+            .as_encoded_bytes()
+            .get(..2)
+            .is_some_and(|s| s.iter().all(|b| matches!(b, b'/' | b'\\')))
+    {
+        files::win32_entry_path(vault)?;
+    }
+    if vault.is_absolute() {
+        ensure!(
+            !work_inside_vault(work, vault),
+            "paths.work_root must reside strictly outside obsidian_vault_root"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn normalize_profile_paths(profile: &mut Value) -> Result<bool> {
+    let mut changed = false;
+    for group in ["paths", "templates"] {
+        if let Some(fields) = profile.get_mut(group).and_then(Value::as_object_mut) {
+            for (key, value) in fields {
+                let Some(raw) = value.as_str() else { continue };
+                if key != "zotero_local_api" && raw.starts_with(r"\\?\") {
+                    *value = json!(path_text(&files::win32_entry_path(Path::new(raw))?)?);
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+#[cfg(not(windows))]
+fn normalize_profile_paths(_: &mut Value) -> Result<bool> {
+    Ok(false)
+}
+fn validate(profile: &Value) -> Result<()> {
+    let m = profile
+        .as_object()
+        .context("profile must be a JSON object")?;
+    ensure!(
+        m.get("schema_version").and_then(Value::as_u64) == Some(1),
+        "profile schema_version must be 1 (integer)"
+    );
+    ensure!(
+        m.get("skill").is_none_or(|v| v.as_str() == Some(SKILL)),
+        "skill must be the string {SKILL}"
+    );
+    let paths = m
+        .get("paths")
+        .and_then(Value::as_object)
+        .context("profile paths must be an object")?;
+    for (key, value) in paths {
+        ensure!(
+            PATH_FIELDS.contains(&key.as_str()),
+            "unknown profile path field: {key}"
+        );
+        ensure!(
+            value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.trim() == s),
+            "paths.{key} must be null or nonempty trimmed text"
+        );
     }
     if let Some(wr)=paths.get("work_root").and_then(Value::as_str){
         let p=Path::new(wr);
         ensure!(p.is_absolute(),"paths.work_root must be an absolute path");
         ensure!(!looks_like_item_work_dir(p),
             "paths.work_root must be the shared base work directory (e.g. .../literature-pipeline-work/<Vault>), not a per-item subdirectory");
-        if let Some(vr)=paths.get("obsidian_vault_root").and_then(Value::as_str){
-            let vp=Path::new(vr);
-            if vp.is_absolute(){
-                ensure!(!work_inside_vault(p,vp),"paths.work_root must reside strictly outside obsidian_vault_root");
-            }
-        }
+        ensure_work_outside(p, paths.get("obsidian_vault_root").and_then(Value::as_str))?;
     }
-    if let Some(lib)=m.get("zotero_library").filter(|v|!v.is_null()){
-        let lm=lib.as_object().context("zotero_library must be an object or null")?;
-        ensure!(lm.get("type").and_then(Value::as_str).is_some_and(|s|matches!(s,"user"|"group")),"zotero_library.type must be user or group");
-        ensure!(lm.get("id").and_then(Value::as_u64).is_some(),"zotero_library.id must be an integer");
-        ensure!(lm.get("name").is_none_or(|v|v.is_null()||v.as_str().is_some()),"zotero_library.name must be string or null");
+    if let Some(lib) = m.get("zotero_library").filter(|v| !v.is_null()) {
+        let lm = lib
+            .as_object()
+            .context("zotero_library must be an object or null")?;
+        ensure!(
+            lm.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "user" | "group")),
+            "zotero_library.type must be user or group"
+        );
+        ensure!(
+            lm.get("id").and_then(Value::as_u64).is_some(),
+            "zotero_library.id must be an unsigned 64-bit integer"
+        );
+        ensure!(
+            lm.get("name")
+                .is_none_or(|v| v.is_null() || v.as_str().is_some()),
+            "zotero_library.name must be string or null"
+        );
     }
     if let Some(tpl)=m.get("templates").filter(|v|!v.is_null()){
         let tm=tpl.as_object().context("templates must be an object or null")?;
@@ -123,12 +474,55 @@ fn validate(profile:&Value)->Result<()>{
                 "templates.{k} must be null or nonempty trimmed text");
         }
     }
-    let preferences=m.get("preferences").and_then(Value::as_object).context("profile preferences must be an object")?;
-    ensure!(preferences.get("formula_table_enhancement").and_then(Value::as_str)
-        .is_some_and(|s|matches!(s,"bundled"|"unasked"|"native"|"ocr")),"formula_table_enhancement must be bundled, unasked, native or ocr");
-    ensure!(preferences.get("arxiv_tex_auto").is_none_or(Value::is_boolean),"arxiv_tex_auto must be boolean");
-    ensure!(preferences.get("transparent_figure").and_then(Value::as_str)
-        .is_none_or(|s|matches!(s,"preserve_original"|"white")),"transparent_figure must be preserve_original or white");
+    let preferences = m
+        .get("preferences")
+        .and_then(Value::as_object)
+        .context("profile preferences must be an object")?;
+    ensure!(
+        preferences
+            .get("formula_table_enhancement")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "bundled" | "unasked" | "native" | "ocr")),
+        "preferences.formula_table_enhancement must be bundled, unasked, native or ocr"
+    );
+    ensure!(
+        preferences
+            .get("arxiv_tex_auto")
+            .is_none_or(Value::is_boolean),
+        "preferences.arxiv_tex_auto must be boolean"
+    );
+    ensure!(
+        preferences
+            .get("transparent_figure")
+            .is_none_or(|v| matches!(v.as_str(), Some("preserve_original" | "white"))),
+        "preferences.transparent_figure must be preserve_original or white"
+    );
+    if let Some(provenance) = m.get("provenance") {
+        let fields = provenance
+            .as_object()
+            .context("provenance must be an object")?;
+        ensure!(
+            fields.get("recorded_by").is_none_or(Value::is_string),
+            "provenance.recorded_by must be a string"
+        );
+        if let Some(notes) = fields.get("notes") {
+            for (i, note) in notes
+                .as_array()
+                .context("provenance.notes must be an array of strings")?
+                .iter()
+                .enumerate()
+            {
+                ensure!(note.is_string(), "provenance.notes[{i}] must be a string");
+            }
+        }
+    }
+    if let Some(value) = m.get("updated_at").filter(|v| !v.is_null()) {
+        let stamp = value
+            .as_str()
+            .context("updated_at must be a timestamp string or null")?;
+        chrono::DateTime::parse_from_rfc3339(stamp)
+            .context("updated_at must be an RFC 3339 timestamp string")?;
+    }
     Ok(())
 }
 fn resolve_command_on_path(cmd:&str)->Option<PathBuf>{
@@ -160,18 +554,32 @@ fn cli_state(value:&Value)->Value{
         json!({"status":"command_not_found","value":raw,"kind":"command"})
     }
 }
-fn path_state(value:&Value)->Value{
-    let Some(raw)=value.as_str()else{return json!({"status":"not_configured"});};
-    let p=Path::new(raw);
-    if !p.is_absolute(){return json!({"status":"relative_path_rejected","value":raw});}
-    match fs::symlink_metadata(p){
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>json!({"status":"missing","value":raw}),
-        Err(e)=>json!({"status":"unreadable","value":raw,"reason":e.to_string()}),
-        Ok(m)=>{
-            let kind=if m.is_file(){"file"}else if m.is_dir(){"directory"}else{"other"};
-            match files::canonical(p){
-                Ok(actual)=>json!({"status":"ok","value":raw,"canonical":path_text(&actual).unwrap_or_else(|_|raw.to_owned()),"kind":kind}),
-                Err(e)=>json!({"status":"unreadable","value":raw,"reason":format!("{e:#}")}),
+fn path_state(value: &Value) -> Value {
+    let Some(raw) = value.as_str() else {
+        return json!({"status":"not_configured"});
+    };
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return json!({"status":"relative_path_rejected","value":raw});
+    }
+    match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!({"status":"missing","value":raw})
+        }
+        Err(e) => json!({"status":"unreadable","value":raw,"reason":e.to_string()}),
+        Ok(m) => {
+            let kind = if m.is_file() {
+                "file"
+            } else if m.is_dir() {
+                "directory"
+            } else {
+                "other"
+            };
+            match files::canonical(p) {
+                Ok(actual) => {
+                    json!({"status":"ok","value":raw,"canonical":path_text(&actual).unwrap_or_else(|_|raw.to_owned()),"kind":kind})
+                }
+                Err(e) => json!({"status":"unreadable","value":raw,"reason":files::error_text(&e)}),
             }
         }
     }
@@ -435,128 +843,531 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
     json!({"template_file":name,"template_kind":"markdown","frontmatter_keys":fm_keys,"headings":headings,"format_cues":markers})
 }
 pub fn locate(skill_root:Option<&Path>)->Result<Value>{
-    let root=match skill_root{
-        Some(p)=>{
-            let c=files::canonical(p)?;
-            let nested=c.join(SKILL);
-            if !c.join("SKILL.md").is_file()&&nested.join("SKILL.md").is_file(){
-                files::canonical(&nested)?
-            }else{
-                c
-            }
-        }
-        None=>self::skill_root(None)?,
+    locate_in(skill_root,None)
+}
+/// Like [`locate`] but resolves `~/.z2o` from an explicit home override.
+pub fn locate_in(skill_root:Option<&Path>,home:Option<&Path>)->Result<Value>{
+    let state = state_root_from(home.map(Path::to_path_buf))?;
+    locate_at(skill_root, &state)
+}
+
+fn locate_at(skill_root: Option<&Path>, state: &Path) -> Result<Value> {
+    let p = state.join(RELATIVE);
+    // Distinguish "absent" (creatable) from "present but unusable" instead of
+    // collapsing every metadata error into one writable flag.
+    let state_meta = fs::symlink_metadata(state);
+    let profile_meta = fs::symlink_metadata(&p);
+    // `exists` reports that something is present at the profile path (a file, a
+    // directory, or a symlink) so a directory is not mistaken for "no profile".
+    let exists = match &profile_meta {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     };
-    let p=root.join(RELATIVE);
-    let exists=p.is_file();
-    let writable=fs::symlink_metadata(&root).is_ok_and(|m|m.is_dir())&&!root.join(RELATIVE).is_symlink();
-    Ok(json!({"schema_version":1,"status":if exists{"configured"}else{"uninitialized"},
-        "skill_root":path_text(&root)?,"profile_path":path_text(&p)?,"exists":exists,"writable":writable,
-        "scope":"skill_local","generic_user_directory_used":false}))
+    // A metadata failure is "present but unusable", never "uninitialized": a
+    // permission error must not look like a creatable empty state.
+    let writable = !p.is_symlink()
+        && match &state_meta {
+            Ok(m) => m.is_dir() && !files::is_linked(state, m) && fs::read_dir(state).is_ok(),
+            Err(e) => {
+                e.kind() == std::io::ErrorKind::NotFound
+                    && state.parent().is_some_and(|d| d.is_dir())
+            }
+        };
+    let legacy = match self::skill_root(skill_root) {
+        Ok(root) => root.join(LEGACY_RELATIVE).is_file(),
+        Err(_) => false,
+    };
+    let status = if profile_meta
+        .as_ref()
+        .is_ok_and(|m| !m.is_dir() && !m.file_type().is_symlink())
+    {
+        "configured"
+    } else if profile_meta.is_ok() {
+        "unusable"
+    } else if profile_meta
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        "uninitialized"
+    } else {
+        "unusable"
+    };
+    Ok(json!({"schema_version":1,"status":status,
+        "state_root":path_text(state)?,"profile_path":path_text(&p)?,"exists":exists,"writable":writable,
+        "state_root_absent":state_meta.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "legacy_profile_present":legacy,
+        "scope":"user_state","generic_user_directory_used":false}))
 }
 pub fn load(skill_root:Option<&Path>,verify_paths:bool)->Result<Value>{
-    let loc=locate(skill_root)?;
-    let p=path(&loc["profile_path"])?;
-    let ocr_bundled=crate::ocr_backend::bundled_status();
-    if !p.is_file(){
-        let profile=defaults();
-        return Ok(json!({"schema_version":1,"status":"uninitialized","profile":profile,
-            "profile_path":loc["profile_path"],"onboarding_pending":false,"ocr_bundled_status":ocr_bundled,
-            "generic_user_directory_used":false}));
+    load_in(skill_root,verify_paths,None)
+}
+/// Like [`load`] but resolves `~/.z2o` from an explicit home override.
+pub fn load_in(
+    skill_root: Option<&Path>,
+    verify_paths: bool,
+    home: Option<&Path>,
+) -> Result<Value> {
+    // Reading never migrates: migration is its own write operation, invoked by
+    // the installer and the bootstrap script. A read of an uninitialized state
+    // must have no filesystem side effects.
+    let state = state_root_from(home.map(Path::to_path_buf))?;
+    let loc = locate_at(skill_root, &state)?;
+    let p = state.join(RELATIVE);
+    let ocr_bundled = crate::ocr_backend::bundled_status();
+    let meta = match fs::symlink_metadata(&p) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let profile = defaults();
+            return Ok(
+                json!({"schema_version":1,"status":"uninitialized","profile":profile,
+            "profile_path":loc["profile_path"],"legacy_profile_present":loc["legacy_profile_present"],
+            "onboarding_pending":false,"ocr_bundled_status":ocr_bundled,
+            "generic_user_directory_used":false}),
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Cannot inspect the profile at {}",
+                    files::public_path(&p).display()
+                )
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "profile path is a symbolic link; refusing to read: {}",
+            files::public_path(&p).display()
+        );
     }
     check_write::no_link(&p)?;
-    ensure!(fs::metadata(&p)?.len()<=MAX_BYTES,"profile exceeds size budget");
-    let(raw,b)=files::read_bound(&p)?;
-    ensure!(raw.len() as u64<=MAX_BYTES,"profile exceeds size budget");
-    let mut profile=crate::parse_json(std::str::from_utf8(&raw)?.trim_start_matches('\u{feff}'))?;
+    ensure!(
+        fs::metadata(&p)?.len() <= MAX_BYTES,
+        "profile exceeds size budget"
+    );
+    let (raw, b) = files::read_bound(&p)?;
+    ensure!(raw.len() as u64 <= MAX_BYTES, "profile exceeds size budget");
+    let mut profile = crate::parse_json(std::str::from_utf8(&raw)?.trim_start_matches('\u{feff}'))?;
+    normalize_profile_paths(&mut profile)?;
     validate(&profile)?;
-    let defaults=defaults();
-    for (k,v) in defaults.as_object().unwrap(){
-        if k!="updated_at"&&profile.get(k).is_none(){profile[k]=v.clone();}
+    let defaults = defaults();
+    for (k, v) in defaults.as_object().unwrap() {
+        if k != "updated_at" && profile.get(k).is_none() {
+            profile[k] = v.clone();
+        }
     }
-    let validation=if verify_paths{validate_paths(&profile)?}else{json!({"valid":null,"paths":{}})};
-    Ok(json!({"schema_version":1,"status":if validation["valid"]==false{"stale_paths"}else{"configured"},
+    let validation = if verify_paths {
+        validate_paths(&profile)?
+    } else {
+        json!({"valid":null,"paths":{}})
+    };
+    Ok(
+        json!({"schema_version":1,"status":if validation["valid"]==false{"stale_paths"}else{"configured"},
         "profile":profile,"profile_binding":b,"profile_path":loc["profile_path"],
         "validation":validation,"onboarding_pending":false,"ocr_bundled_status":ocr_bundled,
         "next_step":"Reuse the recorded paths; do not search again unless a recorded path is missing or the user changes it.",
-        "generic_user_directory_used":false}))
+        "generic_user_directory_used":false}),
+    )
 }
 pub fn save(profile:Value,skill_root:Option<&Path>)->Result<Value>{
+    save_in(profile,skill_root,None)
+}
+/// Like [`save`] but resolves `~/.z2o` from an explicit home override.
+pub fn save_in(
+    mut profile: Value,
+    _skill_root: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<Value> {
+    normalize_profile_paths(&mut profile)?;
     validate(&profile)?;
-    let loc=locate(skill_root)?;
-    let p=path(&loc["profile_path"])?;
-    let parent=p.parent().context("profile parent")?;
-    match fs::symlink_metadata(parent){
-        Ok(m)=>ensure!(m.is_dir()&&!files::is_linked(parent,&m),"Refusing a linked profile directory"),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>fs::create_dir_all(parent)?,
-        Err(e)=>return Err(e.into()),
-    }
-    let _lock=check_write::lock_target(&p)?;
-    let mut profile=profile;
-    profile["updated_at"]=json!(chrono::Utc::now().to_rfc3339());
-    let mut bytes=serde_json::to_vec_pretty(&profile)?;bytes.push(b'\n');
-    ensure!(bytes.len() as u64<=MAX_BYTES,"profile exceeds size budget");
-    pipeline::publish_replace(&p,&bytes)?;
-    let(raw,b)=files::read_bound(&p)?;
-    ensure!(raw==bytes&&b["sha256"]==files::digest(&bytes),"profile readback mismatch");
-    let saved=crate::parse_json(std::str::from_utf8(&raw)?)?;
-    Ok(json!({"schema_version":1,"status":"saved","profile":saved,"profile_binding":b,
-        "profile_path":loc["profile_path"],"scope":"skill_local","generic_user_directory_used":false}))
+    let state = state_root_from(home.map(Path::to_path_buf))?;
+    let p = check_write::ensure_state_path(&state)?.join(RELATIVE);
+    let _lock = check_write::lock_target(&p)?;
+    profile["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+    let mut bytes = serde_json::to_vec_pretty(&profile)?;
+    bytes.push(b'\n');
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "profile exceeds size budget"
+    );
+    validate(&profile)?;
+    pipeline::publish_replace(&p, &bytes)?;
+    let (raw, b) = files::read_bound(&p)?;
+    ensure!(
+        raw == bytes && b["sha256"] == files::digest(&bytes),
+        "profile readback mismatch"
+    );
+    let saved = crate::parse_json(std::str::from_utf8(&raw)?)?;
+    Ok(
+        json!({"schema_version":1,"status":"saved","profile":saved,"profile_binding":b,
+        "profile_path":path_text(&p)?,"scope":"user_state","generic_user_directory_used":false}),
+    )
 }
-pub fn patch(patch:Value,skill_root:Option<&Path>)->Result<Value>{
-    ensure!(patch.is_object(),"profile patch must be an object");
-    let current=if locate(skill_root)?.get("exists").and_then(Value::as_bool)==Some(true){
-        load(skill_root,false)?["profile"].clone()
-    }else{defaults()};
-    let mut merged=current;
-    merge(&mut merged,&patch);
-    save(merged,skill_root)
+pub fn patch(patch: Value, skill_root: Option<&Path>) -> Result<Value> {
+    patch_in(patch, skill_root, None)
 }
-pub fn arxiv_tex_enabled(profile:Option<&Value>)->bool{
-    profile.and_then(|p|p["preferences"]["arxiv_tex_auto"].as_bool()).unwrap_or(true)
+/// Like [`patch`] but resolves `~/.z2o` from an explicit home override.
+pub fn patch_in(patch: Value, _skill_root: Option<&Path>, home: Option<&Path>) -> Result<Value> {
+    ensure!(patch.is_object(), "profile patch must be an object");
+    let state = state_root_from(home.map(Path::to_path_buf))?;
+    let p = check_write::ensure_state_path(&state)?.join(RELATIVE);
+    // Hold the lock across read-merge-write so concurrent patches cannot drop
+    // one another's keys.
+    let _lock = check_write::lock_target(&p)?;
+    let current = match fs::symlink_metadata(&p) {
+        Ok(m) => {
+            ensure!(
+                !m.is_dir(),
+                "profile path is a directory: {}",
+                files::public_path(&p).display()
+            );
+            check_write::no_link(&p)?;
+            let (raw, _) = files::read_bound(&p)?;
+            ensure!(raw.len() as u64 <= MAX_BYTES, "profile exceeds size budget");
+            let mut v =
+                crate::parse_json(std::str::from_utf8(&raw)?.trim_start_matches('\u{feff}'))?;
+            validate(&v)?;
+            for (k, d) in defaults().as_object().unwrap() {
+                if k != "updated_at" && v.get(k).is_none() {
+                    v[k] = d.clone();
+                }
+            }
+            v
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => defaults(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut merged = current;
+    merge(&mut merged, &patch);
+    normalize_profile_paths(&mut merged)?;
+    validate(&merged)?;
+    merged["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+    let mut bytes = serde_json::to_vec_pretty(&merged)?;
+    bytes.push(b'\n');
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "profile exceeds size budget"
+    );
+    validate(&merged)?;
+    let _ = check_write::no_link(&p).or_else(|e| if p.exists() { Err(e) } else { Ok(()) })?;
+    pipeline::publish_replace(&p, &bytes)?;
+    let (raw, b) = files::read_bound(&p)?;
+    ensure!(
+        raw == bytes && b["sha256"] == files::digest(&bytes),
+        "profile readback mismatch"
+    );
+    let saved = crate::parse_json(std::str::from_utf8(&raw)?)?;
+    Ok(
+        json!({"schema_version":1,"status":"saved","profile":saved,"profile_binding":b,
+        "profile_path":path_text(&p)?,"scope":"user_state","generic_user_directory_used":false}),
+    )
 }
-pub fn formula_table_mode(profile:Option<&Value>)->&str{
-    profile.and_then(|p|p["preferences"]["formula_table_enhancement"].as_str()).unwrap_or("bundled")
+pub fn arxiv_tex_enabled(profile: Option<&Value>) -> bool {
+    profile
+        .and_then(|p| p["preferences"]["arxiv_tex_auto"].as_bool())
+        .unwrap_or(true)
 }
-pub fn ensure_profile_binding(profile:&Value)->Result<()>{
-    validate(profile).map_err(|e|anyhow!("invalid persisted profile: {e:#}"))
+pub fn formula_table_mode(profile: Option<&Value>) -> &str {
+    profile
+        .and_then(|p| p["preferences"]["formula_table_enhancement"].as_str())
+        .unwrap_or("bundled")
 }
-fn slugify_item_dir(title:&str,key:&str)->String{
-    let mut words=Vec::new();
-    let mut cur=String::new();
-    for ch in title.chars(){
-        if ch.is_ascii_alphanumeric(){
+pub fn ensure_profile_binding(profile: &Value) -> Result<()> {
+    validate(profile).map_err(|e| anyhow!("invalid persisted profile: {e:#}"))
+}
+fn slugify_item_dir(title: &str, key: &str) -> String {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
             cur.push(ch.to_ascii_lowercase());
-        }else if !cur.is_empty(){
+        } else if !cur.is_empty() {
             words.push(std::mem::take(&mut cur));
-            if words.len()>=6{break;}
+            if words.len() >= 6 {
+                break;
+            }
         }
     }
-    if !cur.is_empty()&&words.len()<6{words.push(cur);}
-    let mut slug=words.join("-");
-    if slug.len()>48{slug.truncate(48);slug=slug.trim_end_matches('-').to_owned();}
-    if slug.is_empty(){format!("item-{key}")}else{format!("{slug}-{key}")}
+    if !cur.is_empty() && words.len() < 6 {
+        words.push(cur);
+    }
+    let mut slug = words.join("-");
+    if slug.len() > 48 {
+        slug.truncate(48);
+        slug = slug.trim_end_matches('-').to_owned();
+    }
+    if slug.is_empty() {
+        format!("item-{key}")
+    } else {
+        format!("{slug}-{key}")
+    }
 }
-fn list_templates(template_root:Option<&str>)->Vec<String>{
-    let Some(dir)=template_root.map(Path::new).filter(|p|p.is_dir()) else{return vec![];};
-    let mut out=Vec::new();
-    if let Ok(rd)=fs::read_dir(dir){
-        for e in rd.flatten(){
-            let p=e.path();
-            if p.is_file()&&p.extension().and_then(|s|s.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("md")){
-                if let Some(name)=p.file_name().and_then(|s|s.to_str()){out.push(name.to_owned());}
+fn readable_file(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    match fs::File::open(p) {
+        Ok(mut f) => {
+            let mut probe = [0u8; 1];
+            f.read(&mut probe).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+fn readable_dir(p: &Path) -> bool {
+    p.is_dir() && fs::read_dir(p).is_ok()
+}
+fn list_templates(template_root: Option<&str>) -> Vec<String> {
+    let Some(dir) = template_root.map(Path::new).filter(|p| readable_dir(p)) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if readable_file(&p)
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    out.push(name.to_owned());
+                }
             }
         }
     }
     out.sort();
     out
 }
+fn canonical_dir(raw:Option<&str>)->Option<PathBuf>{
+    let raw=raw?.trim();
+    if raw.is_empty(){return None;}
+    let p=Path::new(raw);
+    if !readable_dir(p){return None;}
+    files::canonical(p).ok()
+}
+fn is_glossary(name:&str)->bool{name.eq_ignore_ascii_case("glossary.md")}
+fn md_templates(dir:&Path,exclude:Option<&Path>)->Vec<String>{
+    let exclude_canon=exclude.and_then(|p|files::canonical(p).ok());
+    // If the root itself cannot be canonicalized, we cannot prove any candidate
+    // lives directly inside it, so return no templates. This keeps enumeration
+    // consistent with is_eligible_template (which also rejects on a failed root
+    // canonicalization) instead of letting a candidate slip through.
+    let Ok(dir_canon)=files::canonical(dir) else{return Vec::new();};
+    let mut out=Vec::new();
+    if let Ok(rd)=fs::read_dir(dir){
+        for e in rd.flatten(){
+            let p=e.path();
+            if readable_file(&p)&&p.extension().and_then(|s|s.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("md")){
+                if let Some(name)=p.file_name().and_then(|s|s.to_str()){
+                    if is_glossary(name){continue;}
+                    // The resolved file must live directly in this root: its
+                    // canonical parent must equal the canonical root. This
+                    // rejects symlinks/junctions that point outside the root,
+                    // matching is_eligible_template's rule for mapped files.
+                    let p_canon=match files::canonical(&p){Ok(c)=>c,Err(_)=>continue};
+                    if p_canon.parent()!=Some(dir_canon.as_path()){continue;}
+                    // Exclude the file actually selected as the glossary, even if
+                    // it is not named glossary.md (e.g. an explicit terms.md path).
+                    if let Some(ref ex)=exclude_canon{
+                        if &p_canon==ex{continue;}
+                    }
+                    out.push(name.to_owned());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+/// Read-only resolution of the template/glossary selection. It never creates
+/// files and never writes the profile; callers persist a confirmed choice with
+/// `patch`. A unique, verified combination is returned as selected so the
+/// first-run prompt can be skipped entirely.
+fn config_selection(profile:&Value,item_type:Option<&str>,matched_tpl:Option<&str>,available:Option<&[String]>)->Value{
+    let paths=&profile["paths"];
+    let explicit_tpl=paths["template_root"].as_str();
+    let explicit_glossary=paths["glossary_path"].as_str();
+    let lit=paths["literature_root"].as_str();
+    let vault=paths["obsidian_vault_root"].as_str();
+    let mut roots:Vec<(PathBuf,String,String)>=Vec::new();
+    let mut explicit_invalid:Option<Value>=None;
+    if let Some(raw)=explicit_tpl.filter(|s|!s.trim().is_empty()){
+        match canonical_dir(Some(raw)){
+            Some(canonical)=>roots.push((canonical,raw.to_owned(),"explicit_template_root".into())),
+            None=>explicit_invalid=Some(json!({"field":"paths.template_root","value":raw,"reason":"configured path is not a readable directory"})),
+        }
+    }
+    for (base,label) in [(lit,"literature_root"),(vault,"vault_root")]{
+        let Some(base)=base.filter(|s|!s.trim().is_empty()) else{continue;};
+        let mut candidate=Path::new(base).join("template");
+        if !readable_dir(&candidate){continue;}
+        let Ok(canonical)=files::canonical(&candidate) else{continue;};
+        if roots.iter().any(|r|r.0==canonical){continue;}
+        candidate=canonical.clone();
+        roots.push((canonical,path_text(&candidate).unwrap_or_else(|_|base.to_owned()),label.into()));
+    }
+    let explicit_valid=explicit_invalid.is_none()&&explicit_tpl.is_some_and(|s|!s.trim().is_empty());
+    let chosen=if explicit_valid{roots.first().cloned()}else if roots.len()==1{roots.first().cloned()}else{None};
+    let mut checked:Vec<Value>=Vec::new();
+    for (canonical,display,source) in &roots{
+        checked.push(json!({"role":"template_root","path":display,"canonical":path_text(canonical).ok(),"source":source,"exists":true}));
+    }
+    if let Some(invalid)=&explicit_invalid{checked.push(json!({"role":"template_root","invalid":invalid}));}
+    // The file that will serve as the glossary must never be treated as a
+    // template. Resolve the effective glossary path first (explicit path, else
+    // the auto-discovered glossary.md in the chosen root / literature root), and
+    // exclude that exact file from template enumeration and eligibility. This
+    // prevents the case where an auto-selected glossary.md and a same-directory
+    // terms.md would otherwise let one real file serve two roles.
+    let glossary_exclude:Option<PathBuf>=explicit_glossary
+        .filter(|s|!s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p|readable_file(p))
+        .or_else(||chosen.as_ref().and_then(|(root,_,_)|{
+            let p=root.join("glossary.md");
+            if readable_file(&p){return Some(p);}
+            let alt=lit.map(|l|Path::new(l).join("template").join("glossary.md"));
+            alt.filter(|p|readable_file(p))
+        }));
+    // The eligible-template list for the chosen root. When the caller supplies a
+    // precomputed list (preflight enumerates once and reuses it for both the
+    // top-level output and the item-type selection), use it verbatim so a single
+    // preflight never enumerates twice. Otherwise enumerate here (unit tests and
+    // other read-only callers). All template branches and the mapping branches
+    // below resolve against this one list, so the selected file is always a
+    // member of the reported candidates.
+    let root_md:Vec<String>=match available{
+        Some(list)=>list.to_vec(),
+        None=>chosen.as_ref().map(|(root,_,_)|md_templates(root,glossary_exclude.as_deref())).unwrap_or_default(),
+    };
+    let in_root_md=|name:&str|root_md.iter().any(|n|n==name);
+    // A mapped template counts as existing only when it is a member of the same
+    // filtered candidate list, so the mapping branches can never select a file
+    // that is absent from the reported available_templates.
+    let mapped:Vec<Value>=chosen.as_ref().map(|(root,_,_)|{
+        let mut out=Vec::new();
+        if let Some(obj)=profile["templates"].as_object(){
+            for (ty,name) in obj{
+                let Some(name)=name.as_str().map(str::trim).filter(|s|!s.is_empty()) else{continue;};
+                if is_glossary(name){continue;}
+                let p=root.join(name);
+                out.push(json!({"item_type":ty,"file":name,"path":path_text(&p).ok(),"exists":in_root_md(name)}));
+            }
+        }
+        out
+    }).unwrap_or_default();
+    let mapped_existing=mapped.iter().any(|m|m["exists"]==true);
+    let template=match (chosen.as_ref(),item_type) {
+        (None,_)=>None,
+        (Some((root,_,_)),Some(_))=>{
+            if let Some(name)=matched_tpl.filter(|n|!n.trim().is_empty()){
+                let p=root.join(name);
+                if in_root_md(name){
+                    Some(json!({"file":name,"path":path_text(&p).ok(),"source":"type_mapping","exists":true}))
+                }else if root_md.len()==1{
+                    let p=root.join(&root_md[0]);
+                    Some(json!({"file":root_md[0],"path":path_text(&p).ok(),"source":"unique_template_in_root","exists":true}))
+                }else{
+                    Some(json!({"file":Value::Null,"source":"unresolved","exists":false,"available_templates":root_md,"mapped":mapped.clone()}))
+                }
+            }else if root_md.len()==1{
+                let p=root.join(&root_md[0]);
+                Some(json!({"file":root_md[0],"path":path_text(&p).ok(),"source":"unique_template_in_root","exists":true}))
+            }else{
+                Some(json!({"file":Value::Null,"source":"unresolved","exists":false,"available_templates":root_md,"mapped":mapped.clone()}))
+            }
+        }
+        (Some((_root,_,_)),None)=>{
+            if let Some(first)=mapped.iter().find(|m|m["exists"]==true).and_then(|m|m["file"].as_str()){
+                Some(json!({"file":Value::Null,"source":"profile_type_mapping","exists":true,"representative":first,"mapped":mapped.clone()}))
+            }else if !root_md.is_empty(){
+                Some(json!({"file":Value::Null,"source":"templates_for_item_type","exists":true,"available_templates":root_md,"mapped":mapped.clone()}))
+            }else{
+                Some(json!({"file":Value::Null,"source":"unresolved","exists":false,"available_templates":root_md,"mapped":mapped.clone()}))
+            }
+        }
+    };
+    let mut glossary_invalid:Option<Value>=None;
+    let glossary=match explicit_glossary.filter(|s|!s.trim().is_empty()){
+        Some(raw)=>{
+            let p=Path::new(raw);
+            if readable_file(p){Some(json!({"path":raw,"source":"explicit_glossary_path","exists":true}))}
+            else{
+                let item=json!({"role":"glossary_path","path":raw,"source":"explicit_glossary_path","exists":p.exists(),"readable":false,
+                    "reason":"configured path is not a readable file"});
+                checked.push(item.clone());
+                glossary_invalid=Some(item);
+                None
+            }
+        }
+        None=>chosen.as_ref().and_then(|(root,_,_)|{
+            let p=root.join("glossary.md");
+            if readable_file(&p){return Some(json!({"path":path_text(&p).ok(),"source":"template_root","exists":true}));}
+            let alt=lit.map(|l|Path::new(l).join("template").join("glossary.md"));
+            if let Some(alt)=alt.filter(|p|readable_file(p)){return Some(json!({"path":path_text(&alt).ok(),"source":"literature_root","exists":true}));}
+            None
+        }),
+    };
+    let status=if explicit_invalid.is_some()||glossary_invalid.is_some(){"invalid_configuration"}
+        else if roots.is_empty(){"not_configured"}
+        else if !explicit_valid&&roots.len()>1{"ambiguous"}
+        else if chosen.is_none(){"ambiguous"}
+        else if template.as_ref().is_some_and(|t|t["exists"]!=true){"template_missing"}
+        else if glossary.is_none(){"glossary_missing"}
+        else{"selected"};
+    let reason=match status{
+        "selected"=>match item_type{
+            Some(ty)=>format!("verified template root and glossary; item type {ty} maps to {}",
+                template.as_ref().and_then(|t|t["file"].as_str()).unwrap_or("template")),
+            None=>{
+                let usable=if mapped_existing{mapped.iter().filter(|m|m["exists"]==true).count()}
+                    else{root_md.len()};
+                format!("verified template root and glossary; {usable} usable type template(s) available")
+            },
+        },
+        "invalid_configuration"=>if glossary_invalid.is_some(){
+            "the configured glossary_path is not a readable file; list the discovered candidates and ask once".to_owned()
+        }else{
+            "the configured template_root is not a readable directory; list the discovered candidates and ask once".to_owned()
+        },
+        "not_configured"=>"no configured or discoverable template directory under the known vault".to_owned(),
+        "ambiguous"=>"more than one candidate template directory; ask once with the listed candidates".to_owned(),
+        "template_missing"=>"template directory resolved but no readable Markdown template matches this item type".to_owned(),
+        "glossary_missing"=>"template directory resolved but glossary.md is missing or unreadable".to_owned(),
+        _=>"template selection unresolved".to_owned(),
+    };
+    json!({"schema_version":1,"status":status,"requires_user_confirmation":status!="selected",
+        "reason":reason,"item_type":item_type,"matched_template":matched_tpl,
+        "template_root":chosen.as_ref().map(|c|c.1.clone()),
+        "template_root_canonical":chosen.as_ref().and_then(|c|path_text(&c.0).ok()),
+        "template":template,"glossary":glossary,"glossary_invalid":glossary_invalid,"templates":mapped,
+        "glossary_exclude":glossary_exclude.as_ref().and_then(|p|path_text(p).ok()),
+        "available_templates":root_md,
+        "candidates":roots.iter().map(|(c,d,s)|json!({"path":d,"canonical":path_text(c).ok(),"source":s})).collect::<Vec<_>>(),
+        "checked":checked})
+}
 pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&str>,storage_override:Option<&Path>,create_work_dirs:bool)->Result<Value>{
-    let loaded=load(skill_root,true)?;
+    preflight_in(skill_root,query,item_key,storage_override,create_work_dirs,None)
+}
+/// Like [`preflight`] but resolves `~/.z2o` from an explicit home override.
+pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&str>,storage_override:Option<&Path>,create_work_dirs:bool,home:Option<&Path>)->Result<Value>{
+    let loaded=load_in(skill_root,true,home)?;
     let profile=&loaded["profile"];
     let api_url=profile["paths"]["zotero_local_api"].as_str().unwrap_or("http://127.0.0.1:23119/api");
     let zotero_probe=zotero_local::probe_api(api_url);
-    let available_templates=list_templates(profile["paths"]["template_root"].as_str());
+    // Enumerate the chosen root's eligible templates exactly once for this whole
+    // preflight, then hand the very same list to every config_selection call
+    // (base + item-type). This guarantees the top-level available_templates and
+    // the nested candidate list can never disagree, and the mapping branches
+    // resolve against the same list.
+    let base_selection=config_selection(profile,None,None,None);
+    let available_templates:Vec<String>=match base_selection["available_templates"].as_array(){
+        Some(list)=>list.iter().filter_map(|v|v.as_str().map(str::to_owned)).collect(),
+        None=>list_templates(profile["paths"]["template_root"].as_str()),
+    };
+    let available_slice:Option<&[String]>=Some(&available_templates);
     let lib_obj=profile.get("zotero_library").filter(|v|v.is_object())
         .or_else(||zotero_probe.get("library").filter(|v|v.is_object()));
     let lib_type=lib_obj.and_then(|v|v["type"].as_str()).unwrap_or("user");
@@ -581,10 +1392,14 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
                                 "key":it["key"],"itemType":it["data"]["itemType"],"title":it["data"]["title"],
                                 "date":it["data"]["date"],"collections":it["data"]["collections"],
                             })).collect();
-                            if hits.len()==1{selected_key=hits[0]["key"].as_str().map(str::to_owned);}
-                            search_summary=json!({"returned_count":res["returned_count"],"total_results":res["total_results"],"hits":hits});
+                            if hits.len() == 1 {
+                                selected_key = hits[0]["key"].as_str().map(str::to_owned);
+                            }
+                            search_summary = json!({"returned_count":res["returned_count"],"total_results":res["total_results"],"hits":hits});
                         }
-                        Err(e)=>{search_summary=json!({"error":format!("{e:#}")});}
+                        Err(e) => {
+                            search_summary = json!({"error":files::error_text(&e)});
+                        }
                     }
                 }
             }
@@ -598,6 +1413,7 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
                         let suggested_dir=work_root.map(|wr|path_text(&Path::new(wr).join(slugify_item_dir(title,key))).unwrap_or_default());
                         let arxiv_id=crate::tex_source::detect_arxiv_id(&rep["raw"],None);
                         let matched_tpl=profile["templates"].as_object().and_then(|m|m.get(item_type).and_then(Value::as_str).map(str::to_owned));
+                        let selection=config_selection(profile,Some(item_type),matched_tpl.as_deref(),available_slice);
                         let year=data["date"].as_str().and_then(extract_year);
                         let year_token=year.clone().unwrap_or_else(||"无年份".into());
                         let first_author=first_author_token(&data["creators"]);
@@ -626,7 +1442,15 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
                         };
                         let suggested_note_relative=suggested_filename.as_ref().map(|f|format!("{col_rel}/{f}"));
                         let suggested_asset_bucket_relative=bucket.as_ref().map(|b|format!("{assets_rel}/{year_token}/{clean_first_author}/{b}"));
-                        let tpl_skeleton=extract_template_skeleton(profile["paths"]["template_root"].as_str(),matched_tpl.as_deref(),item_type);
+                        // Use the template actually selected by config_selection,
+                        // not the raw profile mapping, so the skeleton and the
+                        // reported selected_template always agree with the
+                        // verified choice (e.g. a fallback to the unique template
+                        // in the root when the mapped file is missing).
+                        let effective_tpl_root=selection["template_root_canonical"].as_str()
+                            .or_else(||selection["template_root"].as_str());
+                        let effective_tpl_file=selection["template"]["file"].as_str();
+                        let tpl_skeleton=extract_template_skeleton(effective_tpl_root,effective_tpl_file,item_type);
                         let atts:Vec<Value>=rep["attachments"].as_array().into_iter().flatten().map(|a|json!({
                             "key":a["key"],"link_mode":a["link_mode"],"declared_mime":a["declared_mime"],
                             "filename":a["raw"]["data"]["filename"],"local":a["local"],
@@ -641,6 +1465,14 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
                             if let Some(ref wd)=suggested_dir{
                                 let wp=Path::new(wd);
                                 if pipeline::ensure_outside_vault(&wp.join("probe")).is_ok(){
+                                    if let Some(base) = work_root.map(Path::new) {
+                                        ensure_work_outside(base, vault_root)?;
+                                        fs::create_dir_all(base)?;
+                                        ensure_work_outside(base, vault_root)?;
+                                    }
+                                    ensure_work_outside(wp, vault_root)?;
+                                    fs::create_dir_all(wp)?;
+                                    ensure_work_outside(wp, vault_root)?;
                                     let input=wp.join("input");
                                     let evidence=wp.join("evidence");
                                     let out_assets=wp.join("output").join("assets");
@@ -660,11 +1492,12 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
                             "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
                             "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
                             "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
+                            "config_selection":selection,
                             "item_inspection":{
                                 "item_key":key,"itemType":item_type,"title":title,"date":data["date"],
                                 "DOI":data["DOI"],"url":data["url"],"declared_language":rep["declared_language"],
                                 "collection_ancestry":rep["collection_ancestry"],"arxiv_id":arxiv_id,
-                                "selected_template":matched_tpl,"template_skeleton":tpl_skeleton,
+                                "selected_template":effective_tpl_file.map(str::to_owned),"template_skeleton":tpl_skeleton,
                                 "attachments":atts,"has_supplement_attachments":has_supplement,
                                 "local_version_consistent":rep["local_version_consistent"],"raw":rep["raw"],
                             },
@@ -685,7 +1518,8 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
                             "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
                             "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
                             "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-                            "item_inspection_error":format!("{e:#}"),
+                            "config_selection":base_selection.clone(),
+                            "item_inspection_error":files::error_text(&e),
                             "generic_user_directory_used":false,
                         }));
                     }
@@ -697,6 +1531,7 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
         "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
         "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
         "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
+        "config_selection":base_selection,
         "generic_user_directory_used":false,
     }))
 }
@@ -704,35 +1539,115 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn rejects_mistyped_profile_fields() {
+        for (path, invalid, diagnostic) in [
+            ("/schema_version", json!(1.5), "schema_version"),
+            ("/skill", json!(42), "skill"),
+            ("/skill", Value::Null, "skill"),
+            ("/paths", json!([]), "paths"),
+            ("/paths/obsidian_cli", json!(" "), "paths.obsidian_cli"),
+            ("/templates/article", json!([]), "templates.article"),
+            ("/zotero_library/type", json!("team"), "zotero_library.type"),
+            ("/zotero_library/id", json!(-1), "zotero_library.id"),
+            ("/zotero_library/id", json!(1.5), "zotero_library.id"),
+            ("/zotero_library/name", json!(42), "zotero_library.name"),
+            ("/preferences", json!(false), "preferences"),
+            (
+                "/preferences/formula_table_enhancement",
+                json!("unknown"),
+                "preferences.formula_table_enhancement",
+            ),
+            (
+                "/preferences/arxiv_tex_auto",
+                json!("true"),
+                "preferences.arxiv_tex_auto",
+            ),
+            ("/provenance", json!(false), "provenance"),
+            ("/provenance/notes", json!({}), "provenance.notes"),
+            (
+                "/preferences/transparent_figure",
+                json!([]),
+                "preferences.transparent_figure",
+            ),
+            (
+                "/provenance/notes",
+                json!(["ok", null]),
+                "provenance.notes[1]",
+            ),
+            (
+                "/provenance/recorded_by",
+                json!(false),
+                "provenance.recorded_by",
+            ),
+            ("/updated_at", json!("yesterday"), "updated_at"),
+        ] {
+            let mut profile = defaults();
+            profile["templates"]["article"] = Value::Null;
+            profile["zotero_library"] = json!({"type":"user","id":0,"name":null});
+            *profile.pointer_mut(path).unwrap() = invalid;
+            assert!(validate(&profile)
+                .unwrap_err()
+                .to_string()
+                .contains(diagnostic));
+        }
+        let mut profile = defaults();
+        profile.as_object_mut().unwrap().remove("skill");
+        profile["preferences"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transparent_figure");
+        validate(&profile).unwrap();
+    }
+
     fn root()->tempfile::TempDir{
         let d=tempfile::tempdir().unwrap();
         fs::write(d.path().join("SKILL.md"),"---\nname: literature-zotero2obsidian\nversion: v0\n---\n").unwrap();
         d
     }
+    /// The isolated `~/.z2o` for a test root; passed explicitly so tests never
+    /// race on the process-wide `Z2O_HOME` variable.
+    fn state_of(d:&tempfile::TempDir)->PathBuf{d.path().join(STATE_DIR)}
+    #[cfg(windows)]
     #[test]
-    fn profile_is_skill_local_atomic_and_round_trips(){
+    fn saved_profile_uses_public_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = files::win32_entry_path(dir.path()).unwrap();
+        let mut profile = defaults();
+        profile["paths"]["work_root"] = json!(io);
+        let saved = save_in(profile, None, Some(dir.path())).unwrap();
+        assert_eq!(
+            saved["profile"]["paths"]["work_root"],
+            path_text(&io).unwrap()
+        );
+        let bytes = fs::read_to_string(saved["profile_path"].as_str().unwrap()).unwrap();
+        assert!(!bytes.contains(r"\\\\?\\"));
+    }
+    #[test]
+    fn profile_is_user_state_atomic_and_round_trips(){
         let d=root();let skill=d.path();
-        let canonical_skill=files::canonical(skill).unwrap();
-        let first=load(Some(skill),true).unwrap();
+        let state=d.path().join(STATE_DIR);
+        let canonical_state=state.clone();
+        let first=load_in(Some(skill),true,Some(d.path())).unwrap();
         assert_eq!(first["status"],"uninitialized");
         assert_eq!(first["onboarding_pending"],false);
         assert_eq!(first["profile"]["preferences"]["formula_table_enhancement"],"bundled");
         assert!(first["ocr_bundled_status"].is_object());
-        assert!(first["profile_path"].as_str().unwrap().starts_with(&path_text(&canonical_skill).unwrap()));
+        assert!(first["profile_path"].as_str().unwrap().starts_with(&path_text(&canonical_state).unwrap()));
         let mut legacy=first["profile"].clone();
-        legacy["paths"]["obsidian_vault_root"]=json!(path_text(&canonical_skill).unwrap());
+        legacy["paths"]["obsidian_vault_root"]=json!(path_text(&canonical_state).unwrap());
         legacy["preferences"]["formula_table_enhancement"]=json!("unasked");
-        save(legacy,Some(skill)).unwrap();
-        let legacy_loaded=load(Some(skill),true).unwrap();
+        save_in(legacy,Some(skill),Some(d.path())).unwrap();
+        let legacy_loaded=load_in(Some(skill),true,Some(d.path())).unwrap();
         assert_eq!(legacy_loaded["status"],"configured");
         assert_eq!(legacy_loaded["onboarding_pending"],false);
         assert_eq!(legacy_loaded["profile"]["preferences"]["formula_table_enhancement"],"unasked");
         let mut profile=first["profile"].clone();
-        profile["paths"]["obsidian_vault_root"]=json!(path_text(&canonical_skill).unwrap());
+        profile["paths"]["obsidian_vault_root"]=json!(path_text(&canonical_state).unwrap());
         profile["preferences"]["formula_table_enhancement"]=json!("native");
-        let saved=save(profile,Some(skill)).unwrap();
+        let saved=save_in(profile,Some(skill),Some(d.path())).unwrap();
         assert_eq!(saved["status"],"saved");
-        let again=load(Some(skill),true).unwrap();
+        let again=load_in(Some(skill),true,Some(d.path())).unwrap();
         assert_eq!(again["status"],"configured");
         assert_eq!(again["onboarding_pending"],false);
         assert_eq!(again["validation"]["paths"]["obsidian_vault_root"]["status"],"ok");
@@ -741,22 +1656,134 @@ mod tests{
     #[test]
     fn patch_updates_only_given_preferences_and_rejects_bad_values(){
         let d=root();let skill=d.path();
-        patch(json!({"preferences":{"formula_table_enhancement":"ocr"}}),Some(skill)).unwrap();
-        let row=load(Some(skill),false).unwrap();
+        patch_in(json!({"preferences":{"formula_table_enhancement":"ocr"}}),Some(skill),Some(d.path())).unwrap();
+        let row=load_in(Some(skill),false,Some(d.path())).unwrap();
         assert_eq!(row["profile"]["preferences"]["formula_table_enhancement"],"ocr");
         assert_eq!(row["profile"]["preferences"]["transparent_figure"],"preserve_original");
-        assert!(patch(json!({"preferences":{"formula_table_enhancement":"always"}}),Some(skill)).is_err());
+        assert!(patch_in(json!({"preferences":{"formula_table_enhancement":"always"}}),Some(skill),Some(d.path())).is_err());
     }
     #[test]
     fn missing_recorded_path_is_reported_for_targeted_refresh(){
         let d=root();let skill=d.path();
         let mut p=defaults();
         p["paths"]["literature_root"]=json!(skill.join("missing-root").to_string_lossy());
-        save(p,Some(skill)).unwrap();
-        let row=load(Some(skill),true).unwrap();
+        save_in(p,Some(skill),Some(d.path())).unwrap();
+        let row=load_in(Some(skill),true,Some(d.path())).unwrap();
         assert_eq!(row["status"],"stale_paths");
         assert_eq!(row["validation"]["paths"]["literature_root"]["status"],"missing");
     }
+    #[cfg(windows)]
+    #[test]
+    fn vault_directory_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        for (i, (a, b, same)) in [
+            ("ß", "SS", false),
+            ("ß", "ẞ", false),
+            ("İ", "i̇", false),
+            ("ä", "Ä", true),
+            ("Ａ", "A", false),
+            ("ж", "Ж", true),
+            ("ς", "Σ", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = temp.path().join(i.to_string());
+            let first = base.join(a);
+            let second = base.join(b);
+            fs::create_dir_all(&first).unwrap();
+            fs::write(first.join("marker"), "first").unwrap();
+            fs::create_dir_all(&second).unwrap();
+            fs::write(second.join("marker"), "second").unwrap();
+            let readback = fs::read_to_string(first.join("marker")).unwrap();
+            if a != "ς" {
+                assert_eq!(readback == "second", same, "{a}/{b}: {readback}");
+            }
+            assert_eq!(
+                work_inside_vault(&second, &first),
+                readback == "second",
+                "{a}/{b}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_vault_aliases() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, size: u32) -> u32;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("long vault directory name");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(vault.join("nested")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(vault.join("marker"), "vault").unwrap();
+        let test_alias = |alias: &Path| {
+            assert_eq!(fs::read(alias.join("marker")).unwrap(), b"vault");
+            assert!(work_inside_vault(&vault.join("nested"), alias));
+            assert!(work_inside_vault(&alias.join("nested"), &vault));
+            assert!(!work_inside_vault(&outside, alias));
+            eprintln!("Verified {alias:?} marker=vault");
+        };
+        let wide: Vec<_> = vault.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut short = vec![0; 32768];
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        if n > 0 && (n as usize) < short.len() {
+            let alias = PathBuf::from(std::ffi::OsString::from_wide(&short[..n as usize]));
+            if alias != vault {
+                test_alias(&alias);
+            }
+        }
+        let raw = path_text(&vault).unwrap();
+        if raw.as_bytes().get(1) == Some(&b':') {
+            let unc = PathBuf::from(format!(r"\\localhost\{}{}{}", &raw[..1], '$', &raw[2..]));
+            if unc.is_dir() {
+                test_alias(&unc);
+            }
+        }
+        if let (Some(base), Some(mapped)) = (
+            std::env::var_os("Z2O_TEST_SUBST_BASE"),
+            std::env::var_os("Z2O_TEST_SUBST_ROOT"),
+        ) {
+            test_alias(&Path::new(&mapped).join(vault.strip_prefix(base).unwrap()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vault_boundary_without_existing_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("WORKCASE");
+        for name in [
+            r"workcase",
+            r"WorkCase\nested",
+            r"workcase\.",
+            r"workcase.",
+            r"workcase...\nested",
+            r"workcase \nested",
+            r"workcase\",
+        ] {
+            assert!(work_inside_vault(&temp.path().join(name), &vault));
+        }
+        assert!(!work_inside_vault(&temp.path().join("workcase2"), &vault));
+        assert!(!work_inside_vault(&temp.path().join("workcase…"), &vault));
+        let home = temp.path().join("profile-home");
+        for work in [r"workcase.", r"workcase...\nested", r"workcase \nested"] {
+            let patch =
+                json!({"paths":{"work_root":temp.path().join(work),"obsidian_vault_root":vault}});
+            let error = patch_in(patch, None, Some(&home)).unwrap_err();
+            assert!(error.to_string().contains("strictly outside"));
+        }
+        let base = files::win32_entry_path(temp.path()).unwrap();
+        assert!(windows_path_within(
+            &base.join(r"other\..\VÄULT\leaf"),
+            &temp.path().join("väult")
+        ));
+    }
+
     #[test]
     fn cli_command_is_valid_and_item_subdir_work_root_is_rejected(){
         let d=root();let skill=d.path();
@@ -766,19 +1793,19 @@ mod tests{
         p["paths"]["obsidian_cli"]=json!("obsidian");
         let work_base=skill.join("work-root");fs::create_dir(&work_base).unwrap();
         p["paths"]["work_root"]=json!(path_text(&work_base).unwrap());
-        save(p.clone(),Some(skill)).unwrap();
-        let loaded=load(Some(skill),true).unwrap();
+        save_in(p.clone(),Some(skill),Some(d.path())).unwrap();
+        let loaded=load_in(Some(skill),true,Some(d.path())).unwrap();
         assert_eq!(loaded["status"],"configured");
         assert_eq!(loaded["validation"]["valid"],true);
         assert!(matches!(loaded["validation"]["paths"]["obsidian_cli"]["status"].as_str(),Some("ok"|"command_not_found")));
 
         let mut bad=p.clone();
         bad["paths"]["work_root"]=json!(path_text(&work_base.join("persistent-mayer-5U5RW3TA")).unwrap());
-        assert!(save(bad,Some(skill)).is_err());
+        assert!(save_in(bad,Some(skill),Some(d.path())).is_err());
 
         let mut inside=p;
         inside["paths"]["work_root"]=json!(path_text(&vault.join("work")).unwrap());
-        assert!(save(inside,Some(skill)).is_err());
+        assert!(save_in(inside,Some(skill),Some(d.path())).is_err());
     }
     #[test]
     fn sha1_bucket_locate_parent_root_and_author_year_helpers(){
@@ -802,7 +1829,14 @@ mod tests{
             {"creatorType":"author","firstName":"三","lastName":"张"},
             {"creatorType":"author","firstName":"四","lastName":"李"}
         ])),"张三 and 李四");
-
+        assert_eq!(filename_author_token(&json!([
+            {"creatorType":"author","firstName":"三","lastName":"张"},
+            {"creatorType":"author","firstName":"四","lastName":"李"},
+            {"creatorType":"author","firstName":"五","lastName":"王"}
+        ])),"张三 et al");
+    }
+    #[test]
+    fn sha1_bucket_locate_parent_root_and_author_year_helpers_cont(){
         let repo=tempfile::tempdir().unwrap();
         let tpl_dir=repo.path().join("tpl");fs::create_dir(&tpl_dir).unwrap();
         fs::write(tpl_dir.join("preprint.md"),"<%*\nconst yaml=['---','类型: '+JSON.stringify(type),'年份: '+year,'关键词: '+JSON.stringify(profile.keywords||[])];if(d.itemType==='journalArticle')yaml.push('期刊名: '+JSON.stringify(d.publicationTitle||''));\n%>\n").unwrap();
@@ -817,7 +1851,348 @@ mod tests{
         let nested_skill=repo.path().join(SKILL);
         fs::create_dir_all(&nested_skill).unwrap();
         fs::write(nested_skill.join("SKILL.md"),"---\nname: literature-zotero2obsidian\nversion: v0\n---\n").unwrap();
-        let loc=locate(Some(repo.path())).unwrap();
-        assert_eq!(loc["skill_root"],path_text(&files::canonical(&nested_skill).unwrap()).unwrap());
+        let loc=locate_in(Some(repo.path()),Some(repo.path())).unwrap();
+        let state=repo.path().join(STATE_DIR);
+        assert_eq!(loc["state_root"],path_text(&state).unwrap());
+        assert_eq!(loc["profile_path"],path_text(&state.join(RELATIVE)).unwrap());
+    }
+    #[test]
+    fn relative_state_home_is_absolute_before_io() {
+        let root = state_root_from(Some(PathBuf::from("relative-home"))).unwrap();
+        assert!(root.is_absolute());
+        assert_eq!(
+            files::public_path(&root).as_ref(),
+            std::env::current_dir()
+                .unwrap()
+                .join("relative-home")
+                .join(STATE_DIR)
+        );
+    }
+    #[test]
+    fn legacy_skill_local_profile_migrates_into_user_state_once(){
+        let d=root();let skill=d.path();
+        let mut p=defaults();
+        p["paths"]["literature_root"]=json!(skill.join("lit").to_string_lossy());
+        let legacy=skill.join(LEGACY_RELATIVE);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let mut bytes=serde_json::to_vec_pretty(&p).unwrap();bytes.push(b'\n');
+        fs::write(&legacy,&bytes).unwrap();
+        let first=migrate_legacy_in(Some(skill),Some(d.path())).unwrap();
+        assert_eq!(first["migrated"],true);
+        assert_eq!(fs::read(state_of(&d).join(RELATIVE)).unwrap(),bytes);
+        // Idempotent: a second call leaves the migrated state untouched.
+        let second=migrate_legacy_in(Some(skill),Some(d.path())).unwrap();
+        assert_eq!(second["migrated"],false);
+        assert_eq!(second["reason"],"state_present");
+        // The skill tree is never written: the legacy file is only read.
+        assert_eq!(fs::read(&legacy).unwrap(),bytes);
+    }
+    #[test]
+    fn profile_directory_is_reported_as_unusable_not_uninitialized(){
+        let d=root();let skill=d.path();
+        let state=d.path().join(STATE_DIR);fs::create_dir_all(state.join(RELATIVE)).unwrap();
+        let loc=locate_in(Some(skill),Some(d.path())).unwrap();
+        assert_eq!(loc["status"],"unusable");
+        assert_eq!(loc["exists"],true);
+        assert_eq!(loc["writable"],true);
+        assert!(load_in(Some(skill),false,Some(d.path())).is_err(),"a directory at profile.json must not be treated as first run");
+        assert!(state.join(RELATIVE).is_dir());
+    }
+    #[test]
+    fn load_does_not_migrate_legacy_profile_as_a_read_side_effect(){
+        let d=root();let skill=d.path();
+        let mut p=defaults();
+        p["paths"]["literature_root"]=json!(skill.join("lit").to_string_lossy());
+        let legacy=skill.join(LEGACY_RELATIVE);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let mut bytes=serde_json::to_vec_pretty(&p).unwrap();bytes.push(b'\n');
+        fs::write(&legacy,&bytes).unwrap();
+        let loaded=load_in(Some(skill),false,Some(d.path())).unwrap();
+        assert_eq!(loaded["status"],"uninitialized");
+        assert_eq!(loaded["legacy_profile_present"],true);
+        assert!(!state_of(&d).join(RELATIVE).exists());
+        assert!(!state_of(&d).exists());
+        let loc=locate_in(Some(skill),Some(d.path())).unwrap();
+        assert_eq!(loc["legacy_profile_present"],true);
+        assert!(!loc["exists"].as_bool().unwrap());
+        assert!(!state_of(&d).exists());
+        assert_eq!(fs::read(&legacy).unwrap(),bytes);
+    }
+    #[test]
+    fn concurrent_profile_patches_all_survive(){
+        let d=root();let skill=d.path();
+        let home=d.path().to_owned();
+        let handles:Vec<_>=(0..4).map(|i|{
+            let root=skill.to_owned();
+            let home=home.clone();
+            std::thread::spawn(move||(i,patch_in(json!({"note":{format!("writer_{i}"):i}}),Some(&root),Some(&home))))
+        }).collect();
+        let mut done=Vec::new();
+        for h in handles{if let Ok(pair)=h.join(){done.push(pair);}}
+        // The target lock is non-blocking, so a writer may legitimately lose the
+        // race. Every writer that reported success must still be present; a writer
+        // that reported failure must not have silently dropped its key.
+        let row=load_in(Some(skill),false,Some(d.path())).unwrap();
+        assert_eq!(row["status"],"configured");
+        let notes=row["profile"]["note"].as_object().expect("notes object");
+        for (i,r) in done{
+            let key=format!("writer_{i}");
+            let present=notes.get(&key).and_then(Value::as_u64);
+            match r{
+                Ok(_)=>assert_eq!(present,Some(i as u64),"lost successful patch {key}"),
+                Err(_)=>assert_eq!(present,None,"failed patch {key} must not appear"),
+            }
+        }
+    }
+    fn selection_profile(vault:&Path,lit:&Path,tpl:Option<&Path>,glossary:Option<&Path>)->Value{
+        json!({"paths":{
+            "obsidian_vault_root":path_text(vault).unwrap(),
+            "literature_root":path_text(lit).unwrap(),
+            "template_root":tpl.map(|p|path_text(p).unwrap()),
+            "glossary_path":glossary.map(|p|path_text(p).unwrap()),
+        }})
+    }
+    #[test]
+    fn config_selection_skips_confirmation_for_a_unique_verified_combo(){
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::write(tpl.join("preprint.md"),"# preprint\n").unwrap();
+        fs::write(tpl.join("journal-article.md"),"# journal\n").unwrap();
+        fs::write(tpl.join("glossary.md"),"# glossary\n").unwrap();
+        let profile=selection_profile(&vault,&lit,Some(&tpl),Some(&tpl.join("glossary.md")));
+        let sel=config_selection(&profile,Some("preprint"),Some("preprint.md"),None);
+        assert_eq!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],false);
+        assert_eq!(sel["template"]["file"],"preprint.md");
+        assert_eq!(sel["glossary"]["source"],"explicit_glossary_path");
+        // When literature_root and obsidian_vault_root resolve to the same
+        // directory, both discovery paths point at the same `template` dir and
+        // must dedupe to a single candidate (otherwise it would look ambiguous).
+        let same_tpl=vault.join("template");
+        fs::create_dir_all(&same_tpl).unwrap();
+        fs::write(same_tpl.join("preprint.md"),"# preprint\n").unwrap();
+        fs::write(same_tpl.join("glossary.md"),"# glossary\n").unwrap();
+        let same=selection_profile(&vault,&vault,None,None);
+        let sel=config_selection(&same,Some("preprint"),Some("preprint.md"),None);
+        assert_eq!(sel["status"],"selected");
+        assert_eq!(sel["candidates"].as_array().unwrap().len(),1);
+        assert_eq!(sel["template"]["source"],"type_mapping");
+    }
+    #[test]
+    fn config_selection_accepts_a_configured_library_without_an_item_type(){
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        for name in ["preprint.md","journal-article.md","conference-paper.md"]{
+            fs::write(tpl.join(name),"# template\n").unwrap();
+        }
+        fs::write(tpl.join("glossary.md"),"# glossary\n").unwrap();
+        let mut profile=selection_profile(&vault,&lit,Some(&tpl),Some(&tpl.join("glossary.md")));
+        profile["templates"]=json!({"preprint":"preprint.md","journalArticle":"journal-article.md","conferencePaper":"missing.md"});
+        let sel=config_selection(&profile,None,None,None);
+        assert_eq!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],false);
+        assert_eq!(sel["template"]["source"],"profile_type_mapping");
+        assert_eq!(sel["templates"].as_array().unwrap().len(),3);
+        // Without a type mapping and without any usable template, a general
+        // preflight still reports the missing template set.
+        let mut bare=selection_profile(&vault,&lit,Some(&tpl),Some(&tpl.join("glossary.md")));
+        bare["templates"]=json!({"preprint":"missing.md"});
+        fs::remove_file(tpl.join("preprint.md")).unwrap();
+        fs::remove_file(tpl.join("journal-article.md")).unwrap();
+        fs::remove_file(tpl.join("conference-paper.md")).unwrap();
+        let sel=config_selection(&bare,None,None,None);
+        assert_eq!(sel["status"],"template_missing");
+        assert_eq!(sel["requires_user_confirmation"],true);
+    }
+    #[test]
+    fn config_selection_reports_ambiguity_missing_glossary_and_broken_explicit_path(){
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        let vault_tpl=vault.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::create_dir_all(&vault_tpl).unwrap();
+        fs::write(tpl.join("preprint.md"),"# preprint\n").unwrap();
+        fs::write(vault_tpl.join("preprint.md"),"# preprint\n").unwrap();
+        fs::write(vault_tpl.join("glossary.md"),"# glossary\n").unwrap();
+        // Two distinct candidate roots.
+        let ambiguous=selection_profile(&vault,&lit,None,None);
+        let sel=config_selection(&ambiguous,Some("preprint"),None,None);
+        assert_eq!(sel["status"],"ambiguous");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        assert_eq!(sel["candidates"].as_array().unwrap().len(),2);
+        // The configured root is stale even though a discoverable candidate exists.
+        let broken=selection_profile(&vault,&lit,Some(&d.path().join("gone")),None);
+        let sel=config_selection(&broken,Some("preprint"),None,None);
+        assert_eq!(sel["status"],"invalid_configuration");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        assert!(sel["checked"].as_array().unwrap().iter().any(|r|r["invalid"].is_object()));
+        // Resolved root without a glossary.
+        let no_glossary=selection_profile(&vault,&lit,Some(&tpl),None);
+        let sel=config_selection(&no_glossary,Some("preprint"),None,None);
+        assert_eq!(sel["status"],"glossary_missing");
+        assert_eq!(sel["requires_user_confirmation"],true);
+    }
+    #[test]
+    fn config_selection_does_not_silently_replace_an_invalid_glossary_path(){
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::write(tpl.join("preprint.md"),"# preprint\n").unwrap();
+        fs::write(tpl.join("glossary.md"),"# glossary\n").unwrap();
+        let profile=selection_profile(&vault,&lit,Some(&tpl),Some(&d.path().join("gone-glossary.md")));
+        let sel=config_selection(&profile,None,None,None);
+        assert_eq!(sel["status"],"invalid_configuration");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        assert_eq!(sel["glossary"],Value::Null);
+        assert!(sel["glossary_invalid"].is_object());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn config_selection_requires_a_readable_glossary_file(){
+        use std::os::windows::fs::OpenOptionsExt;
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::write(tpl.join("preprint.md"),"# preprint\n").unwrap();
+        let glossary=tpl.join("glossary.md");
+        fs::write(&glossary,"# glossary\n").unwrap();
+        let locked=fs::OpenOptions::new().read(true).share_mode(0).open(&glossary).unwrap();
+        let profile=selection_profile(&vault,&lit,Some(&tpl),Some(&glossary));
+        let sel=config_selection(&profile,None,None,None);
+        assert_eq!(sel["status"],"invalid_configuration");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        assert_eq!(sel["glossary"],Value::Null);
+        assert_eq!(sel["glossary_invalid"]["path"],path_text(&glossary).unwrap());
+        drop(locked);
+    }
+    #[test]
+    fn config_selection_is_empty_when_nothing_is_configured(){
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        fs::create_dir_all(&lit).unwrap();
+        let profile=selection_profile(&vault,&lit,None,None);
+        let sel=config_selection(&profile,None,None,None);
+        assert_eq!(sel["status"],"not_configured");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        assert_eq!(sel["template_root"],Value::Null);
+    }
+    #[test]
+    fn config_selection_does_not_treat_the_explicit_glossary_file_as_a_template(){
+        // The only Markdown file in the root is also the explicit glossary
+        // (terms.md). It must not be counted as a usable template, so the
+        // selection must not silently become `selected`.
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::write(tpl.join("terms.md"),"# terms\n").unwrap();
+        let profile=selection_profile(&vault,&lit,Some(&tpl),Some(&tpl.join("terms.md")));
+        // No type mapping: the sole md file is the glossary, so no template.
+        let sel=config_selection(&profile,None,None,None);
+        assert_eq!(sel["status"],"template_missing");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        // With an item type and a mapping to the same file, it must also be
+        // rejected as a template.
+        let mut mapped=profile.clone();
+        mapped["templates"]=json!({"preprint":"terms.md"});
+        let sel=config_selection(&mapped,Some("preprint"),Some("terms.md"),None);
+        assert_ne!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],true);
+    }
+    #[test]
+    fn config_selection_rejects_non_markdown_and_traversal_template_mappings(){
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::write(tpl.join("glossary.md"),"# glossary\n").unwrap();
+        // A non-markdown file and a file outside the root via `..`.
+        fs::write(tpl.join("notes.txt"),"# not a template\n").unwrap();
+        // Place the traversal target next to the template root so that
+        // `../outside.md` resolves to an existing, readable file. This ensures
+        // the rejection is due to the traversal check, not a missing file.
+        let outside=tpl.parent().unwrap().join("outside.md");
+        fs::write(&outside,"# outside\n").unwrap();
+        // Read the file back through the exact mapping path the selector will
+        // join (`tpl/../outside.md`) so the rejection is proven to be about the
+        // traversal rule, not a missing/unreadable file.
+        let via_mapping=tpl.join("../outside.md");
+        assert_eq!(fs::read_to_string(&via_mapping).unwrap(),"# outside\n");
+        let profile=selection_profile(&vault,&lit,Some(&tpl),Some(&tpl.join("glossary.md")));
+        // Mapping to notes.txt must not be accepted as a template.
+        let mut p1=profile.clone();
+        p1["templates"]=json!({"preprint":"notes.txt"});
+        let sel=config_selection(&p1,Some("preprint"),Some("notes.txt"),None);
+        assert_ne!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        // Mapping to ../outside.md (escapes the root) must not be accepted, even
+        // though the target file exists and is readable.
+        let mut p2=profile.clone();
+        p2["templates"]=json!({"preprint":"../outside.md"});
+        let sel=config_selection(&p2,Some("preprint"),Some("../outside.md"),None);
+        assert_ne!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        // Mapping directly to glossary.md must not be accepted either.
+        let mut p3=profile.clone();
+        p3["templates"]=json!({"preprint":"glossary.md"});
+        let sel=config_selection(&p3,Some("preprint"),Some("glossary.md"),None);
+        assert_ne!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        // Mapping to an absolute path (even one that exists and is readable)
+        // must be rejected: a mapping value must be a single plain file name.
+        let abs=outside.to_str().unwrap();
+        let mut p4=profile.clone();
+        p4["templates"]=json!({"preprint":abs});
+        let sel=config_selection(&p4,Some("preprint"),Some(abs),None);
+        assert_ne!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],true);
+        // Mapping to a subdirectory path (sub/paper.md) must be rejected too,
+        // even though the target file exists and is readable.
+        let sub=tpl.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("paper.md"),"# paper\n").unwrap();
+        assert_eq!(fs::read_to_string(tpl.join("sub/paper.md")).unwrap(),"# paper\n");
+        let mut p5=profile.clone();
+        p5["templates"]=json!({"preprint":"sub/paper.md"});
+        let sel=config_selection(&p5,Some("preprint"),Some("sub/paper.md"),None);
+        assert_ne!(sel["status"],"selected");
+        assert_eq!(sel["requires_user_confirmation"],true);
+    }
+    #[test]
+    fn config_selection_reports_the_actual_available_templates_from_the_chosen_root(){
+        // Two readable templates in the auto-discovered root, no type mapping:
+        // the unresolved response must list the templates actually found in
+        // that root, not an empty list derived from an absent explicit root.
+        let d=tempfile::tempdir().unwrap();
+        let vault=d.path().join("Vault");
+        let lit=vault.join("文献");
+        let tpl=lit.join("template");
+        fs::create_dir_all(&tpl).unwrap();
+        fs::write(tpl.join("a.md"),"# a\n").unwrap();
+        fs::write(tpl.join("b.md"),"# b\n").unwrap();
+        fs::write(tpl.join("glossary.md"),"# glossary\n").unwrap();
+        let profile=selection_profile(&vault,&lit,None,None);
+        let sel=config_selection(&profile,Some("preprint"),None,None);
+        assert_ne!(sel["status"],"selected");
+        let avail=sel["template"]["available_templates"].as_array().unwrap();
+        assert_eq!(avail.len(),2);
+        let names:Vec<&str>=avail.iter().filter_map(Value::as_str).collect();
+        assert!(names.contains(&"a.md"));
+        assert!(names.contains(&"b.md"));
     }
 }

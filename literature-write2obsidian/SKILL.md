@@ -1,18 +1,14 @@
 ---
 name: literature-write2obsidian
-version: v2.1.5
+version: v2.1.6
 description: 按 Zotero 集合层级规划 Obsidian 文献路径，并提交已完成的候选稿、资源和命名变更，备份后直接读取文件验证。支持仅规划或只提交，不负责提取、翻译和内容重写。
 ---
 
-每次启动本技能，从同组 `literature-zotero2obsidian` 目录执行 `scripts/ensure-runtime.ps1 -SkillFile <本文件绝对路径>`（Windows）或 `bash scripts/ensure-runtime.sh <本文件绝对路径>`（Linux/macOS）。仅使用脚本成功返回的同版本运行器。
-
-<!-- z2o:first-run:start -->
-按[首次运行](../literature-zotero2obsidian/references/project-profile.md#magpie-首次运行)确认模板与术语表路径，配置成功后清理首次运行段。
-<!-- z2o:first-run:end -->
+每次启动按[运行器入口](../literature-zotero2obsidian/references/rust-entrypoints.md#启动)取得与本技能版本匹配的 z2o。
 
 # 规划目录与提交笔记
 
-需要模板或术语表且目标库尚未配置时，按[模板与术语表配置](../literature-zotero2obsidian/references/project-profile.md#模板与术语表配置)向用户确认路径。
+需要模板或术语表时先读 `user_profile.preflight` 的 `config_selection`：`selected` 直接采用已核实的路径；仅 `requires_user_confirmation = true` 时按[模板与术语表配置](../literature-zotero2obsidian/references/project-profile.md#模板与术语表配置)一次性确认。
 
 机械操作统一通过 [Rust 运行入口](../literature-zotero2obsidian/references/rust-entrypoints.md) 的 `z2o describe` / `z2o invoke` 执行。未通过实际验收的能力保持阻断或待核。
 

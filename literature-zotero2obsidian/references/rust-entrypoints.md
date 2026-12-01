@@ -1,6 +1,13 @@
 # Rust 运行入口
 
-机械操作统一使用技能启动时由 `ensure-runtime` 校验并返回的绝对路径。
+## 启动
+
+从同组的 `literature-zotero2obsidian` 目录执行对应命令，将占位符替换为**当前调用技能**的 `SKILL.md` 绝对路径。
+
+- Windows：`& ./scripts/ensure-runtime.ps1 -SkillFile "<当前 SKILL.md 绝对路径>" -Run @('--version')`
+- macOS/Linux：`bash ./scripts/ensure-runtime.sh "<当前 SKILL.md 绝对路径>"`
+
+脚本按该文件声明的版本在 `~/.z2o` 校验或更新运行器。Windows 的 `-Run` 返回子命令标准输出，退出码见 `$LASTEXITCODE`。例如传 `-Run @('invoke', $requestFile)` 执行 UTF-8 请求文件。单次子进程的默认超时为 120 秒，可用 `-TimeoutSeconds` 调整。省略 `-Run` 时仅返回已安装程序的普通绝对路径。macOS/Linux 用返回的路径执行。
 
 ## 统一协议
 
@@ -24,7 +31,44 @@
 }
 ```
 
+Windows 启动器支持 `$requestJson | & $bootstrap -SkillFile $skill -Run @('invoke','-')`，也可用 `-InputText $requestJson`。多行管道输入按行拼接为 UTF-8。使用 `2> errors.txt` 保存诊断，使用 `$LASTEXITCODE` 读取退出码。需要保留子进程的原始字节或末尾换行时，传入 `-StderrFile $path`；PowerShell 5.1 的 `2>` 使用宿主的文本编码和行结束符。错误流中的诊断也会进入 `$Error`。指定 `-StderrFile` 后，本次调用的 stderr 只写该文件。启动器以 `Continue` 转发诊断，调用方使用 `-ErrorAction Stop` 或 `Continue` 均可获取 stdout 与原退出码。
+
+`-Run $null` 与 `-Run @()` 都传零个参数；`-Run @('')` 传一个空字符串。数组内的 `$null` 元素也各传一个空字符串。
+
+子进程只读取显式提供的 UTF-8 输入。管道忽略 `$null` 元素。省略管道或管道没有非 `$null` 元素（例如 `@() |`、`$() |`、`$null |`、`@($null) |`）时，采用显式的 `-InputText`，以保留调用方提供的文本；若也省略 `-InputText`，则传零字节，即使宿主 stdin 已重定向。管道含非 `$null` 元素（包括空字符串）时，使用管道文本；若同时指定 `-InputText`，启动器在启动子进程前将 `$LASTEXITCODE` 设为 1 并抛出终止错误。`-ErrorAction Continue` 和 `Stop` 均如此。
+
+主进程正常退出后，后台后代可继续运行。继承了 stdout、stderr 的后代会继续持有对应文件；默认的两个临时输出文件在最后一个句柄关闭后删除。
+
 通过 `z2o invoke request.json [--output response.json]`（或 `-o <file>`，也支持 `z2o invoke -` 从标准输入读取）执行（使用已确认的实际可执行文件、请求文件路径）。传入 `--output` 时完整美化 JSON 写入 `<file>`，标准输出只打印紧凑 `saved_output` 回执，避免大 JSON 挤占对话上下文；非终端管道上标准错误自动抑制中间进度刷新。上例只演示虚构姓名接口。非零退出、未注册操作、字段错误、未完成证据或工作流门禁都保持阻断或待核；不从退出码为零推断来源语义通过。路径用实际 Unicode 路径字符串或协议规定的路径对象。所有文件、来源定位、哈希、范围和决定必须来自本次任务，不复制示例值。
+
+## 五阶段驱动脚本
+
+单篇新任务固定使用 `scripts/run-paper-stage.ps1`，不再手工拼请求。脚本每次调用生成独占 `work/stage-runs/<run-id>-<stage>/request-*.json` 与 `result-*.json`，失败即停并打印 stderr 尾部；它校验 `-Runtime --version`，且只接受本次 prepare 的 `result.json` 作为后续 `prepare_result`。正常路径无需 `describe`/`list`/`help`。
+
+```powershell
+$skill = '<已安装主技能绝对目录>'
+$exe   = '<ensure-runtime 返回的 z2o.exe 绝对路径>'
+$work  = '<库外单篇工作目录>'
+& "$skill/scripts/run-paper-stage.ps1" -Stage preflight -Runtime $exe -WorkDir $work -InputFile "$work/input-preflight.json"
+& "$skill/scripts/run-paper-stage.ps1" -Stage prepare   -Runtime $exe -WorkDir $work -InputFile "$work/input-prepare.json"
+& "$skill/scripts/run-paper-stage.ps1" -Stage crop      -Runtime $exe -WorkDir $work -InputFile "$work/input-crop.json"
+& "$skill/scripts/run-paper-stage.ps1" -Stage check     -Runtime $exe -WorkDir $work -InputFile "$work/input-check.json"
+& "$skill/scripts/run-paper-stage.ps1" -Stage publish   -Runtime $exe -WorkDir $work -InputFile "$work/input-publish.json" -Authorized
+```
+
+各阶段输入（`input-*.json`）：
+
+| Stage | 必需字段 | 说明 |
+|---|---|---|
+| preflight | 无（可带 `query`/`item_key`/`create_work_dirs`） | 返回 `config_selection`；`requires_user_confirmation=false` 即直接采用 |
+| prepare | `pdf_path` 和/或 `tex_target` | 固定 `compact: true`、`render_pages: "auto"`；返回 `crop_batches`、`tex_structure`、`receipt` |
+| crop | `pdf_path`、`prepare_result` | 先在渲染前验证 prepare 证据回执自身 SHA-256，并按回执 `pdf_layout.source_file.sha256` 核对输入 PDF；再把全部批次文件中的区域逐项对回执 `crop_regions`，最后核对批次声明 SHA-256。任一不一致即停。多批各生成独立拼图 |
+| check | `candidate_path`、`prepare_result` | 本次 prepare 有 `tex_structure` 时核对 `path`/`sha256` 并构造 `contract.schema_version=1`；`tex_status` 表示有 TeX 但缺少绑定则停止，不降级为 PDF-only；固定 `compact`、`preflight_resources`、`resource_root`、`write_normalized_to`、`force_lf`、`convert_markdown_tables`、`strip_display_trailing_punctuation` |
+| publish | `vault_root`、`candidate_path`、`literature_relative`、`assets_relative`、`note_relative` | 需显式 `-Authorized`；可选 `acceptance_receipt`、`backup_root`、`asset_source_dir`、`report_output`、`expected_existing_sha256` |
+
+`prepare_result` 取 prepare 输出 JSON 顶层的 `result`（驱动会自动解包）；不可复用上一次调用的结果。check 返回的 `summary.failed_checks` 为本次待修项，`summary.candidate` 是实际规范化候选，`summary.receipt` 是完整结果回执。
+
+publish 要点：候选必须仍是 check 验收时的字节（check 后不得再改）；`acceptance_receipt` 取该次 check 的 `summary.receipt`，驱动会在发布前核对回执中的候选 SHA，不一致直接停止。嵌入链接按库根相对书写（如 `![[文献/attachments/fig1.png]]`），并在 `resource_root` 下放置同相对路径的镜像文件；只写文件名会被拒绝。目标笔记已存在时传 `expected_existing_sha256`；`backup_root` 默认在工作目录 `work/backups`（库外），相对路径统一用 `/`。驱动默认 `disambiguate_conflicts: false`，同名异内容资产会以 `ASSET_CONFLICT` 拒绝且不改候选；只有显式传 `true` 才按 Rust 默认策略自动改名，此时须对改写后的候选重新 check。
 
 ## 正文组装与机械验收
 
@@ -67,7 +111,7 @@
 
 | 步骤 | 主要 Rust operation 命名空间 |
 |---|---|
-| 技能内配置 | `user_profile.preflight`、`user_profile.locate`、`user_profile.load`、`user_profile.save`、`user_profile.patch`（固定写入主技能 `user/profile.json`） |
+| 用户状态配置 | `user_profile.preflight`、`user_profile.locate`、`user_profile.load`、`user_profile.save`、`user_profile.patch`（固定写入 `~/.z2o/profile.json`）、`user_profile.migrate_legacy`（把旧版技能目录 `user/profile.json` 一次性迁移到 `~/.z2o`，只读旧文件、不写技能树） |
 | Zotero 只读检查 | `zotero_local.search_items`、`zotero_local.inspect_item`、`zotero_local.catalog`（全库或大结果建议传入 `output_path` 落盘） |
 | Zotero 子笔记同步 | `zotero_local.sync_child_note`（依次提供 `library_type`、`library_id`、`parent_key`、`sync_id`、`html_path`；默认预检，`authorized: true` 写入；更新需提供已核实的 `expected_version` 和 `expected_server_id`） |
 | 文件名 | `format_helpers.build_naming_plan`、`format_helpers.validate_naming_plan` |
@@ -79,3 +123,7 @@
 | 写库与恢复 | `vault_publish.publish_standalone`（一步预检+`asset_source_dir` 扁平资产查找+冲突消歧+事务写入+生成 `report.md`）、`vault_publish.plan_standalone`、`vault_publish.plan`（legacy）、`vault_publish.commit_markdown`、`vault_publish.rollback` |
 
 表中的 `*` 仅表示命名空间，不可作为实际 operation。只调用 `describe` 中的精确名称。库内操作需明确本地库和真实文件，写入需明确授权、完整实际写前条件、备份及回读。不得用独立 Markdown 模式绕开完整文献门禁。
+
+Windows 的 `runtime-state-path.ps1` 分别验证两种超时行为。1 秒用例检查启动器报告超时且主进程已经退出。10 秒用例在前 8 秒内核对后代写入的本轮随机标记、PID 和进程创建时间，并打开存活进程的句柄，随后检查超时清理使该进程退出。使用 `-TimeoutRounds` 可在每种路径长度下重复两个用例，输出每轮毫秒耗时。
+
+Windows 上，Vault 边界以已存在祖先的卷序列号和文件索引判定。未创建的尾部逐分量去除末尾 ASCII 空格和点，使用 Windows 序数忽略大小写比较（CompareStringOrdinal），保留多码点拼写差异。

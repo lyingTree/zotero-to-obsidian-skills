@@ -1,21 +1,20 @@
 # 项目配置与运行时发现
 
-项目路径在运行时确认。技能级配置保存于主技能的 `user/profile.json`，任务记录保存本次实际使用的路径。
+项目路径在运行时确认。用户级配置保存于用户状态目录 `~/.z2o/profile.json`，任务记录保存本次实际使用的路径。
 
 ## Magpie 首次运行
 
-宿主若仍载有旧入口，先确认磁盘上当前的 `SKILL.md` 仍有首次运行标记。清理标记只适用于 `.agent/skills` 或 `.agents/skills` 里的已安装技能。
+各技能共用[运行器入口](rust-entrypoints.md#启动)。
 
-1. 按下节发现实际 Obsidian 库。调用返回的 `z2o` 通过 `user_profile.load` 读取已保存的配置，显式传入当前主技能绝对路径作为 `skill_root`。按「模板与术语表配置」确认并保存路径。只有本次任务确实需要模板或术语表时，才因路径尚未确认而暂停；独立任务可继续，引导段留待配置完成。
-2. 运行器和路径配置均成功后，由 Agent 在同一技能根目录内逐个清理本组 12 个 `SKILL.md`。仅删除从 `<!-- z2o:first-run:start -->` 到 `<!-- z2o:first-run:end -->` 的完整区段及其紧随的空行。每个文件在同目录写入临时文件并原子替换，保留其余内容和换行，跳过没有标记的文件。仅处理本组技能目录内的实际文件。完成后继续原任务；若宿主仍缓存旧入口，以磁盘上的区段和已保存配置为准。
+1. 按下节发现实际 Obsidian 库。调用返回的 `z2o` 通过 `user_profile.load` 读取已保存的配置，显式传入当前主技能绝对路径作为 `skill_root`（仅用于旧版 `user/profile.json` 的一次性迁移）。读取 `user_profile.preflight` 的 `config_selection`：`status = "selected"` 时直接采用其 `template_root`、`glossary.path` 与 `templates` 证据（传入条目类型时另有 `template.file`；类型无关的基础预检可无单一 `template.file`），用 `user_profile.patch` 保存并回读，不暂停；`requires_user_confirmation = true` 时按「模板与术语表配置」把候选与缺失项合并成一次提问。独立任务可继续，引导段留待配置完成。
 
-脚本按直连出口 IP 选择 Release。中国大陆使用 CNB，其他地区或探测失败时使用 GitHub。可用 `Z2O_NETWORK_REGION` 手动指定地区。独立运行器、OCR 和 SHA-256 清单取自同一个发布源，后台工作沿用前台选择。下载支持断点续传和无进展超时，日志位于 `user/downloads/<version>/<target>/<cnb-or-github>/`。确需 OCR 时先完成可独立执行的环节，再检查日志和 `runtime/ocr/package.json`。重新运行引导命令可续传。[CNB Release](https://cnb.cool/lyingTree/zotero-to-obsidian-skills/-/releases)
+脚本按直连出口 IP 选择 Release。中国大陆使用 CNB，其他地区或探测失败时使用 GitHub。可用 `Z2O_NETWORK_REGION` 手动指定地区。独立运行器、OCR 和 SHA-256 清单取自同一个发布源，后台工作沿用前台选择。下载支持断点续传和无进展超时，日志位于 `~/.z2o/logs/<version>/<target>/`。确需 OCR 时先完成可独立执行的环节，再检查日志和 `~/.z2o/runtime/<version>/<target>/ocr/package.json`。重新运行引导命令可续传。[CNB Release](https://cnb.cool/lyingTree/zotero-to-obsidian-skills/-/releases)
 
 ## 模板与术语表配置
 
-1. 对已确认的 vault，优先复用已配置且可用的 `paths.template_root` 和 `paths.glossary_path`。首次配置时，向用户显示实际默认路径并提问：“模板默认放在 `<vault_root>/template`，术语表默认用该目录下的 `glossary.md`。使用默认位置，还是分别指定模板目录和术语表文件？”等待用户确认后初始化。
+1. 先运行 `user_profile.preflight`，只读解析已配置的 `paths.template_root`/`paths.glossary_path`，以及由已知 vault/文献根可发现的 `<vault_root>/template`、`<literature_root>/template`。解析结果去重、核对库关系、模板类型与术语表可读性后写入 `config_selection`。同一模板根内的多个类型模板（由 `templates` 映射覆盖）不算歧义，`template.file` 可为空；歧义只来自多个候选根。显式 `paths.glossary_path` 失效（不存在、不可读或被独占锁定）时不得静默改用模板目录中的术语表，须报告 `invalid_configuration` 并等待确认。唯一完整组合（`status = "selected"`）直接初始化：用 `user_profile.patch` 保存实际绝对路径并回读，不向用户提问，也不创建模板或覆盖既有配置。仅在 `status` 为 `invalid_configuration`、`ambiguous`、`not_configured`、`template_missing` 或 `glossary_missing` 时，把 `candidates`、`checked`、失效项和缺失项合并成一次提问：“已发现模板候选 <列表>，术语表 <路径/缺失>。使用哪一个，还是分别指定？”用户回答后初始化。
 2. 默认文件位于主技能的 `template/`。在用户选定位置只补缺失文件，保留已有模板和术语表。模板映射使用 `journalArticle` → `journal-article.md`、`thesis` → `thesis.md`、`conferencePaper` → `conference-paper.md`、`preprint` → `preprint.md`，保留用户已有映射。
-3. 用 `user_profile.patch` 保存 `paths.obsidian_vault_root`、`paths.template_root`、`paths.glossary_path` 和 `templates`。如果切换 vault，将离开的库的模板与术语表路径及模板映射保存在 `preferences.vault_templates`，以已核实的 vault 绝对路径为键。切回时先恢复该库的配置；对未配置的库重新提问。切换时按新库核对文献根、附件和工作目录，避免继续使用上一个库的路径。
+3. 用 `user_profile.patch` 保存 `paths.obsidian_vault_root`、`paths.template_root`、`paths.glossary_path` 和 `templates`。如果切换 vault，将离开的库的模板与术语表路径及模板映射保存在 `preferences.vault_templates`，以已核实的 vault 绝对路径为键。切回时先恢复该库的配置，再按 `preflight.config_selection` 判断：`selected` 直接使用，仅 `requires_user_confirmation = true` 时提问。切换时按新库核对文献根、附件和工作目录，避免继续使用上一个库的路径。
 
 ## 配置来源
 
@@ -29,22 +28,22 @@
 
 确认后记录 `project_root`、`vault_root`、`literature_root`、`templates_root`、`glossary_path`、`assets_resource_dir`、`work_root`，存绝对路径并同时保留相对 vault 根的版本。路径别名、符号链接与 OneDrive 重定向先解析再比较，不同路径不得因名称相似视为同一位置。
 
-## 技能内持久化配置
+## 用户状态持久化配置
 
-用户级路径与偏好只写入当前技能目录：
+用户级路径与偏好只写入用户状态目录：
 
-`<skills_root>/literature-zotero2obsidian/user/profile.json`
+`~/.z2o/profile.json`
 
-使用 `user_profile.preflight`、`user_profile.locate`、`user_profile.load`、`user_profile.save`、`user_profile.patch` 管理该文件。禁止写入 `%APPDATA%`、`~/.config`、注册表或其他通用用户目录。`user/` 是技能私有用户状态，不进入安装包，升级技能时保留。
+使用 `user_profile.preflight`、`user_profile.locate`、`user_profile.load`、`user_profile.save`、`user_profile.patch` 管理该文件。禁止写入技能目录、`%APPDATA%`、`~/.config`、注册表或其他通用用户目录。`~/.z2o` 是用户私有状态，不进入安装包，升级技能时保留；旧版技能目录下的 `user/profile.json` 由每次启动运行的引导脚本（`ensure-runtime`）或显式 `migrate-legacy` 一次性迁移到 `~/.z2o/profile.json`，迁移只读旧文件、不写技能树。`load` 只读，不再触发迁移。
 
 首次运行按下列顺序执行，之后不再重复搜索：
 
-1. 日常任务优先单次调用 `user_profile.preflight`（可同时传入 `query` / `item_key` 及 `create_work_dirs: true`）：`locate` 会在传入仓库/skills 根目录时自动向下钻取 `literature-zotero2obsidian/`；一次返回档案校验、Zotero API 探测、模板列表与 `template_skeleton`、`naming_plan`（含 `suggested_asset_bucket_relative` 与 `suggested_note_relative`）、条目/PDF 定位及 `work_dirs`。仅在 `status: "uninitialized"` 或用户要求变更配置时重新发现并 `user_profile.save` / `user_profile.patch`。
+1. 日常任务优先单次调用 `user_profile.preflight`（可同时传入 `query` / `item_key` 及 `create_work_dirs: true`）：`locate` 会在传入仓库/skills 根目录时自动向下钻取 `literature-zotero2obsidian/`；一次返回档案校验、Zotero API 探测、模板列表与 `template_skeleton`、`naming_plan`（含 `suggested_asset_bucket_relative` 与 `suggested_note_relative`）、条目/PDF 定位及 `work_dirs`。`config_selection` 同时给出模板/术语表的只读解析结果（`selected` 可直接采用）；仅 `status: "uninitialized"`、`requires_user_confirmation = true` 或用户要求变更配置时重新发现并 `user_profile.save` / `user_profile.patch`。
 2. 每个记录路径先核对实际存在性、类型与包含关系。`paths.work_root` 必须指向总工作根目录（如 `<parent>/literature-pipeline-work/<vault>`），禁止将单篇条目工作子目录写入 `work_root`；`paths.obsidian_cli` 填实际可执行命令名或路径（如 `"obsidian"`），不带说明括号。
 3. 记录值与本次命令行/用户输入冲突时，以本次明确输入为准并更新记录，同时保留变更说明。
 4. 不以“上次运行成功”代替本次路径可读性核对，也不因记录存在而跳过写前边界检查。
 
-持久化字段包括 `paths`（Zotero 本地 API、Zotero 数据/存储目录、Obsidian vault、文献根、模板、术语表、附件资源根、工作根、Obsidian CLI）、`zotero_library`（`{"type":"user","id":<id>}`）、`templates`（按文献类型映射默认模板文件名与 `glossary`）与 `preferences`。`preferences` 至少保留：
+持久化字段包括 `paths`（Zotero 本地 API、Zotero 数据/存储目录、Obsidian vault、文献根、模板、术语表、附件资源根、工作根、Obsidian CLI）、`zotero_library`（`{"type":"user","id":<id>}`）、`templates`（按文献类型映射默认模板文件名与 `glossary`）与 `preferences`。未知顶层键和 `preferences` 扩展键按原值保留。`paths` 拒绝未知键。`templates` 接受自定义映射键，值须为 `null` 或非空且首尾无空白的字符串。`preferences` 至少保留：
 
 | 键 | 默认 | 含义 |
 |---|---|---|
@@ -54,7 +53,7 @@
 
 ### OCR 与视觉核对
 
-整包安装时已包含 PP-OCRv6、版面和表格模型。Magpie 首次运行时由后台补齐，同样使用 `literature-zotero2obsidian/runtime/ocr/`。
+整包安装时已包含 PP-OCRv6、版面和表格模型。Magpie 首次运行时由后台补齐，同样使用 `~/.z2o/runtime/<version>/<target>/ocr/`。
 
 - 文本质量正常的原生 PDF 直接使用纯 Rust `pdf-inspector` + PdfCraft 几何聚类与 arXiv TeX 辅助；遇到扫描页、缺字/Type 3 字体或乱码块时自动调用内置 PP-OCRv6（置信度阈值 `>= 0.92`）。
 - 对 2D 复杂公式、第 1 页作者/单位块及低置信/无法修复的乱码区域，自动生成 300 DPI `ocr-verify-sheet.png` 并在 `clean-layout.md` 中插入 `<!-- VISUAL_REQUIRED: ... -->` 标记，由宿主直接看图核对；未消解标记或任何乱码字符在写库校验阶段将被硬阻断。

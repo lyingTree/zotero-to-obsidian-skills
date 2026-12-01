@@ -8,13 +8,66 @@ use std::{collections::{HashMap,HashSet},fs::{self,File,OpenOptions},io::Write,p
 
 const STATUSES:&[&str]=&["passed","failed","blocked","not_verified","not_applicable"];
 fn nonempty(v:&Value)->bool{v.as_str().is_some_and(|s|!s.trim().is_empty())}
-pub(crate) fn no_link(p:&Path)->Result<()>{
-    let m=fs::symlink_metadata(p)?;
-    ensure!(m.is_file()&&!files::is_linked(p,&m),"Refusing linked or non-file ledger: {}",p.display());
+pub(crate) fn no_link(p: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(p)?;
+    ensure!(
+        m.is_file() && !files::is_linked(p, &m),
+        "Refusing linked or non-file ledger: {}",
+        files::public_path(p).display()
+    );
     Ok(())
 }
 #[derive(Debug)]
 pub(crate) struct TargetLock(File);
+// Walk whole paths: Windows drive and UNC prefixes belong to their root.
+fn state_ancestors(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut ancestors: Vec<_> = path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_owned)
+        .collect();
+    #[cfg(windows)]
+    if let Some(root) = ancestors.last_mut().filter(|p| p.has_root()) {
+        root.push(r"\");
+    }
+    ancestors.reverse();
+    ancestors.into_iter()
+}
+
+/// Reject writer-controlled state paths that would leave the user state root.
+/// An ancestor may be created, but an existing ancestor must be a real
+/// directory: a link or junction pointing into a skill tree would let a write
+/// silently land inside a skill.
+pub(crate) fn ensure_state_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let path = files::win32_entry_path(path)?;
+    #[cfg(not(windows))]
+    let path = std::path::absolute(path)?;
+    for prefix in state_ancestors(&path) {
+        let metadata = match fs::symlink_metadata(&prefix) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&prefix) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Cannot create {}", files::public_path(&prefix).display())
+                        })
+                    }
+                }
+                fs::symlink_metadata(&prefix)?
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Cannot inspect {}", files::public_path(&prefix).display())
+                })
+            }
+        };
+        files::ensure_state_directory(&prefix, &metadata)?;
+    }
+    Ok(path)
+}
 impl Drop for TargetLock{
     fn drop(&mut self){
         // On Unix flock is attached to the open file description. A child
@@ -24,23 +77,36 @@ impl Drop for TargetLock{
         let _=FileExt::unlock(&self.0);
     }
 }
-pub(crate) fn lock_target(path:&Path)->Result<TargetLock>{
-    let file_name=path.file_name().context("ledger file name")?.to_string_lossy();
-    let lock_path=path.with_file_name(format!(".{file_name}.z2o-lock"));
-    match fs::symlink_metadata(&lock_path){
-        Ok(_)=>no_link(&lock_path)?,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e.into())
+pub(crate) fn lock_target(path: &Path) -> Result<TargetLock> {
+    let file_name = path
+        .file_name()
+        .context("ledger file name")?
+        .to_string_lossy();
+    let lock_path = path.with_file_name(format!(".{file_name}.z2o-lock"));
+    match fs::symlink_metadata(&lock_path) {
+        Ok(_) => no_link(&lock_path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     // Retain the stable lock inode rather than unlinking it after unlocking:
     // deleting a lock file while another process opens it can split the lock.
-    let file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
     no_link(&lock_path)?;
-    if let Err(e)=FileExt::try_lock_exclusive(&file){
-        if e.raw_os_error()==fs2::lock_contended_error().raw_os_error(){
+    if let Err(e) = FileExt::try_lock_exclusive(&file) {
+        if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             return Err(e).context("Another native process is updating this ledger");
         }
-        return Err(e).with_context(||format!("Cannot acquire native lock: {}",lock_path.display()));
+        return Err(e).with_context(|| {
+            format!(
+                "Cannot acquire native lock: {}",
+                files::public_path(&lock_path).display()
+            )
+        });
     }
     Ok(TargetLock(file))
 }
@@ -79,12 +145,16 @@ fn check_index(ledger:&Value)->Result<HashMap<String,usize>>{
         ensure!(index.insert(id.to_owned(),i).is_none(),"The existing ledger contains duplicate IDs.");
     }Ok(index)
 }
-fn actual_evidence(item:&Value,base:&Path)->Result<Value>{
-    ensure!(item.is_object(),"Evidence entry must be an object");
-    let p=path(&item["path"])?;
-    let p=if p.is_absolute(){p}else{base.join(p)};
-    let actual=check_ledger::bind_file(&p)?;
-    ensure!(item["sha256"]==actual["sha256"],"Evidence bytes changed: {}",p.display());
+fn actual_evidence(item: &Value, base: &Path) -> Result<Value> {
+    ensure!(item.is_object(), "Evidence entry must be an object");
+    let p = path(&item["path"])?;
+    let p = if p.is_absolute() { p } else { base.join(p) };
+    let actual = check_ledger::bind_file(&p)?;
+    ensure!(
+        item["sha256"] == actual["sha256"],
+        "Evidence bytes changed: {}",
+        files::public_path(&p).display()
+    );
     Ok(actual)
 }
 fn apply(p:&Path,ledger:&mut Value,results:&Value,evidence:&Value)->Result<()>{
@@ -309,6 +379,54 @@ pub fn record_file_checks(checks:&Path,report:&Path,opt:AuditOptions<'_>)->Resul
         replace(&p,&before,&ledger)?;
     }
     Ok(json!(decisions.iter().map(|d|d["id"].clone()).collect::<Vec<_>>()))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn state_ancestors_start_at_drive_or_share_root() {
+    let mixed = files::win32_entry_path(Path::new(r"\\?\unc\server/share/a/../test")).unwrap();
+    assert_eq!(
+        state_ancestors(&mixed).next().unwrap().as_os_str(),
+        std::ffi::OsStr::new(r"\\?\UNC\server\share\")
+    );
+    for (path, root) in [
+        (r"D:\a\b", r"D:\"),
+        (r"\\server\share\a\b", r"\\server\share\"),
+    ] {
+        let ancestors: Vec<_> = state_ancestors(Path::new(path)).collect();
+        assert_eq!(ancestors.len(), 3);
+        assert_eq!(ancestors[0].as_os_str(), std::ffi::OsStr::new(root));
+        assert_eq!(ancestors[1], Path::new(root).join("a"));
+        assert_eq!(ancestors[2], Path::new(path));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn state_directory_rejects_junction_before_creating_children() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let created = std::process::Command::new("cmd.exe")
+        .current_dir(root.path())
+        .args(["/d", "/c", "mklink", "/J", "redirect", "target"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    assert_eq!(
+        ensure_state_path(&target).unwrap(),
+        files::win32_entry_path(&target).unwrap()
+    );
+    // Model providers that omit REPARSE_POINT in symlink_metadata. The
+    // inspected entry must supply its own attributes and tag together.
+    let ordinary_metadata = fs::symlink_metadata(&target).unwrap();
+    let redirect = root.path().join("redirect");
+    let error = files::ensure_state_directory(&redirect, &ordinary_metadata).unwrap_err();
+    assert!(error.to_string().contains("0xA0000003"), "{error}");
+    assert!(files::is_linked(&redirect, &ordinary_metadata));
+    let error = ensure_state_path(&root.path().join("redirect/child")).unwrap_err();
+    assert!(error.to_string().contains("0xA0000003"), "{error}");
+    assert!(!target.join("child").exists());
 }
 
 #[cfg(all(test,unix))]

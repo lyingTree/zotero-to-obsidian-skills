@@ -1,5 +1,7 @@
 # 分阶段执行路线
 
+新任务只走一条路线：`preflight → prepare → crop → check → publish`，每阶段一次 `scripts/run-paper-stage.ps1` 调用；仅当恢复既有 `complete_pdf_candidate_v1` 工作目录时才按下表逐步执行或使用 `resume_workflow`。下表的旧目录也用于理解各阶段产物，不是新任务的操作清单。
+
 以下保留原逐步执行路线，用于理解阶段和恢复旧版工作记录。新建任务使用 [Rust 组装、规范化与验收](rust-entrypoints.md)，其中机械组装和格式验收由程序统一完成。局部修改仍按用户指定范围执行。先把来源盘点完成，再逐段构建候选；中间检查发现问题时返回对应阶段。阶段名称不是验收结论。
 
 ## 路线

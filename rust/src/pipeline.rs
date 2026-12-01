@@ -10,40 +10,77 @@ pub fn read_json(p:&Path)->Result<Value>{
     let text=std::str::from_utf8(&bytes)?;
     ensure!(!text.starts_with('\u{feff}'),"JSON configuration must not start with a BOM");
     let v=parse_json(text)?;
-    ensure!(v.is_object(),"Expected a JSON object: {}",p.display());
+    ensure!(
+        v.is_object(),
+        "Expected a JSON object: {}",
+        files::public_path(p).display()
+    );
     Ok(v)
 }
 fn pretty(v:&Value)->Result<Vec<u8>>{let mut b=serde_json::to_vec_pretty(v)?;b.push(b'\n');Ok(b)}
-fn identical(p:&Path,data:&[u8])->Result<()>{
-    let m=fs::symlink_metadata(p)?;
-    ensure!(!m.file_type().is_symlink()&&m.is_file(),"Refusing a symlink or non-file artifact: {}",p.display());
-    ensure!(fs::read(p)?==data,"Existing artifact differs; preserve it and use a new output root: {}",p.display());
+fn identical(p: &Path, data: &[u8]) -> Result<()> {
+    let m = fs::symlink_metadata(p)?;
+    ensure!(
+        !m.file_type().is_symlink() && m.is_file(),
+        "Refusing a symlink or non-file artifact: {}",
+        files::public_path(p).display()
+    );
+    ensure!(
+        fs::read(p)? == data,
+        "Existing artifact differs; preserve it and use a new output root: {}",
+        files::public_path(p).display()
+    );
     Ok(())
 }
-pub fn publish(p:&Path,data:&[u8])->Result<()>{
-    match fs::symlink_metadata(p){
-        Ok(_)=>return identical(p,data),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e.into())
+fn pending_artifact(path: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = path.parent().context("artifact parent")?;
+    tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempfile_in(parent)
+        .map_err(|error| {
+            anyhow!(
+                "Cannot stage artifact in {}: {}",
+                files::public_path(parent).display(),
+                error.kind()
+            )
+        })
+}
+pub fn publish(p: &Path, data: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => return identical(p, data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    let mut tmp=tempfile::Builder::new().prefix(".pending-").tempfile_in(p.parent().context("artifact parent")?)?;
-    tmp.write_all(data)?;tmp.as_file().sync_all()?;
-    match tmp.persist_noclobber(p){
-        Ok(_)=>identical(p,data),
-        Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists=>identical(p,data),
-        Err(e)=>Err(e.error.into()),
+    let mut tmp = pending_artifact(p)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(p) {
+        Ok(_) => identical(p, data),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => identical(p, data),
+        Err(e) => Err(e.error.into()),
     }
 }
-pub fn publish_replace(p:&Path,data:&[u8])->Result<()>{
-    match fs::symlink_metadata(p){
-        Ok(m)=>ensure!(!files::is_linked(p,&m)&&m.is_file(),"Refusing a symlink or non-file artifact: {}",p.display()),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e.into()),
+pub fn publish_replace(p: &Path, data: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) => ensure!(
+            !files::is_linked(p, &m) && m.is_file(),
+            "Refusing a symlink or non-file artifact: {}",
+            files::public_path(p).display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    let mut tmp=tempfile::Builder::new().prefix(".pending-").tempfile_in(p.parent().context("artifact parent")?)?;
-    tmp.write_all(data)?;tmp.as_file().sync_all()?;
-    tmp.persist(p).map_err(|e|anyhow!("Cannot replace {}: {}",p.display(),e.error))?;
-    identical(p,data)
+    let mut tmp = pending_artifact(p)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(p).map_err(|e| {
+        anyhow!(
+            "Cannot replace {}: {}",
+            files::public_path(p).display(),
+            e.error
+        )
+    })?;
+    identical(p, data)
 }
 fn units(plan:&Value)->Result<&Vec<Value>>{plan["units"].as_array().context("plan units must be an array")}
 pub fn build_contract(plan:&Value,sources:&Value)->Result<Value>{
@@ -89,14 +126,22 @@ pub fn prepare(plan:&Value,sources:&Value,output_root:&Path)->Result<Value>{
     let root=files::canonical(output_root)?;
     let directory=root.join(&id);
     match fs::symlink_metadata(&directory){
-        Ok(m)=>ensure!(!m.file_type().is_symlink()&&m.is_dir(),"Refusing a symlink or non-directory job directory: {}",directory.display()),
+        Ok(m) => ensure!(
+            !m.file_type().is_symlink() && m.is_dir(),
+            "Refusing a symlink or non-directory job directory: {}",
+            files::public_path(&directory).display()
+        ),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
             match fs::create_dir(&directory){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}
         }
         Err(e)=>return Err(e.into())
     }
     let m=fs::symlink_metadata(&directory)?;
-    ensure!(!m.file_type().is_symlink()&&m.is_dir(),"Refusing a symlink job directory: {}",directory.display());
+    ensure!(
+        !m.file_type().is_symlink() && m.is_dir(),
+        "Refusing a symlink job directory: {}",
+        files::public_path(&directory).display()
+    );
     let entries=[("request.json",payload),("plan.json",pretty(plan)?),("contract.json",pretty(&contract)?),("content-template.json",pretty(&template)?)];
     let mut receipts=Map::new();
     for (name,data) in entries{
@@ -325,12 +370,20 @@ fn summary(norm:&Option<Value>,audit:&Option<Value>,tables_converted:usize)->Val
 }
 pub(crate) fn ensure_outside_vault(dest:&Path)->Result<()>{
     if let Ok(m)=fs::symlink_metadata(dest){
-        ensure!(!files::is_linked(dest,&m),"Refusing symlink or reparse point write_normalized_to target: {}",dest.display());
+        ensure!(
+            !files::is_linked(dest, &m),
+            "Refusing symlink or reparse point write_normalized_to target: {}",
+            files::public_path(dest).display()
+        );
     }
     let abs=if dest.is_absolute(){dest.to_path_buf()}else{std::env::current_dir()?.join(dest)};
     let mut cur=abs.parent();
     while let Some(dir)=cur{
-        ensure!(!dir.join(".obsidian").exists(),"Refusing write_normalized_to inside an Obsidian vault: {}",dest.display());
+        ensure!(
+            !dir.join(".obsidian").exists(),
+            "Refusing write_normalized_to inside an Obsidian vault: {}",
+            files::public_path(dest).display()
+        );
         cur=dir.parent();
     }
     let mut existing=abs.parent();
@@ -339,7 +392,11 @@ pub(crate) fn ensure_outside_vault(dest:&Path)->Result<()>{
             let canon=files::canonical(dir)?;
             let mut ccur=Some(canon.as_path());
             while let Some(cd)=ccur{
-                ensure!(!cd.join(".obsidian").exists(),"Refusing write_normalized_to inside an Obsidian vault: {}",dest.display());
+                ensure!(
+                    !cd.join(".obsidian").exists(),
+                    "Refusing write_normalized_to inside an Obsidian vault: {}",
+                    files::public_path(dest).display()
+                );
                 ccur=cd.parent();
             }
             break;
@@ -477,7 +534,13 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     for (name,hash) in &receipts{
         let p=directory.join(name);
         let m=fs::symlink_metadata(&p)?;
-        ensure!(m.is_file()&&!m.file_type().is_symlink()&&files::snapshot(&p)?["sha256"]==hash.as_str(),"Published artifact changed during processing: {}",p.display());
+        ensure!(
+            m.is_file()
+                && !m.file_type().is_symlink()
+                && files::snapshot(&p)?["sha256"] == hash.as_str(),
+            "Published artifact changed during processing: {}",
+            files::public_path(&p).display()
+        );
     }
     events.last_mut().unwrap()["status"]=json!("verified");
     publish_record(&directory,&mut receipts,"phases.json",&pretty(&phases(&normalized,&audit,&events))?)?;
@@ -490,7 +553,13 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     // All advertised outputs are independently read back before committing the receipt.
     for(name,hash)in &receipts{
         let p=directory.join(name);let m=fs::symlink_metadata(&p)?;
-        ensure!(m.is_file()&&!m.file_type().is_symlink()&&files::snapshot(&p)?["sha256"]==hash.as_str(),"Artifact changed before receipt: {}",p.display());
+        ensure!(
+            m.is_file()
+                && !m.file_type().is_symlink()
+                && files::snapshot(&p)?["sha256"] == hash.as_str(),
+            "Artifact changed before receipt: {}",
+            files::public_path(&p).display()
+        );
     }
     publish(&directory.join("result.json"),&pretty(&result)?)?;
     if let Some(dest)=options.write_normalized_to{

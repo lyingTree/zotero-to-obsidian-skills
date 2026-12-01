@@ -1,0 +1,486 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+  Run one z2o paper stage through an exclusive request/result pair.
+
+.DESCRIPTION
+  Wraps the registered operations used by one paper workflow:
+    preflight -> prepare -> crop -> check -> publish
+
+  Each invocation creates its own directory under <WorkDir>/work/stage-runs,
+  writes the exact request JSON, runs `z2o invoke --output result.json`, and
+  never reads an earlier stage result implicitly. A failing request stops the
+  stage and exits non-zero with the stderr tail.
+
+  -Runtime must be the executable returned by ensure-runtime.ps1; the script
+  checks `--version` first.
+
+.PARAMETER Stage
+  preflight | prepare | crop | check | publish
+
+.PARAMETER Runtime
+  Path to the validated z2o executable.
+
+.PARAMETER WorkDir
+  Per-paper working directory, outside the Obsidian vault. Required for every
+  stage except preflight.
+
+.PARAMETER InputFile
+  JSON object with stage input:
+
+  prepare: {"pdf_path":"...","tex_target":"...","glossary_path":"...",
+            "expected_pdf_sha256":"...","dpi":150,"render_pages":"auto"}
+  crop:    {"pdf_path":"...","prepare_result":"<prepare result.json>",
+            "overwrite":true}
+  check:   {"candidate_path":"...","prepare_result":"<prepare result.json>",
+            "strip_display_trailing_punctuation":true,"convert_markdown_tables":true}
+  publish: {"prepare_result":"<prepare result.json>","vault_root":"...",
+            "candidate_path":"...","literature_relative":"...",
+            "assets_relative":"...","note_relative":"...","backup_root":"...",
+            "asset_source_dir":"...","acceptance_receipt":"<check result.json>"}
+
+.PARAMETER Authorized
+  Explicit human authorization for publish; publish fails without it.
+
+.OUTPUTS
+  JSON: stage, status, run_id, elapsed_ms, runtime_version, request_path(s),
+  result_path(s), summary.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish')][string]$Stage,
+    [Parameter(Mandatory)][string]$Runtime,
+    [string]$WorkDir,
+    [string]$InputFile,
+    [switch]$Authorized
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Write-JsonFile([string]$Path, $Value) {
+    $json = $Value | ConvertTo-Json -Depth 40
+    [IO.File]::WriteAllText($Path, $json + "`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Read-Json([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "JSON file not found: $Path" }
+    $text = [IO.File]::ReadAllText($Path)
+    if ([string]::IsNullOrWhiteSpace($text)) { return [ordered]@{} }
+    $value = $text | ConvertFrom-Json -AsHashtable
+    if ($value -isnot [System.Collections.IDictionary]) { throw "Expected a JSON object: $Path" }
+    return $value
+}
+
+function Get-Field($Table, [string]$Name) {
+    if ($null -eq $Table) { return $null }
+    if ($Table -is [System.Collections.IDictionary] -and $Table.Contains($Name)) { return $Table[$Name] }
+    return $null
+}
+
+function Get-RegionSignature($Region) {
+    $bbox = @((Get-Field $Region 'bbox') | ForEach-Object { ([double]$_).ToString('R', [Globalization.CultureInfo]::InvariantCulture) })
+    $parts = @(
+        [string](Get-Field $Region 'label'),
+        [string](Get-Field $Region 'page_number'),
+        ($bbox -join ','),
+        [string](Get-Field $Region 'dpi'),
+        [string](Get-Field $Region 'destination'),
+        [string](Get-Field $Region 'transparent'),
+        [string](Get-Field $Region 'auto_trim'),
+        [string](Get-Field $Region 'margin_pt')
+    )
+    return ($parts -join '|')
+}
+
+function Stop-Stage([string]$Message) {
+    $payload = [ordered]@{ stage = $Stage; status = 'error'; error = $Message }
+    if ($script:RunMeta) {
+        $payload.run_id = $script:RunMeta.run_id
+        $payload.requests = @($script:RunMeta.requests | ForEach-Object { $_.request_path })
+        $payload.results = @($script:RunMeta.requests | ForEach-Object { $_.result_path })
+    }
+    $payload | ConvertTo-Json -Depth 10
+    exit 1
+}
+
+try {
+    $runtimePath = (Resolve-Path -LiteralPath $Runtime).Path
+    $longWindowsPath = $IsWindows -and $runtimePath.Length -ge 260
+    if ($longWindowsPath) {
+        . (Join-Path $PSScriptRoot 'runtime-process.ps1')
+        $versionText = (Invoke-Z2oExecutable $runtimePath @('--version') -Quiet).Trim()
+    } else {
+        $versionText = (& $runtimePath --version 2>$null | Out-String).Trim()
+    }
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($versionText)) {
+        throw "Runtime --version failed: $runtimePath"
+    }
+    $version = $versionText | ConvertFrom-Json
+    if ($version.engine -ne 'rust' -or [string]::IsNullOrWhiteSpace([string]$version.version)) {
+        throw "Not a z2o runtime: $runtimePath ($versionText)"
+    }
+
+    $input = if ($InputFile) { Read-Json (Resolve-Path -LiteralPath $InputFile).Path } else { [ordered]@{} }
+
+    if ($Stage -ne 'preflight') {
+        if ([string]::IsNullOrWhiteSpace($WorkDir)) { throw "-WorkDir is required for stage '$Stage'" }
+        if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) { throw "WorkDir not found: $WorkDir" }
+    }
+    $workRoot = if ($WorkDir) { (Resolve-Path -LiteralPath $WorkDir).Path } else { $null }
+
+    $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+    $runRoot = if ($workRoot) { Join-Path $workRoot "work/stage-runs/$runId-$Stage" } else {
+        Join-Path ([IO.Path]::GetTempPath()) "z2o-stage/$runId-$Stage"
+    }
+    New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
+
+    $requests = [System.Collections.Generic.List[object]]::new()
+
+    function New-Request([string]$Suffix, [string]$Operation, $Arguments, $Kwargs) {
+        $requests.Add([pscustomobject]@{ suffix = $Suffix; request = [ordered]@{
+            schema_version = 1; operation = $Operation; args = @($Arguments); kwargs = $Kwargs
+        } })
+    }
+
+    switch ($Stage) {
+        'preflight' {
+            $kwargs = [ordered]@{}
+            foreach ($key in 'skill_root','query','item_key','zotero_storage_dir','create_work_dirs') {
+                $value = Get-Field $input $key
+                if ($null -ne $value) { $kwargs[$key] = $value }
+            }
+            New-Request 'preflight' 'user_profile.preflight' @() $kwargs
+        }
+        'prepare' {
+            if ([string]::IsNullOrWhiteSpace([string](Get-Field $input 'pdf_path')) -and
+                [string]::IsNullOrWhiteSpace([string](Get-Field $input 'tex_target'))) {
+                throw "prepare requires pdf_path and/or tex_target"
+            }
+            $kwargs = [ordered]@{ compact = $true; render_pages = 'auto' }
+            foreach ($key in 'pdf_path','tex_target','glossary_path','expected_pdf_sha256','dpi','render_pages','arxiv_timeout_seconds') {
+                $value = Get-Field $input $key
+                if ($null -ne $value) { $kwargs[$key] = $value }
+            }
+            New-Request 'prepare' 'prepare_source_inventory.prepare_paper' @($workRoot) $kwargs
+        }
+        'crop' {
+            $pdfPath = [string](Get-Field $input 'pdf_path')
+            if ([string]::IsNullOrWhiteSpace($pdfPath)) { throw "crop requires pdf_path (the compact prepare result does not carry it)" }
+            if (-not (Test-Path -LiteralPath $pdfPath -PathType Leaf)) { throw "PDF not found: $pdfPath" }
+            $preparePath = [string](Get-Field $input 'prepare_result')
+            if ([string]::IsNullOrWhiteSpace($preparePath)) { throw "crop requires prepare_result (prepare result.json path)" }
+            $prepared = Read-Json (Resolve-Path -LiteralPath $preparePath).Path
+            $inner = Get-Field $prepared 'result'
+            if ($null -ne $inner -and $inner -is [System.Collections.IDictionary]) { $prepared = $inner }
+
+            # Bind the input PDF to the prepare evidence before rendering. The
+            # compact prepare result omits the source path/hash, so the receipt
+            # (itself hash-bound) is the authority; an unbound input must never
+            # produce crops under the prepare's provenance.
+            $receiptBinding = Get-Field $prepared 'receipt'
+            $receiptPath = [string](Get-Field $receiptBinding 'path')
+            $receiptSha = [string](Get-Field $receiptBinding 'sha256')
+            if ([string]::IsNullOrWhiteSpace($receiptPath) -and $receiptBinding -is [string]) {
+                $receiptPath = [string]$receiptBinding
+            }
+            if ([string]::IsNullOrWhiteSpace($receiptPath) -or -not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
+                throw "prepare result has no usable receipt binding; rerun prepare before crop"
+            }
+            if ([string]::IsNullOrWhiteSpace($receiptSha)) {
+                throw "prepare receipt binding has no sha256: $receiptPath"
+            }
+            $actualReceiptSha = (Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash
+            if ($actualReceiptSha -ne $receiptSha) {
+                throw "prepare receipt SHA-256 mismatch: $receiptPath (declared $receiptSha, actual $actualReceiptSha)"
+            }
+            $receipt = Read-Json (Resolve-Path -LiteralPath $receiptPath).Path
+            $sourceFile = Get-Field (Get-Field $receipt 'pdf_layout') 'source_file'
+            $boundPdfSha = [string](Get-Field $sourceFile 'sha256')
+            if ([string]::IsNullOrWhiteSpace($boundPdfSha)) {
+                throw "prepare receipt has no source PDF binding: $receiptPath"
+            }
+            $actualPdfSha = (Get-FileHash -LiteralPath $pdfPath -Algorithm SHA256).Hash
+            if ($actualPdfSha -ne $boundPdfSha) {
+                throw "Source PDF SHA-256 differs from the prepare binding: $pdfPath (bound $boundPdfSha, actual $actualPdfSha)"
+            }
+            $expectedInput = [string](Get-Field $input 'expected_source_sha256')
+            if (-not [string]::IsNullOrWhiteSpace($expectedInput) -and $expectedInput -ne $actualPdfSha) {
+                throw "expected_source_sha256 differs from the input PDF: $pdfPath (expected $expectedInput, actual $actualPdfSha)"
+            }
+
+            $batches = @(Get-Field $prepared 'crop_batches')
+            if ($batches.Count -eq 0) { throw "prepare result contains no crop_batches" }
+            if ($batches.Count -gt 16) { throw "Unexpected crop_batches count: $($batches.Count)" }
+
+            $sheetBase = [string](Get-Field $prepared 'crop_contact_sheet_destination')
+            $batchSets = [System.Collections.Generic.List[object]]::new()
+            $batchSignatures = [System.Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $batches.Count; $i++) {
+                $batchFile = [string](Get-Field $batches[$i] 'path')
+                $declaredSha = [string](Get-Field $batches[$i] 'sha256')
+                if ([string]::IsNullOrWhiteSpace($batchFile) -or -not (Test-Path -LiteralPath $batchFile -PathType Leaf)) {
+                    throw "crop batch file not found: $batchFile"
+                }
+                if ([string]::IsNullOrWhiteSpace($declaredSha)) {
+                    throw "crop batch binding has no sha256: $batchFile"
+                }
+                $actualSha = (Get-FileHash -LiteralPath $batchFile -Algorithm SHA256).Hash
+                if ($actualSha -ne $declaredSha) {
+                    throw "crop batch SHA-256 mismatch: $batchFile (declared $declaredSha, actual $actualSha)"
+                }
+                $regions = @([IO.File]::ReadAllText($batchFile) | ConvertFrom-Json -AsHashtable)
+                if ($regions.Count -eq 0) { throw "Empty crop batch: $batchFile" }
+                if ($regions.Count -gt 32) { throw "Crop batch exceeds 32 regions: $batchFile ($($regions.Count))" }
+                $batchSets.Add($regions)
+                foreach ($region in $regions) { $batchSignatures.Add((Get-RegionSignature $region)) }
+            }
+
+            # The compact result only carries batch paths/hashes. Bind the
+            # concatenated batch regions back to the hash-verified prepare
+            # receipt so a swapped batch with a rewritten declared hash still
+            # cannot change what is rendered.
+            $receiptRegions = @(Get-Field $receipt 'crop_regions')
+            if ($receiptRegions.Count -ne $batchSignatures.Count) {
+                throw "crop batch region count differs from the prepare receipt (batches $($batchSignatures.Count), receipt $($receiptRegions.Count))"
+            }
+            for ($i = 0; $i -lt $receiptRegions.Count; $i++) {
+                if ((Get-RegionSignature $receiptRegions[$i]) -ne $batchSignatures[$i]) {
+                    throw "crop batch region $($i + 1) differs from the prepare receipt"
+                }
+            }
+
+            for ($i = 0; $i -lt $batchSets.Count; $i++) {
+                $regions = $batchSets[$i]
+                $sheet = $sheetBase
+                if ($batches.Count -gt 1) {
+                    $sheet = Join-Path ([IO.Path]::GetDirectoryName($sheetBase)) `
+                        ([IO.Path]::GetFileNameWithoutExtension($sheetBase) + "-batch$($i+1)" + [IO.Path]::GetExtension($sheetBase))
+                }
+                $kwargs = [ordered]@{ regions = $regions; contact_sheet_destination = $sheet; expected_source_sha256 = $actualPdfSha.ToLowerInvariant() }
+                if ($batches.Count -gt 1) { $kwargs['contact_sheet_columns'] = 4 }
+                $overwrite = Get-Field $input 'overwrite'
+                $kwargs['overwrite'] = if ($null -ne $overwrite) { [bool]$overwrite } else { $true }
+                $suffix = if ($batches.Count -gt 1) { "crop-$($i+1)" } else { 'crop' }
+                New-Request $suffix 'pdf_image_objects.render_page_regions_batch' @($pdfPath) $kwargs
+            }
+        }
+        'check' {
+            $candidate = [string](Get-Field $input 'candidate_path')
+            if ([string]::IsNullOrWhiteSpace($candidate)) { throw "check requires candidate_path" }
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw "candidate_path not found: $candidate" }
+            $preparePath = [string](Get-Field $input 'prepare_result')
+            if ([string]::IsNullOrWhiteSpace($preparePath)) { throw "check requires prepare_result (prepare result.json path)" }
+            $prepared = Read-Json (Resolve-Path -LiteralPath $preparePath).Path
+            $inner = Get-Field $prepared 'result'
+            if ($null -ne $inner -and $inner -is [System.Collections.IDictionary]) { $prepared = $inner }
+            $texStructure = Get-Field $prepared 'tex_structure'
+            $texStatus = [string](Get-Field $prepared 'tex_status')
+            if ($null -ne $texStructure) {
+                $texPath = [string](Get-Field $texStructure 'path')
+                $texSha = [string](Get-Field $texStructure 'sha256')
+                if ([string]::IsNullOrWhiteSpace($texPath) -or [string]::IsNullOrWhiteSpace($texSha)) {
+                    throw "prepare result declares TeX structure but the binding is incomplete (path and sha256 required)"
+                }
+                if (-not (Test-Path -LiteralPath $texPath -PathType Leaf)) { throw "tex_structure path not found: $texPath" }
+                $actualTexSha = (Get-FileHash -LiteralPath $texPath -Algorithm SHA256).Hash
+                if ($actualTexSha -ne $texSha) { throw "tex_structure SHA-256 mismatch: $texPath (declared $texSha, actual $actualTexSha)" }
+            } elseif (-not [string]::IsNullOrWhiteSpace($texStatus) -and $texStatus -notin @('not_arxiv','unavailable','none')) {
+                throw "prepare result reports tex_status '$texStatus' but no tex_structure binding was returned"
+            }
+
+            $resourceRoot = if (Get-Field $input 'resource_root') { [string](Get-Field $input 'resource_root') } else { Join-Path $workRoot 'output/assets' }
+            $normalized = if (Get-Field $input 'write_normalized_to') { [string](Get-Field $input 'write_normalized_to') } else { Join-Path $workRoot 'work/normalized.md' }
+            $convert = Get-Field $input 'convert_markdown_tables'
+            $strip = Get-Field $input 'strip_display_trailing_punctuation'
+            $kwargs = [ordered]@{
+                output_root = (Join-Path $workRoot 'work/check')
+                resource_root = $resourceRoot
+                write_normalized_to = $normalized
+                preflight_resources = $true
+                compact = $true
+                force_lf = $true
+                convert_markdown_tables = if ($null -ne $convert) { [bool]$convert } else { $true }
+                strip_display_trailing_punctuation = if ($null -ne $strip) { [bool]$strip } else { $true }
+            }
+            if ($null -ne $texStructure) {
+                $kwargs['contract'] = [ordered]@{ schema_version = 1; tex_structure = $texStructure }
+            }
+            New-Request 'check' 'note_pipeline.process_markdown' @($candidate) $kwargs
+        }
+        'publish' {
+            if (-not $Authorized) { throw "publish requires explicit -Authorized" }
+            foreach ($required in 'vault_root','literature_relative','assets_relative','note_relative','candidate_path') {
+                if ([string]::IsNullOrWhiteSpace([string](Get-Field $input $required))) { throw "publish requires $required" }
+            }
+            $candidate = [string](Get-Field $input 'candidate_path')
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw "candidate_path not found: $candidate" }
+            $vault = [string](Get-Field $input 'vault_root')
+            $backup = if (Get-Field $input 'backup_root') { [string](Get-Field $input 'backup_root') } else { Join-Path $workRoot 'work/backups' }
+            $resourceRoot = if (Get-Field $input 'resource_root') { [string](Get-Field $input 'resource_root') } else { Join-Path $workRoot 'output/assets' }
+            $kwargs = [ordered]@{
+                backup_root = $backup
+                literature_relative = ([string](Get-Field $input 'literature_relative')).Replace('\','/')
+                assets_relative = ([string](Get-Field $input 'assets_relative')).Replace('\','/')
+                note_relative = ([string](Get-Field $input 'note_relative')).Replace('\','/')
+                candidate_path = $candidate
+                resource_root = $resourceRoot
+                authorized = $true
+                disambiguate_conflicts = $false
+            }
+            $acceptance = [string](Get-Field $input 'acceptance_receipt')
+            if (-not [string]::IsNullOrWhiteSpace($acceptance)) {
+                $acceptance = (Resolve-Path -LiteralPath $acceptance).Path
+                $acceptanceDir = [IO.Path]::GetDirectoryName($acceptance)
+                if (-not (Test-Path -LiteralPath (Join-Path $acceptanceDir 'acceptance.json') -PathType Leaf)) {
+                    throw "acceptance_receipt is not a note-pipeline receipt (missing acceptance.json beside it): $acceptance"
+                }
+                $accepted = Get-Content -LiteralPath $acceptance -Raw | ConvertFrom-Json
+                $acceptedSha = [string]$accepted.outputs.'normalized.md'.sha256
+                $candidateSha = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+                if (-not [string]::Equals($acceptedSha, $candidateSha, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "acceptance_receipt was produced for a different candidate (accepted $acceptedSha, current $candidateSha); run check on the final candidate"
+                }
+                $kwargs['acceptance_receipt'] = $acceptance
+            }
+            foreach ($key in 'asset_source_dir','expected_existing_sha256','reuse_identical_assets','disambiguate_conflicts','report_output') {
+                $value = Get-Field $input $key
+                if ($null -ne $value) { $kwargs[$key] = $value }
+            }
+            New-Request 'publish' 'vault_publish.publish_standalone' @($vault) $kwargs
+        }
+    }
+
+    $script:RunMeta = [pscustomobject]@{ run_id = $runId; requests = @() }
+    $results = [ordered]@{}
+    $totalMs = 0
+    foreach ($entry in $requests) {
+        $reqPath = Join-Path $runRoot "request-$($entry.suffix).json"
+        $resPath = Join-Path $runRoot "result-$($entry.suffix).json"
+        $errPath = Join-Path $runRoot "stderr-$($entry.suffix).log"
+        $outPath = Join-Path $runRoot "stdout-$($entry.suffix).log"
+        Write-JsonFile $reqPath $entry.request
+
+        $started = [DateTime]::UtcNow
+        $stdout = if ($longWindowsPath) {
+            Invoke-Z2oExecutable $runtimePath @('invoke', $reqPath, '--output', $resPath) -StderrFile $errPath -Seconds 7200
+        } else { & $runtimePath invoke $reqPath --output $resPath 2> $errPath }
+        $code = $LASTEXITCODE
+        $elapsed = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        $totalMs += $elapsed
+        if ($null -ne $stdout) { [IO.File]::WriteAllText($outPath, ($stdout | Out-String)) }
+        $script:RunMeta.requests += [pscustomobject]@{ request_path = $reqPath; result_path = $resPath }
+
+        if ($code -ne 0) {
+            $err = if (Test-Path -LiteralPath $errPath) { [IO.File]::ReadAllText($errPath).Trim() } else { '' }
+            $tail = ($err -split "`n" | Select-Object -Last 14) -join "`n"
+            throw "z2o $Stage ($($entry.suffix)) failed with exit $code`n$tail`nRequest: $reqPath"
+        }
+        if (-not (Test-Path -LiteralPath $resPath -PathType Leaf)) { throw "No result file from $($entry.suffix): $resPath" }
+        $payload = Read-Json $resPath
+        $results[$entry.suffix] = if ($payload.Contains('result')) { $payload['result'] } else { $payload }
+    }
+
+    $summary = [ordered]@{}
+    switch ($Stage) {
+        'preflight' {
+            $r = $results['preflight']
+            $sel = Get-Field $r 'config_selection'
+            $summary['configured'] = Get-Field $r 'status'
+            $summary['requires_user_confirmation'] = Get-Field $sel 'requires_user_confirmation'
+            $summary['selection_status'] = Get-Field $sel 'status'
+            $summary['selection_reason'] = Get-Field $sel 'reason'
+            $summary['template_root'] = Get-Field $sel 'template_root'
+            $summary['template'] = Get-Field (Get-Field $sel 'template') 'file'
+    $summary['template_source'] = Get-Field (Get-Field $sel 'template') 'source'
+    $mappedTemplates = @((Get-Field $sel 'templates') | Where-Object { $_.exists -eq $true })
+    $availableTemplates = @(Get-Field (Get-Field $sel 'template') 'available_templates')
+    $summary['usable_templates'] = if ($mappedTemplates.Count -gt 0) { $mappedTemplates.Count } else { $availableTemplates.Count }
+            $summary['glossary'] = Get-Field (Get-Field $sel 'glossary') 'path'
+            $summary['matched_templates'] = Get-Field $r 'matched_templates'
+            $summary['config_selection'] = $sel
+        }
+        'prepare' {
+            $r = $results['prepare']
+            $summary['tex_status'] = Get-Field $r 'tex_status'
+            $summary['tex_reason'] = Get-Field $r 'tex_reason'
+            $summary['pdf_markdown'] = Get-Field (Get-Field $r 'pdf_clean_markdown') 'path'
+            $summary['tex_markdown'] = Get-Field (Get-Field $r 'tex_clean_markdown') 'path'
+            $summary['tex_structure'] = Get-Field (Get-Field $r 'tex_structure') 'path'
+            $summary['visual_review_regions'] = Get-Field (Get-Field $r 'visual_review_regions') 'path'
+            $summary['ocr_verify_sheet'] = Get-Field (Get-Field $r 'ocr_verify_sheet') 'path'
+            $summary['crop_count'] = Get-Field $r 'crop_count'
+            $summary['crop_batches'] = @(@(Get-Field $r 'crop_batches') | ForEach-Object { [string](Get-Field $_ 'path') })
+            $summary['crop_contact_sheet_destination'] = Get-Field $r 'crop_contact_sheet_destination'
+            $summary['matched_glossary'] = Get-Field (Get-Field (Get-Field $r 'matched_glossary') 'file') 'path'
+            $summary['metrics'] = Get-Field $r 'metrics'
+            $summary['timings_ms'] = Get-Field $r 'timings_ms'
+            $summary['receipt'] = Get-Field (Get-Field $r 'receipt') 'path'
+        }
+        'crop' {
+            $assets = [System.Collections.Generic.List[string]]::new()
+            $sheets = [System.Collections.Generic.List[string]]::new()
+            $count = 0
+            foreach ($key in $results.Keys) {
+                $r = $results[$key]
+                $count += [int](Get-Field $r 'count')
+                foreach ($item in @(Get-Field $r 'items')) {
+                    if ($null -eq $item) { continue }
+                    $asset = Get-Field $item 'asset'
+                    if ($null -ne $asset) { $assets.Add([string](Get-Field $asset 'path')) }
+                }
+                $sheet = Get-Field $r 'contact_sheet'
+                if ($null -ne $sheet) { $sheets.Add([string](Get-Field (Get-Field $sheet 'asset') 'path')) }
+            }
+            $summary['asset_count'] = $count
+            $summary['assets'] = @($assets)
+            $summary['contact_sheets'] = @($sheets)
+        }
+        'check' {
+            $r = $results['check']
+            $s = Get-Field $r 'summary'
+            $summary['status'] = Get-Field $r 'status'
+            $summary['source_fidelity'] = Get-Field $r 'source_fidelity'
+            $summary['mechanical_status'] = Get-Field $s 'mechanical_status'
+            $summary['source_coverage'] = Get-Field $s 'source_coverage'
+            $failed = @(@(Get-Field $s 'failed_checks') | Where-Object { $null -ne $_ })
+            $summary['failed_checks'] = $failed
+            $summary['review_prompts_total'] = Get-Field $s 'review_prompts_total'
+            $summary['normalization_changes'] = Get-Field $s 'normalization_changes'
+            $summary['normalization_unresolved'] = Get-Field $s 'normalization_unresolved'
+            $summary['candidate'] = Get-Field (Get-Field $r 'published_candidate') 'path'
+            $summary['receipt'] = Get-Field $r 'receipt'
+            $summary['timings_ms'] = Get-Field $r 'timings_ms'
+        }
+        'publish' {
+            $r = $results['publish']
+            $commit = Get-Field $r 'commit'
+            $summary['status'] = Get-Field $r 'status'
+            $summary['note'] = Get-Field (Get-Field $commit 'note') 'path'
+            $summary['note_sha256'] = Get-Field $r 'note_sha256'
+            $summary['target_path'] = Get-Field $r 'target_path'
+            $summary['created_resources'] = @(Get-Field $commit 'created_resources')
+            $summary['reused_resources'] = @(Get-Field $commit 'reused_resources')
+            $summary['backup_directory'] = Get-Field $commit 'backup_directory'
+            $summary['readback'] = Get-Field $commit 'readback'
+            $summary['scope'] = Get-Field $commit 'scope'
+            $summary['acceptance'] = Get-Field $r 'acceptance'
+        }
+    }
+
+    [ordered]@{
+        stage = $Stage
+        status = 'ok'
+        run_id = $runId
+        elapsed_ms = $totalMs
+        runtime = $runtimePath
+        runtime_version = $version.version
+        requests = @($script:RunMeta.requests | ForEach-Object { $_.request_path })
+        results = @($script:RunMeta.requests | ForEach-Object { $_.result_path })
+        summary = $summary
+    } | ConvertTo-Json -Depth 16
+    exit 0
+}
+catch {
+    Stop-Stage $_.Exception.Message
+}

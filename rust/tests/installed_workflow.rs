@@ -13,7 +13,14 @@ fn read(path: &Path) -> Value {
 }
 
 fn cli(exe: &Path, args: &[&str]) -> Output {
-    Command::new(exe).args(args).env("PATH", "").output().unwrap()
+    let mut cmd = Command::new(exe);
+    cmd.args(args).env("PATH", "");
+    // Propagate the isolated user state root so child processes resolve the
+    // same ~/.z2o the runtime was published into.
+    if let Some(home) = env::var_os("Z2O_HOME") {
+        cmd.env("Z2O_HOME", home);
+    }
+    cmd.output().unwrap()
 }
 
 fn passed(output: Output) -> Value {
@@ -74,7 +81,24 @@ fn installed_mixed_source_workflow_without_path() {
     let manifest_digest = digest(&manifest);
     assert_eq!(install["package_manifest"]["sha256"], manifest_digest);
     let name = package["runtime"].as_str().unwrap();
-    let exe = skills.join(name);
+    // The runtime is published into ~/.z2o/runtime, never the skill tree. CI
+    // points Z2O_HOME at an isolated directory; resolve the exact published path
+    // (<version>/<target>/<file>) rather than scanning the skill tree or globbing.
+    let exe = {
+        let home = std::env::var_os("Z2O_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+            .expect("user home for ~/.z2o");
+        let version = package["version"].as_str().expect("package version");
+        let target = z2o_native::build_target();
+        let file = Path::new(name).file_name().unwrap();
+        // Resolve only the exact build-triple path; a missing triple is a real
+        // regression, not something to mask by scanning sibling target dirs.
+        let exact = home.join(".z2o").join("runtime").join(version).join(target).join(file);
+        assert!(exact.is_file(), "published runtime missing at {}", exact.display());
+        exact
+    };
     let binary_digest = digest(&exe);
     assert_eq!(package["files"][name]["sha256"], binary_digest);
     let verified = passed(cli(&exe, &["verify-install", manifest.to_str().unwrap(),

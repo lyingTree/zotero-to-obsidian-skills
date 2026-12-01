@@ -665,9 +665,9 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         op: "prepare_source_inventory.install_ocr_package",
-        summary: "Verify and install an offline PP-OCR package into a store directory.",
+        summary: "Verify and install an offline PP-OCR package into ~/.z2o/runtime/<version>/<target>/ocr (a legacy store argument is ignored).",
         args: &[req_arg("package_manifest", "path")],
-        kwargs: &[req_kw("expected_package_sha256", "string"), req_kw("store", "path")],
+        kwargs: &[req_kw("expected_package_sha256", "string"), opt_kw("store", "path|null", "null")],
     },
     OpSchema {
         op: "prepare_source_inventory.recognize_ocr_png",
@@ -1368,13 +1368,13 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         op: "native_runtime.verify_install",
-        summary: "Verify all installed skill files and runtime binary hashes under skills_root.",
+        summary: "Verify installed skill files under skills_root (which must hold no runtime subtree) and publish the packaged executable into ~/.z2o/runtime.",
         args: &[req_arg("package_manifest", "path"), req_arg("expected_package_sha256", "string"), req_arg("skills_root", "path")],
         kwargs: &[],
     },
     OpSchema {
         op: "native_runtime.install",
-        summary: "Install a verified offline skill bundle into skills_root with automatic backup.",
+        summary: "Install a verified offline skill bundle into skills_root with automatic backup, then publish the runtime into ~/.z2o/runtime.",
         args: &[req_arg("package_manifest", "path"), req_arg("expected_package_sha256", "string"), req_arg("skills_root", "path")],
         kwargs: &[],
     },
@@ -1425,13 +1425,13 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         op: "user_profile.locate",
-        summary: "Locate the skill-local persistent profile without reading or writing it.",
+        summary: "Locate the per-user profile under ~/.z2o without reading or writing it.",
         args: &[],
         kwargs: &[opt_kw("skill_root", "path|null", "null")],
     },
     OpSchema {
         op: "user_profile.load",
-        summary: "Load the skill-local profile; uninitialized state means first-run discovery is required.",
+        summary: "Load the ~/.z2o profile; uninitialized state means first-run discovery is required.",
         args: &[],
         kwargs: &[
             opt_kw("skill_root", "path|null", "null"),
@@ -1440,14 +1440,20 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         op: "user_profile.save",
-        summary: "Atomically save the complete skill-local profile after schema and preference validation.",
+        summary: "Atomically save the complete ~/.z2o profile after schema and preference validation.",
         args: &[req_arg("profile", "object")],
         kwargs: &[opt_kw("skill_root", "path|null", "null")],
     },
     OpSchema {
         op: "user_profile.patch",
-        summary: "Merge a validated patch into the skill-local profile and save atomically.",
+        summary: "Merge a validated patch into the ~/.z2o profile and save atomically.",
         args: &[req_arg("patch", "object")],
+        kwargs: &[opt_kw("skill_root", "path|null", "null")],
+    },
+    OpSchema {
+        op: "user_profile.migrate_legacy",
+        summary: "Idempotently migrate a legacy skill-local profile into ~/.z2o without writing the skill tree.",
+        args: &[],
         kwargs: &[opt_kw("skill_root", "path|null", "null")],
     },
     OpSchema {
