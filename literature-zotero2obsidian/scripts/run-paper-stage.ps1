@@ -139,7 +139,7 @@ try {
         if (-not $Authorized) { throw 'finish requires explicit -Authorized' }
         $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $checked.summary.mechanical_status -ne 'pass') {
-            throw ("修正候选后重试 finish：" + ($checked | ConvertTo-Json -Depth 12 -Compress))
+            throw ("Correct the candidate and retry finish: " + ($checked | ConvertTo-Json -Depth 12 -Compress))
         }
         $input['candidate_path'] = $checked.summary.candidate
         $input['acceptance_receipt'] = $checked.summary.receipt
@@ -148,7 +148,7 @@ try {
         Write-JsonFile $publishInput $input
         $published = (& $PSCommandPath -Stage publish -Runtime $runtimePath -WorkDir $workRoot -InputFile $publishInput -Authorized | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $published.summary.status -ne 'verified_file_write') {
-            throw ("发布未完成：" + ($published | ConvertTo-Json -Depth 12 -Compress))
+            throw ("Publication incomplete: " + ($published | ConvertTo-Json -Depth 12 -Compress))
         }
         [ordered]@{ stage='finish'; status='ok'; run_id=$runId; check=$checked; publish=$published; summary=$published.summary } | ConvertTo-Json -Depth 24
         exit 0
@@ -384,7 +384,7 @@ try {
             if ($location.asset_selection.requires_user_confirmation -ne $false -or
                 $location.asset_selection.assets_relative -cne $entry.request.kwargs.assets_relative -or
                 (Resolve-Path -LiteralPath $vault).Path -ne (Resolve-Path -LiteralPath $location.profile.paths.obsidian_vault_root).Path) {
-                throw '请先确认并保存当前库的固定附件目录，再按该配置发布。'
+                throw 'Confirm and save the attachment directory for this vault before publishing.'
             }
         }
         Write-JsonFile $reqPath $entry.request
