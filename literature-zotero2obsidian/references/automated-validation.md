@@ -17,7 +17,7 @@
 | 起始 YAML | 可解析、没有重复键、未保留废弃的 `库内参考文献` 键 |
 | 块锚与本篇链接 | 已识别的块 ID 不重复，显式指向本篇块的链接存在对应定义 |
 | 书目锚点 | 每条书目具有一个末尾块 ID；按 Citation Preview 1.3.0 的真实语法检查兼容性，并提示显示编号与锚点数字的差异 |
-| Rich Table | 接受模板的 `---` 外包裹及无包裹的单份 YAML/JSON；v2 检查单表，v3 遍历全部工作表，逐表检查 locked、theme、非空 columns/rows，并检查紧邻数据块的表锚 |
+| Rich Table | 要求围栏内首尾各一行 `---`，其中仅一份可解析的 YAML/JSON；历史无包裹数据先由 normalize 补齐；v2 检查单表，v3 遍历全部工作表，逐表检查 locked、theme、非空 columns/rows，并检查紧邻数据块的表锚 |
 | 显示公式 | 可识别的公式锚与公式闭合行、后续内容之间的间距符合静态约定 |
 
 新建主文、单份 SI、多份 SI 的锚点分别采用 `^ref-N`、`^sref-N`、`^sref-src<source_token>-N`，稳定来源标记按[交接约定](pipeline-contract.md#补充材料与书目命名空间)确定。校验器的兼容语法对齐 [Citation Preview 1.3.0 的 referenceAnchor()](https://github.com/lyingTree/citation-preview/blob/165503f647590b7d9379e8b1ba72a2b9b61de049/src/bibliography.ts)。
@@ -26,7 +26,7 @@
 
 代码示例、注释、公式内容和外部文件链接不应误判为本篇引文。Rich Table 的 title、footer、列名和单元格另作本篇链接检查；v3 包括非活动工作表。工作表内的发现含工作表序号及可用的 name/id，行号指向该工作表的源码起始处；单行 JSON 不虚构单元格行号。解析器只覆盖脚本明确实现的语法；没有报错仅表示这些源码规则没有发现问题。
 
-仓库回归执行 `template/` 中四份完整 Templater 程序：普通 Markdown 表格生成 v2，已有 v3 经模板导入并逐工作表规范化，再把实际输出送入校验器。覆盖 `---` 包裹、v2/v3 无包裹变体、每张工作表的锁定与主题，以及第二工作表四类可见字段中的断链。测试使用内存中的应用与 HTTP 替身，YAML 解析器 适配 YAML 接口；验收对象为实际生成的 Markdown 数据。
+仓库回归执行 `template/` 中四份完整 Templater 程序：普通 Markdown 表格生成 v2，已有 v3 经模板导入并逐工作表规范化，再把实际输出送入校验器。覆盖 `---` 包裹、v2/v3 历史无包裹数据的迁移、每张工作表的锁定与主题，以及第二工作表四类可见字段中的断链。测试使用内存中的应用与 HTTP 替身，YAML 解析器 适配 YAML 接口；验收对象为实际生成的 Markdown 数据。
 
 以下检查仍由对应技能执行，必须分别保存证据：
 

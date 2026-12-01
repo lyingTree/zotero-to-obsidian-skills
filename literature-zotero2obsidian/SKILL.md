@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.6
+version: v2.1.7
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 

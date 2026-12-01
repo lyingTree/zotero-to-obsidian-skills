@@ -1,6 +1,6 @@
 ---
 name: literature-body-format
-version: v2.1.6
+version: v2.1.7
 description: 规范 Obsidian 文献正文的标题层级、间距、加粗、段落、图表公式及参考文献编号。保留内容语义和既有锚点，不承担翻译或引用目标匹配。
 ---
 
@@ -177,8 +177,8 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 - [BODY-C132] v3 的每张工作表 locked 为 true。
 - [BODY-C133] 保留已有 Rich Table 版本，不将 v3 降为 v2。
 - [BODY-C134] 保留已有工作表结构。
-- [BODY-C135] 接受模板生成的成对 `---` 外包裹。
-- [BODY-C136] 接受不含外包裹的 Rich Table 数据。
+- [BODY-C135] 交付时，rich-table 围栏内以首尾两行 `---` 包住数据。
+- [BODY-C136] 历史无包裹数据可读，交付前用 normalize 补齐。
 - [BODY-C137] Rich Table 数据须可作为 YAML/JSON 解析。
 - [BODY-C254] Rich Table 数据只包含一份文档。
 - [BODY-C138] 每张表的 columns 使用逐条展开的块状 YAML，不使用 flow 式数组。
@@ -415,7 +415,7 @@ Rich Table 的每张工作表分别检查 `title`。独立表标签使用 `**表
 - [ ] [BODY-A78] 正文脚注链接目标正确。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A81] 数学上标未被脚注处理改动。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A82] 型号未被脚注处理改动。 <!-- check-type: offline_outcome -->
-- [ ] [BODY-A83] 每个 Rich Table 数据块按实际外包裹形式成功解析 YAML/JSON。 <!-- check-type: offline_outcome -->
+- [ ] [BODY-A83] 每个 Rich Table 数据块有成对 `---`，其中仅一份可解析的 YAML/JSON。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A84] v2 单表或 v3 每张工作表的 locked 均为 true。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A85] v2 单表或 v3 每张工作表的 theme 均为 grid。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A86] 每张工作表的 columns 非空。 <!-- check-type: offline_outcome -->

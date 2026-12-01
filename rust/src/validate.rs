@@ -136,6 +136,19 @@ fn visible_caption(title:&str)->String{
         let(clean,next)=mask_comments(line,comment);comment=next;lines.push(clean);
     }lines.join("\n")
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum TableWrapper { Paired, Absent, Invalid }
+
+pub(crate) fn table_wrapper(content:&[String])->TableWrapper {
+    let mut nonempty=content.iter().enumerate().filter(|(_,line)|!line.trim().is_empty());
+    let Some((first,_))=nonempty.next() else{return TableWrapper::Absent;};
+    let last=nonempty.next_back().map_or(first,|(i,_)|i);
+    let mut markers=content.iter().enumerate().filter(|(_,line)|rx!(r"^(?:---|\.\.\.)(?:[ \t]|$)").is_match(line));
+    let Some((a,opening))=markers.next() else{return TableWrapper::Absent;};
+    if a==first && opening=="---" && markers.next().is_some_and(|(b,end)|b==last && end=="---") && markers.next().is_none(){
+        TableWrapper::Paired
+    }else{TableWrapper::Invalid}
+}
 pub fn rich_payload(content:&[String])->String{
     let mut rows=content.to_vec();let nonempty:Vec<_>=rows.iter().enumerate().filter(|(_,s)|!s.trim().is_empty()).map(|(i,_)|i).collect();
     if nonempty.len()>=2{
@@ -203,6 +216,9 @@ fn sheet(data:&Value,doc:&yaml_nodes::Document,node:Option<usize>,location:usize
     caption_self_link(data,doc,node,start,context,own,out);table_visible_links(data,location,context,output);
 }
 fn rich_table(content:&[String],start:usize,own:Option<&str>,out:&mut Vec<Finding>,output:&mut Vec<LocalLink>){
+    if table_wrapper(content)!=TableWrapper::Paired {
+        finding(out,"error","TABLE_YAML_WRAPPER",start,"Rich Table 围栏内须以两行独立的 --- 包住单份数据。");
+    }
     let Some(doc)=load_yaml(&rich_payload(content),start+1,"TABLE_YAML",out)else{return;};
     let data=&doc.value;
     if !data.is_object(){finding(out,"error","TABLE_TYPE",start,"Rich Table 必须是 YAML 映射。");return;}
@@ -399,6 +415,12 @@ pub fn inspect(text:&str)->Inspection{
         if !anchors.contains_key(target.as_str()){
             let prefix=if context.is_empty(){String::new()}else{format!("{context}：")};
             finding(&mut findings,"error","MISSING_ANCHOR",line,format!("{prefix}本篇链接目标 ^{target} 未定义。"));
+        }
+    }
+    if text.contains("~["){
+        match crate::normalize::object_tilde_lines(&text){
+            Ok(lines)=>for line in lines{finding(&mut findings,"error","OBJECT_LINK_TILDE",line,"中文对象名与篇内链接之间残留 LaTeX 排版符 ~。");},
+            Err(e)=>finding(&mut findings,"error","OBJECT_LINK_SCAN",1,format!("篇内链接扫描失败：{e}")),
         }
     }
     bibliography(&visible,&mut findings);

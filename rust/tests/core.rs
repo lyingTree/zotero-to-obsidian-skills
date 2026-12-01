@@ -130,9 +130,14 @@ fn rich_tables_all_sheets_and_examples(){
     fs::write(&file,text).unwrap();
     let report=tables::audit(&file).unwrap();
     assert_eq!(report["tables"].as_array().unwrap().len(),1);
+    assert_eq!(report["checks"]["BODY-A83"]["status"],"failed");
     assert_eq!(report["checks"]["BODY-A84"]["status"],"failed");
     assert_eq!(report["checks"]["BODY-A85"]["status"],"passed");
     assert_eq!(report["checks"]["BODY-A111"]["status"],"failed");
+    for (body,status) in [("42","failed"),("[a, b]","failed"),("version: 2","passed")]{
+        fs::write(&file,format!("{fence}rich-table\n---\n{body}\n---\n{fence}\n^tbl-1\n")).unwrap();
+        assert_eq!(tables::audit(&file).unwrap()["checks"]["BODY-A83"]["status"],status);
+    }
     fs::write(&file,"# Empty scope\n").unwrap();
     assert_eq!(tables::audit(&file).unwrap()["checks"]["BODY-A83"]["status"],"not_verified");
 }
@@ -397,7 +402,7 @@ fn validator_uses_actual_yaml_source_style_and_anchor_positions(){
     let inspected=validate::inspect(table);
     assert_eq!(inspected.table_records.len(),1);
     assert_eq!(inspected.table_records[0].anchor.as_deref(),Some("tbl-1"));
-    for code in ["TABLE_COLUMNS_FLOW_STYLE","TABLE_ROWS_FLOW_STYLE","TABLE_CAPTION_SELF_LINK"]{
+    for code in ["TABLE_YAML_WRAPPER","TABLE_COLUMNS_FLOW_STYLE","TABLE_ROWS_FLOW_STYLE","TABLE_CAPTION_SELF_LINK"]{
         assert!(inspected.findings.iter().any(|f|f.code==code),"{:?}",inspected.findings);
     }
 }

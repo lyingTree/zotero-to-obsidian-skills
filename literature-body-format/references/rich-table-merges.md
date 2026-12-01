@@ -21,7 +21,8 @@
 
 下例的“组甲”跨两行。量值各占一个数据行。这是格式示例，不是文献数据。
 
-```yaml
+```rich-table
+---
 version: 2
 title: "**表1：** 虚构的分组量值"
 columns:
@@ -43,13 +44,16 @@ merges:
     end: r_000002.c_000001
 theme: grid
 locked: true
+---
 ```
+^tbl-1
 
 ## v2 真实双层表头正例
 
 下例摘自 Karaguler 与 Wei（2026）表1实际交付的 v2 块，不是虚构数据；其 5 个合并范围已按本文规则机械核对。源表首行（`$N=2$`、`$N=3$` 分组）对应 Rich Table 的 `header` 行；源表第二、三行（`$q$` 与同调群标签）作为数据行 `r_000001`、`r_000002`。源表首行有两个合并：第 2–3 列、第 4–7 列，分别写作 `header.c_000002`→`header.c_000003` 与 `header.c_000004`→`header.c_000007`。源表第二行的三个 `q` 合并在 `r_000001` 上，不能移到 `header`。整块共 5 个 `merges`，每个端点都引用本表实际存在的 ID。
 
-```yaml
+```rich-table
+---
 version: 2
 title: '**表1：** $L_1,L_2,L_3$的路径同调与迈耶路径同调比较'
 columns:
@@ -123,7 +127,9 @@ rows:
     c_000007: $\mathbb{C}^4$
   id: r_000005
 theme: grid
+---
 ```
+^tbl-1
 
 来源首行写成 `\multicolumn{2}{c|}{$N=2$}` 与 `\multicolumn{4}{c|}{$N=3$}`（`main.tex:407`），对应上述两个 `header.cN` 合并。不要把 `header` 合并下移成 `r_000001`；否则目标表头行没有组标签，交付的合并坐标也会整体错位。
 
@@ -131,7 +137,8 @@ theme: grid
 
 下例表达同一虚构表。多工作表时，各工作表的合并关系独立保存。
 
-```yaml
+```rich-table
+---
 version: 3
 active_sheet: s_000001
 sheets:
@@ -157,7 +164,9 @@ sheets:
         end: r_000002.c_000001
     theme: grid
     locked: true
+---
 ```
+^tbl-1
 
 ## 错位摘要
 

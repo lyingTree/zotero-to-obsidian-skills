@@ -7,7 +7,7 @@ use std::path::Path;
 const IDS:&[&str]=&["BODY-A83","BODY-A84","BODY-A85","BODY-A86","BODY-A87","BODY-A111"];
 fn record(table:&validate::TableRecord,outcomes:&mut [Vec<Option<bool>>])->Value{
     let parsed=if table.closing_line.is_some(){yaml_nodes::load(&validate::rich_payload(&table.content)).ok().map(|doc|doc.value)}else{None};
-    outcomes[0].push(Some(parsed.is_some()));
+    outcomes[0].push(Some(parsed.as_ref().is_some_and(Value::is_object) && validate::table_wrapper(&table.content)==validate::TableWrapper::Paired));
     let mut details=vec![];
     let Some(value)=parsed else{
         for row in outcomes.iter_mut().skip(1){row.push(None);}

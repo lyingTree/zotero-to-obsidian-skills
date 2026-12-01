@@ -23,7 +23,7 @@ fn stage(code:&str)->&'static str{
     else if ["GAP","SPACING","HARD_BREAK"].iter().any(|s|code.contains(*s)){"spacing"}
     else if code.starts_with("RESOURCE")||code.starts_with("REMOTE_RESOURCE"){"resources"}
     else if code.starts_with("BIBLIOGRAPHY")||code.starts_with("CITATION"){"citations"}
-    else if code.contains("ANCHOR")||code=="INTERNAL_TARGET"{"internal_links"}
+    else if code.contains("ANCHOR")||code=="INTERNAL_TARGET"||code.starts_with("OBJECT_LINK_"){"internal_links"}
     else if ["QUANTITY","PERCENT","MATH","FORMULA","DEGREE","EQUATION"].iter().any(|s|code.contains(*s)){"math_formatting"}
     else if code.contains("FIGURE")||code.contains("CROP"){"figures"}
     else if code.contains("TABLE")||code.contains("RICH"){"tables"}

@@ -16,7 +16,7 @@ fn quantities()->&'static Fancy{fx!(&format!(r"(?<![A-Za-z0-9_.:/+−-])(?P<n>{N
 fn wrapped()->&'static Fancy{fx!(&format!(r"\A\$(?P<n>{NUMBER})\$[ \t]*(?P<u>{UNITS})(?![A-Za-z0-9_])"))}
 fn split_percent()->&'static Fancy{fx!(r"(?<![A-Za-z0-9_.:/+−-])(?P<a>[+−-]?[0-9]+\.)\$(?P<b>[0-9]+)\\?[%％]\$")}
 fn token()->&'static Fancy{fx!(concat!(
-    r"(?m)^ {0,3}#{1,6}[ \t]+[^\r\n]*|^ {0,3}>[^\r\n]*|^ {0,3}(?:\x60{3,}|~{3,})[^\r\n]*|^(?: {4}|\t)[^\r\n]*|",
+    r"(?m)^ {0,3}#{1,6}[ \t]+[^\r\n]*|^ {0,3}>[^\r\n]*|(?:^|(?<=\r)) {0,3}(?:\x60{3,}|~{3,})[^\r\n]*|^(?: {4}|\t)[^\r\n]*|",
     r"^ {0,3}\[(?:\\.|[^\]\\\r\n])+\]:[^\r\n]*|",
     r"\\\\[^\s<>]+|<!--|%%|\\[\s\S]|\x60+|\$\$|\$|!?\[|<|",
     r"(?i:(?<![A-Za-z0-9+.-])(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>]+)|",
@@ -185,14 +185,25 @@ impl<'a> Pass<'a>{
     }
     fn clean_rich_table_cjk_space(&mut self,a:usize,b:usize)->Result<()>{
         let raw=&self.text[a..b];
-        let eol=if raw.contains("\r\n"){"\r\n"}else{"\n"};
-        let rows:Vec<&str>=raw.split('\n').map(|l|l.strip_suffix('\r').unwrap_or(l)).collect();
-        if rows.len()<3{return Ok(());}
-        let inner:Vec<String>=rows[1..rows.len()-1].iter().map(|s|(*s).to_owned()).collect();
-        let non_empty:Vec<&str>=inner.iter().map(|s|s.trim()).filter(|s|!s.is_empty()).collect();
-        let wrapped=non_empty.first().is_some_and(|s|*s=="---")&&non_empty.last().is_some_and(|s|matches!(*s,"---"|"..."));
-        let Ok(mut val)=crate::properties::parse_yaml(crate::validate::rich_payload(&inner).as_bytes()) else{return Ok(());};
+        let rows=syntax::lines(raw);
+        let (Some(first),Some(last))=(rows.iter().find(|r|raw[..r.end].ends_with(['\r','\n'])),rows.last()) else{return Ok(());};
+        let opening=first.end;
+        let closing=last.start;
+        if opening>=closing{return Ok(());}
+        let payload_lines=|body:&str|body.replace("\r\n","\n").replace('\r',"\n").split_terminator('\n').map(str::to_owned).collect::<Vec<_>>();
+        let inner=payload_lines(&raw[opening..closing]);
+        let preceding_eol=|offset:usize|{
+            if raw[..offset].ends_with("\r\n"){"\r\n"}else if raw[..offset].ends_with('\r'){"\r"}else{"\n"}
+        };
+        let wrapper=crate::validate::table_wrapper(&inner);
+        if wrapper==crate::validate::TableWrapper::Invalid{self.issue("TABLE_YAML_WRAPPER",a,"Rich Table 包裹不完整或包含多个文档标记。","review");return Ok(());}
+        let Ok(doc)=crate::yaml_nodes::load(&crate::validate::rich_payload(&inner)) else{
+            self.issue("TABLE_YAML",a,"Rich Table 需要一份可解析的 YAML/JSON。","review");
+            return Ok(());
+        };
+        let mut val=doc.value;
         if !val.is_object(){return Ok(());}
+        let wrap=wrapper==crate::validate::TableWrapper::Absent && matches!(val["version"].as_u64(),Some(2|3));
         let mut changed=false;
         fn walk_sheet(sheet:&mut Value,changed:&mut bool)->Result<()>{
             for key in ["title","footer"]{
@@ -232,12 +243,34 @@ impl<'a> Pass<'a>{
         }else{
             walk_sheet(&mut val,&mut changed)?;
         }
-        if !changed{return Ok(());}
-        let Ok(dumped)=crate::yaml_emit::dump(&val) else{return Ok(());};
-        let payload=if wrapped{format!("---\n{dumped}---\n")}else{dumped};
-        let rebuilt=format!("{}\n{}{}",rows[0],payload,rows[rows.len()-1]);
-        let rebuilt=if eol=="\n"{rebuilt}else{rebuilt.replace('\n',eol)};
-        if rebuilt!=raw{self.edit(a,b,"table_cjk_space",rebuilt);}
+        if !changed{
+            if wrap{
+                for offset in [opening,closing]{
+                    let eol=preceding_eol(offset);
+                    self.edit(a+offset,a+offset,"table_yaml_wrapper",format!("---{eol}"));
+                }
+            }
+            return Ok(());
+        }
+        // Keep source spelling when removing visible spaces yields exactly the intended data.
+        // Leave comments untouched. Escaped/multiline values can require a semantic re-emit.
+        let mut payload=String::new();
+        for line in raw[opening..closing].split_inclusive(['\r','\n']){
+            let (prefix,tail)=line.split_at(line.find('#').unwrap_or(line.len()));
+            payload.push_str(Self::clean_cjk_scalar(prefix)?.as_deref().unwrap_or(prefix));
+            payload.push_str(tail);
+        }
+        let probe=payload_lines(&payload);
+        let preserves_data=crate::yaml_nodes::load(&crate::validate::rich_payload(&probe)).is_ok_and(|doc|doc.value==val);
+        let eol=preceding_eol(opening);
+        if preserves_data{
+            if wrap{payload=format!("---{eol}{payload}---{}",preceding_eol(closing));}
+        }else{
+            let Ok(dumped)=crate::yaml_emit::dump(&val) else{return Ok(());};
+            payload=if wrap||wrapper==crate::validate::TableWrapper::Paired{format!("---\n{dumped}---\n")}else{dumped};
+            if eol!="\n"{payload=payload.replace('\n',eol);}
+        }
+        self.edit(a+opening,a+closing,"table_cjk_space",payload);
         Ok(())
     }
     fn heading_cjk_space(&mut self,a:usize,b:usize)->Result<()>{
@@ -381,7 +414,7 @@ impl<'a> Pass<'a>{
             if a<=start&&finish<=b{self.edit(start,finish,"cjk_space","");}
         }Ok(())
     }
-    fn scan(&mut self)->Result<()>{
+    fn scan(&mut self,links_only:bool)->Result<()>{
         let text=self.text;
         let links:HashMap<_,_>=syntax::scan_links(text).into_iter().map(|l|(l.start,l)).collect();
         let mut labels=Vec::new();let mut pos=0;
@@ -393,17 +426,19 @@ impl<'a> Pass<'a>{
         while let Some(m)=token().find_from_pos(text,pos)?{
             let a=m.start();let b=m.end();let raw=m.as_str();let row=syntax::row_at(&self.rows,a);
             let at_start=a==self.rows[row].start;let mut kind="literal";let mut end=Some(b);
-            let fence=if at_start{rx!(r"^ {0,3}(\x60{3,}|~{3,})(.*)$").captures(raw)}else{None};
+            let markdown_start=|offset:usize|offset==0 || matches!(text.as_bytes()[offset-1],b'\r'|b'\n');
+            let fence=if at_start && markdown_start(a){rx!(r"^ {0,3}(\x60{3,}|~{3,})(.*)$").captures(raw)}else{None};
             if at_start&&rx!(r"^ {0,3}>").is_match(raw){
                 let mut last=row;while last+1<self.rows.len()&&!syntax::body(text,self.rows[last+1]).trim().is_empty(){last+=1;}
                 end=Some(self.rows[last].body_end);kind="quote";
             }else if let Some(c)=fence{
                 let mark=c.get(1).unwrap().as_str();let info=c.get(2).unwrap().as_str();let marker=mark.as_bytes()[0];
                 end=self.rows.iter().skip(row+1).find(|r|{
+                    if !markdown_start(r.start){return false;}
                     let line=syntax::body(text,**r);let trim=line.trim_start_matches(' ');let n=trim.bytes().take_while(|v|*v==marker).count();
                     line.len()-trim.len()<=3&&n>=mark.len()&&trim[n..].bytes().all(|b|matches!(b,b' '|b'\t'))
                 }).map(|r|r.body_end);
-                kind=if info.to_lowercase().contains("rich-table"){"table"}else{"fence"};
+                kind=if info.trim()=="rich-table"{"table"}else{"fence"};
                 if kind=="table"{self.issue("RICH_TABLE_PROTECTED",a,"表格按原字节边界保留，结构与字段由表格验收器核对。","info");}
             }else if at_start&&rx!(r"^ {0,3}\[(?:\\.|[^\]\\\r\n])+\]:").is_match(raw){
                 let last=syntax::reference_definition_end(text,&self.rows,row).unwrap_or(row);end=Some(self.rows[last].end);
@@ -458,12 +493,14 @@ impl<'a> Pass<'a>{
             }else if raw.ends_with('['){
                 end=syntax::balanced(text,b-1,'[',']');
                 if let Some(e)=end{
-                    if syntax::ch_at(text,e)==Some('('){
-                        end=links.get(&a).map(|l|l.end);if end.is_some()&&raw=="["{labels.push((b,e-1));}
-                    }else if syntax::ch_at(text,e)==Some('['){end=syntax::balanced(text,e,'[',']');}
-                    else if raw=="["&&text[a..].starts_with("[["){
+                    if let Some(link)=links.get(&a){
+                        end=Some(link.end);
+                        if !link.image{labels.push((link.label_start,link.label_end));}
+                    }else if syntax::ch_at(text,e)==Some('('){
+                        end=None;
+                    }else if raw=="["&&text[a..].starts_with("[["){
                         if let Some(i)=text[b..e].find('|'){let x=b+i+1;let y=e.saturating_sub(2);if x<=y{labels.push((x,y));}}
-                    }
+                    }else if syntax::ch_at(text,e)==Some('['){end=syntax::balanced(text,e,'[',']');}
                 }kind="link";
             }else if raw=="<"&&rx!(r"^(?:/?[A-Za-z!]|https?://)").is_match(&text[b..]){
                 end=rx!(r#"^(?:[^>"']|"[^"]*"|'[^']*')*>"#).find(&text[b..]).map(|m|b+m.end());
@@ -473,7 +510,19 @@ impl<'a> Pass<'a>{
                     end=closer.find(&text[e..]).map(|m|e+m.end());kind="html_code";
                 }
             }
-            if end.is_none(){self.issue(&format!("UNCLOSED_{}",kind.to_uppercase()),a,"未找到可确认的闭合边界，保留余下原文。","review");end=Some(text.len());}
+            if let Some(confirmed_end)=end.filter(|_|kind=="link" && raw=="[" && text[..a].ends_with('~')){
+                let tilde=a-1;
+                let link=&text[a..confirmed_end];
+                let target=links.get(&a).filter(|l|!l.image && l.end==confirmed_end).map(|l|l.href.as_str()).or_else(||{
+                    let wiki=link.strip_prefix("[[")?.strip_suffix("]]")?;
+                    (!wiki.contains(['[',']','\r','\n'])).then(||wiki.split('|').next().unwrap_or(wiki))
+                });
+                if target.is_some_and(|s|s.strip_prefix('#').is_some_and(|fragment|!fragment.trim_matches(|c:char|c=='^'||c.is_whitespace()).is_empty()))
+                    && !syntax::escaped(text,tilde) && rx!(r"(?:第|图|表|式|方程|章节|文献|引理|定理|命题|推论|定义|例|算法|附录)$").is_match(&text[self.offsets.previous(tilde,2)..tilde]) {
+                    self.edit(tilde,a,"object_link_tilde","");
+                }
+            }
+            if end.is_none(){self.issue(&format!("UNCLOSED_{}",kind.to_uppercase()),a,"未找到可确认的闭合边界，保留余下原文。","review");end=Some(text.len());if kind=="table"{kind="fence";}}
             let mut end_val=end.unwrap();
             if kind=="display" && raw=="$$"{
                 let first_row=syntax::row_at(&self.rows,a);
@@ -516,6 +565,7 @@ impl<'a> Pass<'a>{
             }
             pos=self.protect(a,end_val,kind);
         }
+        if links_only{return Ok(());}
         let spans=self.spans.clone();let mut cursor=0;
         let check_wrapper_spaces=|edits:&mut Vec<Edit>,ga:usize,gb:usize|{
             if ga>=gb{return;}
@@ -684,7 +734,8 @@ impl<'a> Pass<'a>{
             let a=self.offsets.index(e.a);let b=self.offsets.index(e.b);
             let stage=if matches!(e.rule,"split_percent"|"split_quantity"|"quantity"|"display_closing_punctuation"|"display_trailing_punctuation"){"math_formatting"}
                 else if matches!(e.rule,"block_spacing"|"cjk_space"|"image_hard_break"|"table_cjk_space"|"line_ending"){"whitespace_formatting"}
-                else if e.rule=="heading_link_sync"{"internal_links"}else{"punctuation_formatting"};
+                else if e.rule=="table_yaml_wrapper"{"tables"}
+                else if matches!(e.rule,"heading_link_sync"|"object_link_tilde"){"internal_links"}else{"punctuation_formatting"};
             changes.push(json!({"start":a as isize+shift,"end":b as isize+shift,"before":&self.text[e.a..e.b],"after":e.after,
                 "line":line,"column":column,"stage":stage,"rule":e.rule}));
             advance(&mut line,&mut column,&e.after);
@@ -728,7 +779,17 @@ fn pass_line_endings(text:&str)->(String,Vec<Value>){
     out.push_str(&text[plain_start..]);
     (out,changes)
 }
-fn pass(text:&str,options:Options)->Result<(String,Vec<Value>,Vec<Value>)>{let mut pass=Pass::new(text,options);pass.scan()?;Ok(pass.finish())}
+pub(crate) fn object_tilde_lines(text:&str)->Result<Vec<usize>>{
+    let mut pass=Pass::new(text,Options::default());
+    pass.scan(true)?;
+    let mut newlines=text.match_indices('\n').map(|(offset,_)|offset).peekable();
+    let mut line=1;
+    Ok(pass.edits.iter().filter(|e|e.rule=="object_link_tilde").map(|e|{
+        while newlines.next_if(|offset|*offset<e.a).is_some(){line+=1;}
+        line
+    }).collect())
+}
+fn pass(text:&str,options:Options)->Result<(String,Vec<Value>,Vec<Value>)>{let mut pass=Pass::new(text,options);pass.scan(false)?;Ok(pass.finish())}
 fn stable(text:&str,options:Options)->Result<(String,Vec<Value>,Vec<Value>,bool)>{
     let owned;
     let mut prefix_changes=Vec::new();
@@ -852,14 +913,14 @@ mod tests{
             "[编码链接](#4%20%E6%8C%81%E4%B9%85%20Mayer%20%E8%B7%AF%E5%BE%84%E5%90%8C%E8%B0%83) 与 ",
             "[[#4 持久 Mayer 路径同调|别名]]。\n\n",
             "```rich-table\n",
-            "id: tbl-1\n",
+            "---\nversion: 2\nid: tbl-1\n",
             "columns:\n",
             "  - id: c_000001\n",
             "    name: Foo 条目\n",
             "rows:\n",
             "  - id: r_000001\n",
             "    cells:\n",
-            "      c_000001: 值 A 与 B 对比\n",
+            "      c_000001: 值 A 与 B 对比\n---\n",
             "```\n\n",
             "在第2节与图3中，2024年N=3（UTC时间）下测量了 5–7 km。\n"
         );
@@ -873,6 +934,130 @@ mod tests{
         assert!(out.contains("c_000001: 值A与B对比"),"{out}");
         let ambig:Vec<_>=res["unresolved"].as_array().unwrap().iter().filter(|r|r["code"]=="AMBIGUOUS_QUANTITY").collect();
         assert_eq!(ambig.len(),1,"only 5-7 km should remain ambiguous: {ambig:?}");
+    }
+
+    #[test]
+    fn wraps_only_single_legacy_tables_and_preserves_source(){
+        for body in [
+            "# keep comment\r\nversion: 2\r\nlocked: true\r\ntheme: grid\r\ncolumns: [a]\r\nrows: [b]\r\n",
+            "{\"version\":3,\"sheets\":[{\"locked\":true,\"theme\":\"grid\",\"columns\":[1],\"rows\":[2]}]}\r\n",
+        ]{
+            let note=format!("```rich-table\r\n{body}```\r\n^tbl-1\r\n");
+            let expected=format!("```rich-table\r\n---\r\n{body}---\r\n```\r\n^tbl-1\r\n");
+            let report=normalize(&note).unwrap();
+            assert_eq!(report["text"],expected);
+            assert_eq!(normalize(&expected).unwrap()["changes"],json!([]));
+        }
+        for body in ["---\nversion: 2\n","version: 2\n---\n","version: 2\n...\n",
+                     "version: 2\n---\nversion: 3\n","---\nversion: 2\n---\nversion: 3\n---\n"]{
+            let note=format!("```rich-table\n{body}```\n^tbl-1\n");
+            assert_eq!(normalize(&note).unwrap()["text"],note);
+            assert!(crate::validate::validate_note(&note).iter().any(|f|f.code=="TABLE_YAML_WRAPPER"));
+        }
+        let unclosed="```rich-table\nversion: 2\nrows: []\n";
+        assert_eq!(normalize(unclosed).unwrap()["text"],unclosed);
+    }
+
+    #[test]
+    fn object_tildes_use_only_visible_local_links(){
+        let good="第~[2](<#2 标题>)、定理~[1](#^thm-1)、图~[[#^fig-1|1]]";
+        let keep=r"定理\~[1](#^thm-1)、图~~[1](#^fig-1)、图~[1](other.md#^x)、1~[2](#abc)、`图~[1](#x)`、$图~[1](#x)$";
+        let note=format!("{good}\n\n{keep}\n\n```text\n图~[1](#x)\n```");
+        let out=normalize(&note).unwrap();
+        let candidate=out["text"].as_str().unwrap();
+        assert!(candidate.contains(&good.replace('~',"")));
+        assert!(candidate.contains(keep));
+        assert!(candidate.contains("```text\n图~[1](#x)\n```"));
+        assert_eq!(object_tilde_lines(&note).unwrap(),vec![1,1,1]);
+        assert!(object_tilde_lines(candidate).unwrap().is_empty());
+        assert_eq!(normalize(candidate).unwrap()["changes"],json!([]));
+    }
+
+    #[test]
+    fn complex_table_scalars_keep_semantics_when_wrapping(){
+        let body=concat!(
+            "version: 2\n# 前置\u{2028}# 注释\r# 后续\n",
+            "defaults: &base {title: '例 A''s'}\n<<: *base\n",
+            "columns: [{id: 'group:a', name: '列 B'}]\n",
+            "rows:\n- cells:\n    'group:a': >-\n      表 C\n      内容\n",
+            "footer: \"公式 D 和 $\\\\alpha$\"\n",
+        );
+        let note=format!("```rich-table\n{body}```\n^tbl-1\n");
+        let result=normalize(&note).unwrap();
+        let candidate=result["text"].as_str().unwrap();
+        let inspected=crate::validate::inspect(candidate);
+        let data=crate::validate::rich_payload(&inspected.table_records[0].content);
+        let value=crate::yaml_nodes::load(&data).unwrap().value;
+        assert_eq!(value["defaults"]["title"],"例 A's");
+        assert_eq!(value["title"],"例A's");
+        assert_eq!(value["columns"][0]["name"],"列B");
+        assert_eq!(value["rows"][0]["cells"]["group:a"],"表C内容");
+        assert_eq!(value["footer"],r"公式D和$\alpha$");
+        assert!(!inspected.findings.iter().any(|f|f.code=="TABLE_YAML_WRAPPER"));
+        assert_eq!(normalize(candidate).unwrap()["changes"],json!([]));
+
+        let json_note="```rich-table\n{\"version\":3,\"sheets\":[{\"title\":\"例 A\"}]}\n```\n^tbl-1\n";
+        assert!(normalize(json_note).unwrap()["text"].as_str().unwrap().contains("\"title\":\"例A\""));
+    }
+
+    #[test]
+    fn malformed_tables_and_object_links_stay_visible_to_the_right_diagnostic(){
+        let broken="```rich-table\nversion: 2\nrows: [\n```\n^tbl-1\n";
+        let result=normalize(broken).unwrap();
+        assert_eq!(result["text"],broken);
+        assert!(result["unresolved"].as_array().unwrap().iter().any(|r|r["code"]=="TABLE_YAML"));
+        assert!(crate::validate::validate_note(broken).iter().any(|f|f.code=="TABLE_YAML"));
+        for broken in ["图~[[#bad [[#ok]]", "图~[[#bad[embedded]|name]]", "图~[[#bad\nname]]",
+                       "图~[text](#open", "图~[[#bad|[x]]](#unclosed"]{
+            assert_eq!(normalize(broken).unwrap()["text"],broken);
+            assert!(!crate::validate::validate_note(broken).iter().any(|f|f.code=="OBJECT_LINK_TILDE"));
+        }
+        let note="首行。\r\n图~[1](#^fig-1)";
+        let findings=crate::validate::validate_note(note);
+        assert!(findings.iter().any(|f|f.code=="OBJECT_LINK_TILDE"&&f.line==2));
+        let result=normalize(note).unwrap();
+        assert!(!crate::validate::validate_note(result["text"].as_str().unwrap()).iter().any(|f|f.code=="OBJECT_LINK_TILDE"));
+    }
+
+    #[test]
+    fn table_wrap_uses_exact_markdown_line_boundaries(){
+        for (open_eol,inner_eol,last_eol) in [("\r","\r","\r"),("\r","\n","\r\n"),("\n","\r\n","\r")]{
+            let body=format!("# 前置\u{2028}# 注释{inner_eol}version: 2{last_eol}");
+            let note=format!("前言{open_eol}```rich-table{open_eol}{body}```{last_eol}^tbl-1");
+            let expected=format!("前言{open_eol}```rich-table{open_eol}---{open_eol}{body}---{last_eol}```{last_eol}^tbl-1");
+            assert_eq!(normalize(&note).unwrap()["text"],expected);
+            assert_eq!(normalize(&expected).unwrap()["changes"],json!([]));
+            assert!(!crate::validate::validate_note(&expected).iter().any(|f|matches!(f.code,"TABLE_YAML_WRAPPER"|"TABLE_YAML"|"FENCE_UNCLOSED")));
+        }
+        let pseudo="```rich-table\nversion: 2\n# comment\u{2028}```";
+        assert_eq!(normalize(pseudo).unwrap()["text"],pseudo);
+        assert!(crate::validate::validate_note(pseudo).iter().any(|f|f.code=="FENCE_UNCLOSED"));
+        let body="version: 2\ntitle: \"文字\u{2028}```\n  end\"\n";
+        let note=format!("```rich-table\n{body}```\n^tbl-1");
+        let expected=format!("```rich-table\n---\n{body}---\n```\n^tbl-1");
+        assert_eq!(normalize(&note).unwrap()["text"],expected);
+    }
+
+    #[test]
+    fn nested_markdown_labels_use_the_real_destination(){
+        for note in ["[[2]](<#2 标题>)",r#"[[1]](foo.md "5 m")"#,"图~[[#foo]](other.md)"]{
+            assert_eq!(normalize(note).unwrap()["text"],note);
+            assert!(!crate::validate::validate_note(note).iter().any(|f|f.code=="OBJECT_LINK_TILDE"));
+        }
+        for note in ["图~[[2]](<#2 标题>)","图~[[#bad|[x]]](#other)"]{
+            assert_eq!(normalize(note).unwrap()["text"],note.replacen('~',"",1));
+            assert!(crate::validate::validate_note(note).iter().any(|f|f.code=="OBJECT_LINK_TILDE"));
+        }
+    }
+
+    #[test]
+    fn adjacent_wiki_links_and_diagnostic_lines_follow_markdown(){
+        let note="概述\u{2028}图~[[#^fig-1|1]][^1]\n\n图~[[#first]][[#next]]、例~[1](<# ^ >)、图~[[# ^ |空]]";
+        let expected="概述\u{2028}图[[#^fig-1|1]][^1]\n\n图[[#first]][[#next]]、例~[1](<# ^ >)、图~[[# ^ |空]]";
+        assert_eq!(normalize(note).unwrap()["text"],expected);
+        let lines:Vec<_>=crate::validate::validate_note(note).into_iter().filter(|f|f.code=="OBJECT_LINK_TILDE").map(|f|f.line).collect();
+        assert_eq!(lines,vec![1,3]);
+        assert!(object_tilde_lines(expected).unwrap().is_empty());
     }
 
     #[test]
