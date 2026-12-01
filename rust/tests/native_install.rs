@@ -125,7 +125,7 @@ fn actual_offline_install_reuse_backup_and_tamper_protection(){
     }
     let installed_exe=state_runtime(&home).join(if cfg!(windows){"z2o.exe"}else{"z2o"});
     assert!(installed_exe.is_file());
-    assert_eq!(Path::new(receipt["runtime_path"].as_str().unwrap()),installed_exe);
+    assert_eq!(fs::canonicalize(receipt["runtime_path"].as_str().unwrap()).unwrap(),fs::canonicalize(&installed_exe).unwrap());
     let desc=success(run(&installed_exe,&["describe"]));
     assert_eq!(desc["engine"],"rust");assert_eq!(desc["version"],format!("v{ENGINE_VERSION}"));
     let req=base.join("request.json");

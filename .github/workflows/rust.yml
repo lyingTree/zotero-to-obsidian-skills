@@ -323,7 +323,7 @@ jobs:
           fi
           # Resolve the exact published path rather than any stray executable.
           # VERSION already carries the leading "v" (e.g. v2.1.5).
-          z2o_engine_version="$(tr -d '[:space:]' < VERSION)"
+          z2o_engine_version="$(tr -d '[:space:]' < ../VERSION)"
           installed_exe="$z2o_home/.z2o/runtime/${z2o_engine_version}/${{ matrix.target }}/z2o${suffix}"
           [[ -f "$installed_exe" ]] || { echo "runtime not published at $installed_exe" >&2; exit 1; }
           if [[ -f "$ocr_bundle/package.json" ]]; then
