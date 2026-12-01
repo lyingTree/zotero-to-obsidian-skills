@@ -391,8 +391,12 @@ try {
     if (-not (Test-Z2oRuntime $source)) { throw "Runtime $Version cannot start" }
     # Publish the executable atomically, then the receipt that certifies it.
     $candidate = Join-FilePath $stage '.candidate-z2o.exe'
-    Copy-Item -LiteralPath $source -Destination $candidate -Force
-    if (-not (Test-Z2oRuntime $candidate)) { throw "Staged runtime cannot start" }
+    # Launch a separate image: SMB can retain an executable mapping after exit.
+    $probe = Join-FilePath $stage '.probe-z2o.exe'
+    Copy-Item -LiteralPath $source -Destination $probe
+    if (-not (Test-Z2oRuntime $probe)) { throw "Staged runtime cannot start" }
+    Copy-Item -LiteralPath $probe -Destination $candidate
+    if ((Get-Sha256 $candidate) -ne $expected) { throw "Staged runtime checksum mismatch" }
     if (Test-Path -LiteralPath $installed) {
       $backup = Join-FilePath $stage ('z2o-backup-' + [guid]::NewGuid().ToString('N'))
       # Windows can keep a just-verified image mapped briefly after exit.
