@@ -112,6 +112,10 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.target }}
       - name: Check the actual runner target
         run: rustc +1.95.0 -vV
+      - name: Use the physical temporary directory on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
       - name: Run Rust target tests
         run: cargo +1.95.0 test --locked --target ${{ matrix.target }}
       - name: Build release executable for the exact target
