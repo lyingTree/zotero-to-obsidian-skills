@@ -16,7 +16,7 @@
   checks `--version` first.
 
 .PARAMETER Stage
-  preflight | prepare | crop | check | publish
+  preflight | prepare | crop | finish | check | publish
 
 .PARAMETER Runtime
   Path to the validated z2o executable.
@@ -48,7 +48,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish','finish')][string]$Stage,
     [Parameter(Mandatory)][string]$Runtime,
     [string]$WorkDir,
     [string]$InputFile,
@@ -134,6 +134,25 @@ try {
         Join-Path ([IO.Path]::GetTempPath()) "z2o-stage/$runId-$Stage"
     }
     New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
+
+    if ($Stage -eq 'finish') {
+        if (-not $Authorized) { throw 'finish requires explicit -Authorized' }
+        $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $checked.summary.mechanical_status -ne 'pass') {
+            throw ("修正候选后重试 finish：" + ($checked | ConvertTo-Json -Depth 12 -Compress))
+        }
+        $input['candidate_path'] = $checked.summary.candidate
+        $input['acceptance_receipt'] = $checked.summary.receipt
+        if (-not $input['candidate_path'] -or -not $input['acceptance_receipt']) { throw 'check returned incomplete publication bindings' }
+        $publishInput = Join-Path $runRoot 'publish-input.json'
+        Write-JsonFile $publishInput $input
+        $published = (& $PSCommandPath -Stage publish -Runtime $runtimePath -WorkDir $workRoot -InputFile $publishInput -Authorized | Out-String) | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $published.summary.status -ne 'verified_file_write') {
+            throw ("发布未完成：" + ($published | ConvertTo-Json -Depth 12 -Compress))
+        }
+        [ordered]@{ stage='finish'; status='ok'; run_id=$runId; check=$checked; publish=$published; summary=$published.summary } | ConvertTo-Json -Depth 24
+        exit 0
+    }
 
     $requests = [System.Collections.Generic.List[object]]::new()
 
@@ -347,6 +366,7 @@ try {
                 $value = Get-Field $input $key
                 if ($null -ne $value) { $kwargs[$key] = $value }
             }
+            New-Request 'location' 'user_profile.preflight' @() @{ create_work_dirs = $false }
             New-Request 'publish' 'vault_publish.publish_standalone' @($vault) $kwargs
         }
     }
@@ -359,6 +379,14 @@ try {
         $resPath = Join-Path $runRoot "result-$($entry.suffix).json"
         $errPath = Join-Path $runRoot "stderr-$($entry.suffix).log"
         $outPath = Join-Path $runRoot "stdout-$($entry.suffix).log"
+        if ($entry.suffix -eq 'publish') {
+            $location = $results['location']
+            if ($location.asset_selection.requires_user_confirmation -ne $false -or
+                $location.asset_selection.assets_relative -cne $entry.request.kwargs.assets_relative -or
+                (Resolve-Path -LiteralPath $vault).Path -ne (Resolve-Path -LiteralPath $location.profile.paths.obsidian_vault_root).Path) {
+                throw '请先确认并保存当前库的固定附件目录，再按该配置发布。'
+            }
+        }
         Write-JsonFile $reqPath $entry.request
 
         $started = [DateTime]::UtcNow
@@ -387,7 +415,8 @@ try {
             $r = $results['preflight']
             $sel = Get-Field $r 'config_selection'
             $summary['configured'] = Get-Field $r 'status'
-            $summary['requires_user_confirmation'] = Get-Field $sel 'requires_user_confirmation'
+            $summary['asset_selection'] = Get-Field $r 'asset_selection'
+            $summary['requires_user_confirmation'] = (Get-Field $sel 'requires_user_confirmation') -or (Get-Field $summary['asset_selection'] 'requires_user_confirmation')
             $summary['selection_status'] = Get-Field $sel 'status'
             $summary['selection_reason'] = Get-Field $sel 'reason'
             $summary['template_root'] = Get-Field $sel 'template_root'

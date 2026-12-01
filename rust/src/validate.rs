@@ -346,7 +346,14 @@ pub fn inspect(text:&str)->Inspection{
             fence_content.push(raw.to_owned());continue;
         }
         if equation.is_some(){
-            if raw.trim()=="$$"{
+            let code=raw.match_indices('%').find(|(i,_)|!syntax::escaped(raw,*i))
+                .map_or(raw,|(i,_)|&raw[..i]);
+            let row=code.trim_end();
+            if row.match_indices('&').any(|(i,_)|!syntax::escaped(row,i)) && row.ends_with('\\') && !row.ends_with(r"\\") {
+                finding(&mut findings,"error","MATH_ALIGNMENT_ROW_END",index+1,
+                    "对齐公式行末只有一个反斜杠，请对照源公式核实 TeX 换行。");
+            }
+            if raw.trim()=="$$" || math_environment_close(code){
                 eq_closings.insert(index);object_anchor(&lines,index,"eq-",&mut findings,false);equation=None;
             }continue;
         }
@@ -370,6 +377,7 @@ pub fn inspect(text:&str)->Inspection{
         if comment.is_none()&&rx!(r"^ {0,3}\$\$.+\$\$[ \t]*$").is_match(code_safe){
             eq_closings.insert(index);object_anchor(&lines,index,"eq-",&mut findings,false);continue;
         }
+        if comment.is_none() && math_environment_open(code_safe){equation=Some(index);continue;}
         let(line,next)=mask_comments(&mask_delimited(code_safe,'$'),comment);comment=next;
         if let Some((marker,width,language))=fence(&line){
             // A fence reached after masking only needs the Rich Table flag.
@@ -427,6 +435,13 @@ pub fn inspect(text:&str)->Inspection{
     findings.sort_by(|a,b|(a.line,a.code,&a.message).cmp(&(b.line,b.code,&b.message)));
     Inspection{findings,table_records:tables}
 }
+pub(crate) fn math_environment_open(line:&str)->bool{
+    line.trim_start().starts_with(r"$$\begin{") && !line.trim_end().ends_with("$$")
+}
+pub(crate) fn math_environment_close(line:&str)->bool{
+    rx!(r"\\end\{[A-Za-z]+\*?\}\s*\$\$\s*$").is_match(line)
+}
+
 pub fn validate_note(text:&str)->Vec<Finding>{inspect(text).findings}
 pub fn validate_file(path:&Path)->Vec<Finding>{
     match fs::read_to_string(path){

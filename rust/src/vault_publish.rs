@@ -19,14 +19,14 @@ fn segment(s:&str)->Result<()>{
     Ok(())
 }
 fn relative(s:&str)->Result<PathBuf>{let mut p=PathBuf::new();for v in s.split('/'){segment(v)?;p.push(v);}Ok(p)}
-fn actual_root(p:&Path)->Result<PathBuf>{
+pub(crate) fn actual_root(p:&Path)->Result<PathBuf>{
     let m=fs::symlink_metadata(p).with_context(||format!("Directory not found or inaccessible: {}",p.display()))?;
     ensure!(m.is_dir()&&!files::is_linked(p,&m),"Expected real directory: {}",p.display());
     files::canonical(p)
 }
 /// Check every existing parent, including case/normalization aliases, without
 /// creating a directory. Future path components are explicit and portable.
-fn target(root:&Path,raw:&str,directory:bool)->Result<PathBuf>{
+pub(crate) fn target(root:&Path,raw:&str,directory:bool)->Result<PathBuf>{
     let r=relative(raw)?;let mut p=root.to_owned();let count=r.components().count();let mut missing=false;
     for (i,c) in r.components().enumerate(){
         let name=c.as_os_str().to_str().context("Non-Unicode target")?;

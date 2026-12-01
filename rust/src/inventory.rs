@@ -109,7 +109,8 @@ pub fn inspect(text:&str)->Result<Inventory>{
             continue;
         }
         if let Some((mark,width,"rich-table"))=validate::fence(table_line){inv.count("tables");fence=Some((mark,width,idx));continue;}
-        if line.trim()=="$$"{
+        if line.trim()=="$$" || (equation.is_none() && validate::math_environment_open(line))
+            || (equation.is_some() && validate::math_environment_close(line)){
             if let Some(start)=equation.take(){inv.count("equations");inv.event("formula",start,number);}else{equation=Some(number);}
             continue;
         }
@@ -152,4 +153,24 @@ pub fn inspect(text:&str)->Result<Inventory>{
         inv.scan_links(&line,number);
     }
     inv.counts.insert("images".into(),inv.resources.len());Ok(inv)
+}
+
+
+#[cfg(test)]
+mod math_environment_tests {
+    #[test]
+    fn attached_delimiters_preserve_alignment_and_following_image(){
+        let text=r"$$\begin{aligned}
+a &= b \\
+c &= d
+\end{aligned}$$
+
+![[文献/attachments/fig1.png]]";
+        let inventory=super::inspect(text).unwrap();
+        assert_eq!(inventory.counts["equations"],1);
+        assert_eq!(inventory.resources.len(),1);
+        assert!(!crate::validate::validate_note(text).iter().any(|f|f.code.starts_with("MATH_")));
+        assert!(crate::validate::validate_note(&text.replace(r"\\",r"\")).iter()
+            .any(|f|f.code=="MATH_ALIGNMENT_ROW_END" && f.line==2));
+    }
 }

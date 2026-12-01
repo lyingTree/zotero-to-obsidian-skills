@@ -394,8 +394,8 @@ fn ensure_work_outside(work: &Path, vault: Option<&str>) -> Result<()> {
 #[cfg(windows)]
 fn normalize_profile_paths(profile: &mut Value) -> Result<bool> {
     let mut changed = false;
-    for group in ["paths", "templates"] {
-        if let Some(fields) = profile.get_mut(group).and_then(Value::as_object_mut) {
+    for group in ["/paths", "/templates", "/preferences/confirmed_asset_location"] {
+        if let Some(fields) = profile.pointer_mut(group).and_then(Value::as_object_mut) {
             for (key, value) in fields {
                 let Some(raw) = value.as_str() else { continue };
                 if key != "zotero_local_api" && raw.starts_with(r"\\?\") {
@@ -743,6 +743,22 @@ fn truncate_filename(prefix:&str,title:&str,suffix:&str,max_units:usize)->String
     let trimmed=title[..cut].trim_end();
     format!("{prefix}{trimmed}{suffix}")
 }
+fn confirmed_assets(profile:&Value)->Option<String>{
+    let paths=&profile["paths"];
+    let vault=Path::new(paths["obsidian_vault_root"].as_str()?);
+    let assets=Path::new(paths["assets_resource_dir"].as_str()?);
+    let literature=Path::new(paths["literature_root"].as_str()?);
+    let confirmation=&profile["preferences"]["confirmed_asset_location"];
+    if confirmation["vault"]!=paths["obsidian_vault_root"] || confirmation["directory"]!=paths["assets_resource_dir"]
+        || !vault.is_absolute() || !assets.starts_with(literature) || assets==literature {return None;}
+    let relative=assets.strip_prefix(vault).ok()?.to_str()?.replace('\\',"/");
+    let root=crate::vault_publish::actual_root(vault).ok()?;
+    crate::vault_publish::actual_root(&root.join(".obsidian")).ok()?;
+    let lit=literature.strip_prefix(vault).ok()?.to_str()?.replace('\\',"/");
+    if !crate::vault_publish::target(&root,&lit,true).ok()?.is_dir(){return None;}
+    crate::vault_publish::target(&root,&relative,true).ok()?;
+    Some(relative)
+}
 fn relative_under_vault(vault_root:Option<&str>,target:Option<&str>,fallback:&str)->String{
     let (Some(v),Some(t))=(vault_root,target) else{return fallback.into();};
     let vp=files::canonical(Path::new(v)).unwrap_or_else(|_|PathBuf::from(v));
@@ -1042,6 +1058,9 @@ pub fn patch_in(patch: Value, _skill_root: Option<&Path>, home: Option<&Path>) -
     merge(&mut merged, &patch);
     normalize_profile_paths(&mut merged)?;
     validate(&merged)?;
+    if patch.pointer("/preferences/confirmed_asset_location").is_some_and(|v|!v.is_null()){
+        ensure!(confirmed_assets(&merged).is_some(),"Invalid confirmed attachment directory for this vault");
+    }
     merged["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
     let mut bytes = serde_json::to_vec_pretty(&merged)?;
     bytes.push(b'\n');
@@ -1377,7 +1396,8 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
     let work_root=profile["paths"]["work_root"].as_str();
     let vault_root=profile["paths"]["obsidian_vault_root"].as_str();
     let lit_rel=relative_under_vault(vault_root,profile["paths"]["literature_root"].as_str(),"文献");
-    let assets_rel=relative_under_vault(vault_root,profile["paths"]["assets_resource_dir"].as_str(),&format!("{lit_rel}/attachments"));
+    let assets_rel=confirmed_assets(profile);
+    let asset_selection=json!({"assets_relative":assets_rel,"requires_user_confirmation":assets_rel.is_none()});
     let mut selected_key=item_key.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
     let mut search_summary=Value::Null;
     if zotero_probe["reachable"]==true{
@@ -1441,7 +1461,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                             lit_rel.clone()
                         };
                         let suggested_note_relative=suggested_filename.as_ref().map(|f|format!("{col_rel}/{f}"));
-                        let suggested_asset_bucket_relative=bucket.as_ref().map(|b|format!("{assets_rel}/{year_token}/{clean_first_author}/{b}"));
+                        let suggested_asset_bucket_relative=bucket.as_ref().zip(assets_rel.as_ref()).map(|(b,root)|format!("{root}/{year_token}/{clean_first_author}/{b}"));
                         // Use the template actually selected by config_selection,
                         // not the raw profile mapping, so the skeleton and the
                         // reported selected_template always agree with the
@@ -1492,7 +1512,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                             "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
                             "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
                             "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-                            "config_selection":selection,
+                            "asset_selection":asset_selection,"config_selection":selection,
                             "item_inspection":{
                                 "item_key":key,"itemType":item_type,"title":title,"date":data["date"],
                                 "DOI":data["DOI"],"url":data["url"],"declared_language":rep["declared_language"],
@@ -1518,7 +1538,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                             "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
                             "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
                             "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-                            "config_selection":base_selection.clone(),
+                            "asset_selection":asset_selection,"config_selection":base_selection.clone(),
                             "item_inspection_error":files::error_text(&e),
                             "generic_user_directory_used":false,
                         }));
@@ -1531,7 +1551,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
         "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
         "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
         "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-        "config_selection":base_selection,
+        "asset_selection":asset_selection,"config_selection":base_selection,
         "generic_user_directory_used":false,
     }))
 }

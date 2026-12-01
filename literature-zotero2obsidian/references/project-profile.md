@@ -94,7 +94,7 @@
 | 文献根 | `<vault_root>/文献` |
 | 模板 | `<vault_root>/template/`，按实际 itemType 选 `journal-article.md`、`thesis.md`、`conference-paper.md` 或 `preprint.md` |
 | 术语表 | `<vault_root>/template/glossary.md` |
-| 附件资源 | `<assets_resource_dir>`（默认 `attachments`，图与视频同目录） |
+| 附件资源 | `<assets_resource_dir>`（首次由用户确认，图与视频同目录） |
 | 工作根 | `<project_root>/Backups/literature-pipeline/`，解析后必须位于 vault 之外；不满足时按运行预检选择库外位置 |
 | Rich Table 数据版本 | 按实际模板采用 v2 或 v3，逐工作表检查数据 |
 
@@ -106,7 +106,7 @@
 
 `<assets_resource_dir>/<年份>/<第一作者>/<资源桶>/<文件>`
 
-- `<assets_resource_dir>`：默认 `<literature_root>/attachments`（目录名用英文 `attachments`，不用中文「附件」），核实后写入 run.json。
+- `<assets_resource_dir>`：建议 `<literature_root>/attachments`。首次须由用户确认并保存为该库固定配置；后续仅在用户明确要求时更改。
 - `<年份>`：复用第 5 步核实的发表年份；可靠年份为四位数字，未知时用 `无年份` 并保留原因。YAML 年份仍为空值，不以运行年份代替。
 - `<第一作者>`：复用[文件名规则](../../literature-filename/SKILL.md)的首位作者标记，外文用核实的姓、中文用全名、机构作者用原名，不附加 `and` 或 `et al`；缺失时用 `未知作者`。使用同一非法字符清洗映射，不重新猜拆作者姓名。
 - `<资源桶>`：默认采用原文 title 归一化（小写、去首尾空白、合并连续空白）后的 SHA-1 十六进制前 16 位，保留已核实的既有映射。title 哈希只是目录标记，不能用来证明条目或版本相同。

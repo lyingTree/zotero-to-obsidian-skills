@@ -52,15 +52,15 @@ $work  = '<库外单篇工作目录>'
 & "$skill/scripts/run-paper-stage.ps1" -Stage preflight -Runtime $exe -WorkDir $work -InputFile "$work/input-preflight.json"
 & "$skill/scripts/run-paper-stage.ps1" -Stage prepare   -Runtime $exe -WorkDir $work -InputFile "$work/input-prepare.json"
 & "$skill/scripts/run-paper-stage.ps1" -Stage crop      -Runtime $exe -WorkDir $work -InputFile "$work/input-crop.json"
-& "$skill/scripts/run-paper-stage.ps1" -Stage check     -Runtime $exe -WorkDir $work -InputFile "$work/input-check.json"
-& "$skill/scripts/run-paper-stage.ps1" -Stage publish   -Runtime $exe -WorkDir $work -InputFile "$work/input-publish.json" -Authorized
+& "$skill/scripts/run-paper-stage.ps1" -Stage finish    -Runtime $exe -WorkDir $work -InputFile "$work/input-finish.json" -Authorized
 ```
 
 各阶段输入（`input-*.json`）：
 
 | Stage | 必需字段 | 说明 |
 |---|---|---|
-| preflight | 无（可带 `query`/`item_key`/`create_work_dirs`） | 返回 `config_selection`；`requires_user_confirmation=false` 即直接采用 |
+| finish | 合并下方 check、publish 输入，省略 acceptance_receipt | 自动传递本次规范化文件和回执；保留检查、发布两份结果 |
+| preflight | 无（可带 `query`/`item_key`/`create_work_dirs`） | 同时检查模板选择和 `asset_selection`；两项均已确认才继续 |
 | prepare | `pdf_path` 和/或 `tex_target` | 固定 `compact: true`、`render_pages: "auto"`；返回 `crop_batches`、`tex_structure`、`receipt` |
 | crop | `pdf_path`、`prepare_result` | 先在渲染前验证 prepare 证据回执自身 SHA-256，并按回执 `pdf_layout.source_file.sha256` 核对输入 PDF；再把全部批次文件中的区域逐项对回执 `crop_regions`，最后核对批次声明 SHA-256。任一不一致即停。多批各生成独立拼图 |
 | check | `candidate_path`、`prepare_result` | 本次 prepare 有 `tex_structure` 时核对 `path`/`sha256` 并构造 `contract.schema_version=1`；`tex_status` 表示有 TeX 但缺少绑定则停止，不降级为 PDF-only；固定 `compact`、`preflight_resources`、`resource_root`、`write_normalized_to`、`force_lf`、`convert_markdown_tables`、`strip_display_trailing_punctuation` |

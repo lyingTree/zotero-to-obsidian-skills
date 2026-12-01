@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.8
+version: v2.1.9
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -10,7 +10,9 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 新任务直接读 `preflight` 返回的 `config_selection`：唯一且已核实的组合直接采用，用 `user_profile.patch` 保存并回读；仅在 `requires_user_confirmation = true` 时一次确认候选、失效项和缺失项。
 
-单篇新任务固定用 [五阶段驱动脚本](references/rust-entrypoints.md#五阶段驱动脚本) `scripts/run-paper-stage.ps1` 串起 preflight → prepare → crop → check → publish；每阶段一次调用，正常路径不调用 `describe`/`list`/`help`。
+一次用户调用覆盖建档至发布回读。支持持续目标的宿主（如 DeepSeek Harness）在首次工具调用时创建本篇目标，以实际笔记路径、发布回执和所有引用附件哈希匹配为完成条件。阶段之间保持目标活动；遇到普通文本形式的工具调用、检查失败或提前返回，由同一目标继续调用真实工具，修复后接着执行。首次配置确认在当前任务内等待用户回答。只有外部依赖确实阻塞且无可执行步骤时才报告阻塞。
+
+单篇新任务固定用 [五阶段驱动脚本](references/rust-entrypoints.md#五阶段驱动脚本) `scripts/run-paper-stage.ps1` 串起 preflight → prepare → crop → 写候选 → finish（自动 check → publish）；每阶段一次调用，正常路径不调用 `describe`/`list`/`help`。
 
 机械操作统一通过 [Rust 运行入口](references/rust-entrypoints.md) 的 `z2o describe` / `z2o invoke` 执行；写作规格与速查先读 [写作速查表](references/writing-cheatsheet.md)（<=4 KB），无需预读全部 11 个子 skill、原始 Templater 脚本或全量术语表。未通过实际验收的能力保持阻断或待核。
 
@@ -26,7 +28,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 目标是在一次冷启动内完成整篇建档，避免把时间花在可省略的探测和重复校验上：
 
-- 五阶段各调用一次驱动；正常路径不调用 `describe`/`list`/`help`，不逐个尝试其他入口。
+- 每个驱动阶段调用一次；正常路径不调用 `describe`/`list`/`help`，不逐个尝试其他入口。
 - 源码、术语和图表候选都从 prepare 回执取；`clean-layout.md` 一次读入或按大文件分段，不逐段 grep 往返。
 - 只看 crop 拼图（`crop-contact-sheet.png`）确认裁框。只有拼图无法辨认编号、方向或标签时，才单独查看对应裁图；不逐页查看 PDF 页，不额外调用 `pdftoppm`/ImageMagick 补渲染（`render_pages=auto` 未渲染的页不代表正文缺失）。
 - 候选**一次写完整文件**，不在写完后为纯格式微调反复编辑；check 后只修机械失败或明确事实错误，改过才重验。
@@ -35,12 +37,13 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 ## 完整任务的完成入口
 
-1. `preflight`：一次驱动调用，传 `skill_root` 与 `create_work_dirs=false`。`config_selection.status = "selected"` 时直接采用 `template_root`、`templates` 证据与 `glossary.path`，不再提问；`requires_user_confirmation = true` 时才合并一次提问。模板正文用 `read` 取一次，不 grep 模板找占位符。
+1. `preflight`：一次驱动调用，传 `skill_root` 与 `create_work_dirs=false`。`config_selection.status = "selected"` 时直接采用 `template_root`、`templates` 证据与 `glossary.path`，不再提问；`requires_user_confirmation = true` 时才合并一次提问。同时检查 `asset_selection`。首次或旧配置未经确认时，询问附件目录并提示「这是固定配置，后续一直沿用；需要更改时请在提示词中明确说明」。确认后用一次 `user_profile.patch` 保存绝对路径 `paths.assets_resource_dir` 和 `preferences.confirmed_asset_location={vault: 当前库绝对路径, directory: 同一附件绝对路径}`，重跑预检。模板正文用 `read` 取一次，不 grep 模板找占位符。
 2. `prepare`：一次驱动调用，固定 `pdf_path`、`dpi:150`、`render_pages:"auto"`。从结果读 `pdf_clean_markdown.path`、`matched_glossary`、`crop_batches`、`crop_contact_sheet_destination`；`ocr_calls=0` 且 PDF 有扫描页时先检查 `~/.z2o/runtime` 下同版本 `ocr`，不要继续生成残缺候选。Zotero 条目信息用一次本地查询或 PDF 路径/DOI 推断，不反复查库。
-3. `crop`：一次驱动调用，传 `pdf_path` 与本次 `prepare_result`；驱动已在渲染前核对回执、源 PDF、批次区域和批次 SHA。裁图落库外 `crops`，随后用**一条** PowerShell 将 `crops\*.png` 镜像到 `<WorkDir>\output\assets\文献\attachments`（check 的 `resource_root`）。只看拼图。
-4. 写候选：按模板 frontmatter（类型/年份/关键词）、标题与译名、作者单位、摘要、正文、图表、参考文献、`Zotero原条目` 一次写全；数学保留 TeX，定理/公式/图表编号沿用原文，图注写中文并保留原图编号。图片嵌入按库根相对写 `![[文献/attachments/figN.png]]`，与第 3 步镜像路径一致。
-5. `check`：一次驱动调用，传 `candidate_path` 与本次 `prepare_result`；驱动自行绑定 `tex_structure`、`resource_root`、`write_normalized_to`。读 `summary.failed_checks` 与 `review_prompts`；`needs_attention` 不等于机械失败，只有缺资源或明确错误才改候选并重验。
-6. `publish`：一次驱动调用，传 check 的 `normalized.md` 作为 `candidate_path`、check 顶层 `receipt` 作为 `acceptance_receipt`、`authorized`。目标已存在时带当前 SHA 的 `expected_existing_sha256`；完成后核对 `status=verified_file_write`、`WRITE-A04/A05=passed`、回读 SHA 等于笔记 SHA。**严禁只写部分候选、留占位符或未落盘就结束。**
+3. `crop`：一次驱动调用，传 `pdf_path` 与本次 `prepare_result`；驱动已在渲染前核对回执、源 PDF、批次区域和批次 SHA。裁图落库外 `crops`，随后用**一条** PowerShell 将 `crops\*.png` 镜像到 `<WorkDir>\output\assets\<已确认的库相对附件目录>\<年份>\<第一作者>\<资源桶>`（check 的 `resource_root`）。只看拼图。
+4. 写候选：按模板 frontmatter（类型/年份/关键词）、标题与译名、作者单位、摘要、正文、图表、参考文献、`Zotero原条目` 一次写全；数学保留 TeX，定理/公式/图表编号沿用原文，图注写中文并保留原图编号。图片嵌入按库根相对写 `![[<已确认的库相对附件目录>/<年份>/<第一作者>/<资源桶>/figN.png]]`，与第 3 步镜像路径一致。
+5. `finish -Authorized`：一次传齐 check 与 publish 输入（候选、prepare 回执、确认的库和资源目录、笔记相对路径，目标存在时附当前 SHA）。驱动自动检查并将本次 normalized.md 与匹配回执交给 publish。机械失败则按行号修复并在当前任务内重试；机械通过时复核提示保留在报告中。确认 `verified_file_write`、WRITE-A04/A05 和 SHA 后完成目标。
+
+中断后从原 WorkDir 恢复：已有候选先 check，已有与候选 SHA 匹配的通过回执则继续 publish。调用工具须通过宿主工具接口；普通回复里的工具标记不执行。只有外部阻塞时才报告最后成功阶段、候选路径及阻塞原因。
 
 测试时按 PDF / DOCX 提取、标题、作者单位、翻译、段落拼接、引文身份、链接组装、图表公式、空行格式等环节持续报告具体问题。未观察到的起因保持未知；只有输出缺失不能直接归因到 PDF 提取。
 
