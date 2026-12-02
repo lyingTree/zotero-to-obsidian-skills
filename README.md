@@ -37,7 +37,7 @@ Rust 库随预编译运行器提供，ONNX Runtime 和模型由包含 OCR 的发
 
 ## 安装
 
-预编译包支持 Windows x64 / ARM64、Linux x86-64 / ARM64（GNU）和 macOS Apple Silicon。将示例路径换成 Agent 实际读取的 Skills 根目录。
+v2.1.10 的 CI 和预编译发布包仅覆盖 Windows x64。Windows ARM64、Linux x86-64 / ARM64（GNU）和 macOS Apple Silicon 的预编译包可在旧版 Release 获取。将示例路径换成 Agent 实际读取的 Skills 根目录。
 
 **Windows**
 
@@ -45,7 +45,7 @@ Rust 库随预编译运行器提供，ONNX Runtime 和模型由包含 OCR 的发
 .\install.ps1 -SkillsRoot "D:\YourAgent\skills"
 ```
 
-**Linux / macOS**
+**Linux / macOS（旧版）**
 
 ```bash
 ./install.sh "/path/to/your/agent/skills"
