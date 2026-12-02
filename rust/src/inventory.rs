@@ -13,14 +13,23 @@ pub struct Inventory{
     pub headings:HashMap<String,usize>,pub events:BTreeMap<usize,Vec<(&'static str,usize)>>,
     pub grid_findings:Vec<grid::GridFinding>,
     pub rich_tables:Vec<(usize,Value)>,
+    pub section_mentions:Vec<(usize,String)>,
 }
 impl Inventory{
     fn event(&mut self,kind:&'static str,start:usize,end:usize){self.events.entry(end).or_default().push((kind,start));}
     fn count(&mut self,kind:&str){*self.counts.entry(kind.into()).or_default()+=1;}
     fn scan_links(&mut self,line:&str,number:usize){
         let(line,_)=validate::mask_comments(line,None);
-        let line=validate::mask_delimited(&validate::mask_delimited(&line,'\x60'),'$');
-        for link in syntax::scan_links(&line){
+        let visible=validate::mask_delimited(&validate::mask_delimited(&line,'\x60'),'$');
+        let line_offsets = syntax::Offsets::new(&line);
+        let visible_offsets = syntax::Offsets::new(&visible);
+        // Masking preserves character positions, but can shrink UTF-8 byte offsets.
+        let active = |at: usize| {
+            let masked_at = visible_offsets.remap(&line_offsets, at);
+            visible.as_bytes().get(masked_at) == line.as_bytes().get(at)
+                && !syntax::escaped(&line, at)
+        };
+        for link in syntax::scan_links(&line).into_iter().filter(|l|active(l.start)){
             if link.image{self.resources.push((link.href.clone(),number,"markdown"));}
             let decoded=percent_encoding::percent_decode_str(&link.href).decode_utf8_lossy();
             if let Some(target)=decoded.strip_prefix("#^").filter(|s|rx!(r"^[A-Za-z0-9-]+$").is_match(s)){
@@ -31,15 +40,15 @@ impl Inventory{
             }
         }
         for cap in rx!(r"!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
-            if !syntax::escaped(&line,cap.get(0).unwrap().start()){
+            if active(cap.get(0).unwrap().start()){
                 self.resources.push((cap[1].into(),number,"wiki"));
             }
         }
         for cap in rx!(r"\[\[#\^([A-Za-z0-9-]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
-            if !syntax::escaped(&line,cap.get(0).unwrap().start()){self.targets.push(("block",cap[1].into(),number));}
+            if active(cap.get(0).unwrap().start()){self.targets.push(("block",cap[1].into(),number));}
         }
         for cap in rx!(r"\[\[#([^|\]\n]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
-            if !cap[1].starts_with('^')&&!syntax::escaped(&line,cap.get(0).unwrap().start()){self.targets.push(("heading",cap[1].into(),number));}
+            if !cap[1].starts_with('^')&&active(cap.get(0).unwrap().start()){self.targets.push(("heading",cap[1].into(),number));}
         }
     }
 }
@@ -116,6 +125,7 @@ pub fn inspect(text:&str)->Result<Inventory>{
         }
         if equation.is_some(){continue;}
         if rx!(r"^ {0,3}\$\$.+\$\$[ \t]*$").is_match(line){inv.count("equations");inv.event("formula",number,number);continue;}
+        let heading_line=line;
         let line=validate::mask_delimited(line,'$');
         let anchor=validate::anchor(&line);
         if let Some(id)=anchor{
@@ -130,12 +140,12 @@ pub fn inspect(text:&str)->Result<Inventory>{
                 }
             }
         }
-        if let Some((level,title))=validate::heading(&line){
+        if let Some((level,title))=validate::heading(heading_line){
             inv.event(if level==1{"header"}else{"heading"},number,number);
             let title=rx!(r"\\([^\w\s])").replace_all(title,|c:&regex::Captures|c[1].to_owned()).into_owned();
             *inv.headings.entry(title.clone()).or_default()+=1;
             if bibliography.is_some_and(|b|level<=b){bibliography=None;}
-            if rx!(r"^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|References|Bibliography)(?:[ \t]*[：:])?$").is_match(title.as_str()){bibliography=Some(level);}
+            if rx!(r"(?i)^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|References|Bibliography)(?:[ \t]*[：:])?$").is_match(title.as_str()){bibliography=Some(level);}
         }else if rx!(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$").is_match(&line){bibliography=None;}
         else if bibliography.is_some()&&validate::entry(&line).is_some(){inv.count("bibliography");}
         if !line.trim().is_empty(){
@@ -150,7 +160,16 @@ pub fn inspect(text:&str)->Result<Inventory>{
             inv.event("paragraph",number,number);
             if prior.len()==2{prior.remove(0);}prior.push((number,line.clone()));
         }
-        inv.scan_links(&line,number);
+        inv.scan_links(heading_line,number);
+        if validate::heading(heading_line).is_none(){
+            let links=syntax::scan_links(&line);
+            let wiki=rx!(r"!?\[\[[^\]\r\n]*\]\]").find_iter(&line).map(|m|m.range()).collect::<Vec<_>>();
+            let mentions=rx!(r"(?i)\b(?:sections?|sects?\.|secs?\.|appendix|appendices)\s+(?:[A-Z]?\d+(?:\.\d+)*|[A-Z]\b)|第\s*[0-9一二三四五六七八九十]+(?:\.\d+)*\s*[章节]|附录\s*[A-Z0-9]+");
+            for m in mentions.find_iter(&line).filter(|m|!links.iter().any(|l|l.start<=m.start()&&m.end()<=l.end)&&
+                !wiki.iter().any(|s|s.start<=m.start()&&m.end()<=s.end)){
+                inv.section_mentions.push((number,m.as_str().to_owned()));
+            }
+        }
     }
     inv.counts.insert("images".into(),inv.resources.len());Ok(inv)
 }
@@ -158,6 +177,21 @@ pub fn inspect(text:&str)->Result<Inventory>{
 
 #[cfg(test)]
 mod math_environment_tests {
+    #[test]
+    fn links_after_multibyte_inline_spans_keep_their_targets() {
+        let text = "见 `中文 [[#隐藏]]` 和 $× [[#隐去]]$ 后的 [[#2 $L^2$ 方法|第2节]]、[[#^sec-2]]、[第3节](<#3 结果>)、![图](<media/a.png>)、![[media/图.png]]";
+        let inventory = super::inspect(text).unwrap();
+        assert_eq!(inventory.targets, vec![
+            ("heading", "3 结果".into(), 1),
+            ("block", "sec-2".into(), 1),
+            ("heading", "2 $L^2$ 方法".into(), 1),
+        ]);
+        assert_eq!(inventory.resources, vec![
+            ("media/a.png".into(), 1, "markdown"),
+            ("media/图.png".into(), 1, "wiki"),
+        ]);
+    }
+
     #[test]
     fn attached_delimiters_preserve_alignment_and_following_image(){
         let text=r"$$\begin{aligned}

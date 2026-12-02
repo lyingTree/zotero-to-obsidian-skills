@@ -405,6 +405,8 @@ const SCHEMAS: &[OpSchema] = &[
             opt_kw("write_normalized_to", "path|null", "null"),
             opt_kw("preflight_resources", "boolean", "false"),
             opt_kw("strip_display_trailing_punctuation", "boolean", "false"),
+            opt_kw("preserve_source_language", "boolean", "false"),
+            opt_kw("source_publication","object|null","null"),
             opt_kw("force_lf", "boolean", "write_normalized_to!=null"),
             opt_kw("convert_markdown_tables", "boolean", "false"),
             opt_kw("compact", "boolean", "false"),
@@ -420,6 +422,8 @@ const SCHEMAS: &[OpSchema] = &[
             opt_kw("write_normalized_to", "path|null", "null"),
             opt_kw("preflight_resources", "boolean", "false"),
             opt_kw("strip_display_trailing_punctuation", "boolean", "false"),
+            opt_kw("preserve_source_language", "boolean", "false"),
+            opt_kw("source_publication","object|null","null"),
             opt_kw("force_lf", "boolean", "write_normalized_to!=null"),
             opt_kw("convert_markdown_tables", "boolean", "false"),
             opt_kw("compact", "boolean", "false"),
@@ -888,7 +892,8 @@ const SCHEMAS: &[OpSchema] = &[
         op: "accept_note.accept_note",
         summary: "Run read-only mechanical acceptance checks on a candidate Markdown file.",
         args: &[req_arg("candidate_path", "path"), opt_arg("contract", "object|null", "null")],
-        kwargs: &[opt_kw("resource_root", "path|null", "null"), opt_kw("rendering", "object|null", "null")],
+        kwargs: &[opt_kw("resource_root", "path|null", "null"), opt_kw("rendering", "object|null", "null"),
+            opt_kw("preserve_source_language","boolean","false"),opt_kw("strip_display_trailing_punctuation","boolean","false"),opt_kw("force_lf","boolean","false")],
     },
     OpSchema {
         op: "docx_source_inventory.read_docx",
@@ -1535,6 +1540,7 @@ const SCHEMAS: &[OpSchema] = &[
         args: &[req_arg("vault_root", "path"), req_arg("literature_relative", "string")],
         kwargs: &[
             opt_kw("excluded_relative", "array<string>", "[]"),
+            opt_kw("publication_role","string|null","null"),
             opt_kw("personal_library_id", "integer|null", "null"),
             opt_kw("output_path", "path|null", "null"),
             opt_kw("use_cache", "boolean", "false"),
@@ -1588,6 +1594,12 @@ const SCHEMAS: &[OpSchema] = &[
         ],
     },
     OpSchema {
+        op: "vault_publish.start_translation",
+        summary: "Verify the published source note and all media before translating its bound bytes.",
+        args: &[req_arg("vault_root", "path")],
+        kwargs: &[req_kw("source_publication","object")],
+    },
+    OpSchema {
         op: "vault_publish.publish_standalone",
         summary: "One-shot standalone publish: preflight plan + conflict disambiguation + transactional commit + SHA-256 readback + optional report.md.",
         args: &[req_arg("vault_root", "path")],
@@ -1605,6 +1617,9 @@ const SCHEMAS: &[OpSchema] = &[
             req_kw("authorized", "boolean"),
             opt_kw("acceptance_receipt", "path|null", "null"),
             opt_kw("report_output", "path|null", "null"),
+            opt_kw("publication_role", "string", "standalone_markdown"),
+            opt_kw("source_publication", "object|null", "null"),
+            opt_kw("previous_publication", "object|null", "null"),
         ],
     },
     OpSchema {

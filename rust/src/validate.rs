@@ -229,6 +229,10 @@ fn rich_table(content:&[String],start:usize,own:Option<&str>,out:&mut Vec<Findin
         finding(out,"error","TABLE_STRUCTURE",start,"Rich Table v3 的 sheets 必须为非空列表。");return;
     };
     table_visible_links(data,start,"Rich Table 工作簿",output);
+    let numbered=|v:&Value|v["title"].as_str().is_some_and(|s|rx!(r"(?i)^\s*(?:\*\*)?(?:表|table)\s*(?:[A-Z]?\d+|[IVXLCDM]+\b)").is_match(s));
+    if numbered(data)&&sheets.iter().any(numbered){
+        finding(out,"error","TABLE_DUPLICATE_CAPTION_SCOPE",start,"编号表题必须按源表归属写在工作簿或对应工作表。");
+    }
     caption_self_link(data,&doc,doc.root,start,"Rich Table 工作簿",own,out);
     let nodes=doc.seq(doc.field(doc.root,"sheets")).unwrap_or(&[]);
     for(i,value)in sheets.iter().enumerate(){
@@ -299,9 +303,9 @@ fn bibliography(lines:&[String],out:&mut Vec<Finding>){
         }
         if let Some((n,title))=heading(line){
             finish(current,&rows,out);current=None;rows.clear();
-            if n<=2{supplement=rx!(r"^(?:[0-9]+[ \t]+)?补充材料$").is_match(title);}
+            if n<=2{supplement=rx!(r"(?i)^(?:[0-9]+[ \t]+)?(?:补充材料|supplement(?:ary)? materials?|supporting information)$").is_match(title);}
             if level.is_some_and(|v|n<=v){level=None;}
-            if rx!(r"^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?参考文献$").is_match(title){level=Some(n);}
+            if rx!(r"(?i)^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|references|bibliography)$").is_match(title){level=Some(n);}
             continue;
         }
         if level.is_none(){continue;}
@@ -336,6 +340,14 @@ pub fn inspect(text:&str)->Inspection{
                 if language=="rich-table"{
                     table_closings.insert(index);
                     let own=following_anchor(&lines,index,"tbl-");
+                    let before=lines[..opening].iter().rev().enumerate().find(|(_,s)|!s.trim().is_empty()).map(|(j,s)|(opening-j,*s));
+                    let next=own.as_ref().map_or(index+1,|(n,_)|n+1);
+                    let after=lines[next..].iter().enumerate().find(|(_,s)|!s.trim().is_empty()).map(|(j,s)|(next+j+1,*s));
+                    for (n,s) in [before,after].into_iter().flatten(){
+                        if rx!(r"(?i)^\s*\*\*(?:表|table)\s*(?:[A-Z]?\d+(?:[.-]\d+)*|[IVXLCDM]+)[.：:]\s*\*\*").is_match(s){
+                            finding(&mut findings,"error","TABLE_EXTERNAL_CAPTION",n,"围栏外有独立编号表题，请核对其源表归属并写入相应 title。");
+                        }
+                    }
                     tables.push(TableRecord{line:opening+1,closing_line:Some(index+1),content:fence_content.clone(),
                         anchor:own.as_ref().map(|(_,s)|s.clone()),anchor_line:own.as_ref().map(|(i,_)|i+1)});
                     rich_table(&fence_content,opening+1,own.as_ref().map(|(_,s)|s.as_str()),&mut findings,&mut local_links);

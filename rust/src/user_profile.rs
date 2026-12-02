@@ -24,6 +24,8 @@ const PATH_FIELDS: &[&str] = &[
     "zotero_storage_dir",
     "obsidian_vault_root",
     "literature_root",
+    "source_note_root",
+    "translation_note_root",
     "template_root",
     "glossary_path",
     "assets_resource_dir",
@@ -171,6 +173,8 @@ pub fn defaults()->Value{
             "zotero_storage_dir":null,
             "obsidian_vault_root":null,
             "literature_root":null,
+            "source_note_root":null,
+            "translation_note_root":null,
             "template_root":null,
             "glossary_path":null,
             "assets_resource_dir":null,
@@ -747,17 +751,51 @@ fn confirmed_assets(profile:&Value)->Option<String>{
     let paths=&profile["paths"];
     let vault=Path::new(paths["obsidian_vault_root"].as_str()?);
     let assets=Path::new(paths["assets_resource_dir"].as_str()?);
-    let literature=Path::new(paths["literature_root"].as_str()?);
     let confirmation=&profile["preferences"]["confirmed_asset_location"];
-    if confirmation["vault"]!=paths["obsidian_vault_root"] || confirmation["directory"]!=paths["assets_resource_dir"]
-        || !vault.is_absolute() || !assets.starts_with(literature) || assets==literature {return None;}
-    let relative=assets.strip_prefix(vault).ok()?.to_str()?.replace('\\',"/");
-    let root=crate::vault_publish::actual_root(vault).ok()?;
-    crate::vault_publish::actual_root(&root.join(".obsidian")).ok()?;
-    let lit=literature.strip_prefix(vault).ok()?.to_str()?.replace('\\',"/");
-    if !crate::vault_publish::target(&root,&lit,true).ok()?.is_dir(){return None;}
-    crate::vault_publish::target(&root,&relative,true).ok()?;
-    Some(relative)
+    let identity=crate::vault_publish::directory_identity;
+    if identity(Path::new(confirmation["vault"].as_str()?)).ok()?!=identity(vault).ok()? ||
+        identity(Path::new(confirmation["directory"].as_str()?)).ok()?!=identity(assets).ok()?{return None;}
+    crate::vault_publish::vault_relative_directory(vault,assets).ok()
+}
+
+fn note_root_selection(profile:&Value)->Value{
+    let paths=&profile["paths"];
+    let vault=paths["obsidian_vault_root"].as_str().map(Path::new);
+    let resolve=|field:&str|->Option<String>{
+        let vault=vault?;
+        crate::vault_publish::vault_relative_directory(vault,Path::new(paths[field].as_str()?)).ok()
+    };
+    let source=resolve("source_note_root");
+    let translation=resolve("translation_note_root");
+    let distinct=source.as_ref().zip(translation.as_ref()).is_some_and(|(a,b)|{
+        let Some(vault)=vault else{return false};
+        let identity=|rel:&str|crate::vault_publish::directory_identity(&vault.join(rel)).ok();
+        let (Some(a),Some(b))=(identity(a),identity(b))else{return false};
+        let assets=paths["assets_resource_dir"].as_str().map(Path::new).and_then(|p|crate::vault_publish::directory_identity(p).ok());
+        !a.starts_with(&b)&&!b.starts_with(&a)&&assets.is_none_or(|m|!a.starts_with(&m)&&!b.starts_with(&m))
+    });
+    json!({"source_relative":source,"translation_relative":translation,"requires_user_confirmation":!distinct,
+        "legacy_candidate":paths["literature_root"]})
+}
+fn validate_note_roots(profile:&Value,check_assets:bool)->Result<()>{
+    let paths=&profile["paths"];
+    if !paths["source_note_root"].is_null()||!paths["translation_note_root"].is_null(){
+        ensure!(note_root_selection(profile)["requires_user_confirmation"]==false,"Both note roots must identify disjoint locations in the same vault outside the media directory");
+    }
+    if check_assets&&!profile["preferences"]["confirmed_asset_location"].is_null(){
+        ensure!(confirmed_assets(profile).is_some(),"Invalid confirmed attachment directory for this vault");
+    }
+    Ok(())
+}
+pub(crate) fn edition_root(vault:&Path,role:&str)->Result<String>{
+    let loaded=load(None,false)?;
+    let p=&loaded["profile"];
+    let configured=Path::new(p["paths"]["obsidian_vault_root"].as_str().context("Confirm the edition vault")?);
+    ensure!(crate::vault_publish::actual_root(vault)?==crate::vault_publish::actual_root(configured)?,"Edition profile belongs to a different vault");
+    let selection=note_root_selection(p);
+    ensure!(selection["requires_user_confirmation"]==false,"Confirm both disjoint note roots");
+    let field=match role{"source_note"=>"source_relative","translated_note"=>"translation_relative",_=>anyhow::bail!("Unknown edition role")};
+    Ok(selection[field].as_str().context("Missing edition root")?.to_owned())
 }
 fn relative_under_vault(vault_root:Option<&str>,target:Option<&str>,fallback:&str)->String{
     let (Some(v),Some(t))=(vault_root,target) else{return fallback.into();};
@@ -998,6 +1036,7 @@ pub fn save_in(
     normalize_profile_paths(&mut profile)?;
     validate(&profile)?;
     let state = state_root_from(home.map(Path::to_path_buf))?;
+    validate_note_roots(&profile,true)?;
     let p = check_write::ensure_state_path(&state)?.join(RELATIVE);
     let _lock = check_write::lock_target(&p)?;
     profile["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -1058,8 +1097,10 @@ pub fn patch_in(patch: Value, _skill_root: Option<&Path>, home: Option<&Path>) -
     merge(&mut merged, &patch);
     normalize_profile_paths(&mut merged)?;
     validate(&merged)?;
-    if patch.pointer("/preferences/confirmed_asset_location").is_some_and(|v|!v.is_null()){
-        ensure!(confirmed_assets(&merged).is_some(),"Invalid confirmed attachment directory for this vault");
+    let check_assets=["obsidian_vault_root","assets_resource_dir"].iter().any(|k|patch["paths"].get(*k).is_some())
+        ||patch.pointer("/preferences/confirmed_asset_location").is_some();
+    if check_assets||["source_note_root","translation_note_root"].iter().any(|k|patch["paths"].get(*k).is_some()){
+        validate_note_roots(&merged,check_assets)?;
     }
     merged["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
     let mut bytes = serde_json::to_vec_pretty(&merged)?;
@@ -1397,6 +1438,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
     let vault_root=profile["paths"]["obsidian_vault_root"].as_str();
     let lit_rel=relative_under_vault(vault_root,profile["paths"]["literature_root"].as_str(),"文献");
     let assets_rel=confirmed_assets(profile);
+    let note_roots=note_root_selection(profile);
     let asset_selection=json!({"assets_relative":assets_rel,"requires_user_confirmation":assets_rel.is_none()});
     let mut selected_key=item_key.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
     let mut search_summary=Value::Null;
@@ -1461,6 +1503,12 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                             lit_rel.clone()
                         };
                         let suggested_note_relative=suggested_filename.as_ref().map(|f|format!("{col_rel}/{f}"));
+                        let paired_note=|field:&str|->Option<String>{
+                            if note_roots["requires_user_confirmation"]!=false{return None;}
+                            let root=note_roots[field].as_str()?;
+                            let suffix=col_rel.strip_prefix(&lit_rel)?;
+                            Some(format!("{root}{suffix}/{}",suggested_filename.as_ref()?))
+                        };
                         let suggested_asset_bucket_relative=bucket.as_ref().zip(assets_rel.as_ref()).map(|(b,root)|format!("{root}/{year_token}/{clean_first_author}/{b}"));
                         // Use the template actually selected by config_selection,
                         // not the raw profile mapping, so the skeleton and the
@@ -1512,7 +1560,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                             "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
                             "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
                             "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-                            "asset_selection":asset_selection,"config_selection":selection,
+                            "asset_selection":asset_selection,"note_root_selection":note_roots,"config_selection":selection,
                             "item_inspection":{
                                 "item_key":key,"itemType":item_type,"title":title,"date":data["date"],
                                 "DOI":data["DOI"],"url":data["url"],"declared_language":rep["declared_language"],
@@ -1525,6 +1573,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                                 "year":year,"year_token":year_token,"author_token":clean_filename_author,"first_author":first_author,
                                 "filename":suggested_filename,"title_bucket":bucket,
                                 "literature_relative":lit_rel,"assets_relative":assets_rel,
+                                "source_note_relative":paired_note("source_relative"),"translation_note_relative":paired_note("translation_relative"),
                                 "collection_relative":col_rel,"suggested_note_relative":suggested_note_relative,
                                 "suggested_asset_bucket_relative":suggested_asset_bucket_relative,
                             },
@@ -1538,7 +1587,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                             "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
                             "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
                             "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-                            "asset_selection":asset_selection,"config_selection":base_selection.clone(),
+                            "asset_selection":asset_selection,"note_root_selection":note_roots,"config_selection":base_selection.clone(),
                             "item_inspection_error":files::error_text(&e),
                             "generic_user_directory_used":false,
                         }));
@@ -1551,7 +1600,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
         "schema_version":1,"status":loaded["status"],"onboarding_pending":loaded["onboarding_pending"],
         "profile_path":loaded["profile_path"],"profile":profile,"validation":loaded["validation"],
         "zotero_probe":zotero_probe,"available_templates":available_templates,"search":search_summary,
-        "asset_selection":asset_selection,"config_selection":base_selection,
+        "asset_selection":asset_selection,"note_root_selection":note_roots,"config_selection":base_selection,
         "generic_user_directory_used":false,
     }))
 }

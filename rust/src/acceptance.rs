@@ -9,7 +9,7 @@ use std::{collections::{BTreeMap,BTreeSet,HashMap},fs,path::{Path,PathBuf,Compon
 fn compile_rx(pat:&str)->Regex{Regex::new(pat).expect("acceptance regex")}
 macro_rules! rx{($pat:expr)=>{{static R:OnceLock<Regex>=OnceLock::new();R.get_or_init(||compile_rx($pat))}}}
 const KINDS:&[&str]=&["header","heading","list","metadata","paragraph","translator_note","figure","formula","table","reference","bibliography","zotero_link"];
-const FIELDS:&[&str]=&["schema_version","sources","required_units","required_anchors","counts","table_dimensions","resources","plan_sha256","tex_structure"];
+const FIELDS:&[&str]=&["schema_version","sources","required_units","required_anchors","counts","table_dimensions","resources","plan_sha256","tex_structure","section_delivery","table_delivery"];
 fn hash(v:&Value)->String{files::digest(&serde_json::to_vec(v).expect("JSON value"))}
 fn text(v:&Value)->bool{v.as_str().is_some_and(|s|!s.trim().is_empty())}
 fn digest(v:&Value)->bool{v.as_str().is_some_and(|s|rx!(r"^[a-f0-9]{64}$").is_match(s))}
@@ -79,8 +79,8 @@ impl Audit{
         let observed=files::snapshot(&p)?["sha256"].as_str().context("file digest")?.to_owned();
         self.hashes.insert(p,observed.clone());Ok(observed)
     }
-    fn canonical_format(&mut self,raw:&str)->Result<()>{
-        let result=normalize::normalize(raw)?;
+    fn canonical_format(&mut self,raw:&str,options:normalize::Options)->Result<()>{
+        let result=normalize::normalize_with_options(raw,options)?;
         let mut blocked=false;
         for issue in result["unresolved"].as_array().context("normalizer unresolved")?{
             let code=issue["code"].as_str().context("normalizer issue code")?;
@@ -263,9 +263,9 @@ struct TextAnalysis {
     inventory: inventory::Inventory,
 }
 pub fn accept(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value)->Result<Value>{
-    accept_cached(path,contract,resource_root,rendering,&mut TextCache::default(),&mut Map::new())
+    accept_cached(path,contract,resource_root,rendering,normalize::Options::default(),&mut TextCache::default(),&mut Map::new())
 }
-pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value,cache:&mut TextCache,timings:&mut Map<String,Value>)->Result<Value>{
+pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value,options:normalize::Options,cache:&mut TextCache,timings:&mut Map<String,Value>)->Result<Value>{
     let mut audit=Audit{path:path.to_path_buf(),root:resource_root.unwrap_or_else(||path.parent().unwrap_or(Path::new("."))).to_path_buf(),
         checks:vec![],prompts:vec![],hashes:HashMap::new()};
     let mut fingerprints=json!({"candidate_sha256":null,"contract_sha256":if contract.is_null(){Value::Null}else{json!(hash(contract))},
@@ -276,11 +276,14 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
         let candidate_hash=files::digest(&raw);
         fingerprints["candidate_sha256"]=json!(candidate_hash);
         let raw=std::str::from_utf8(&raw)?;
-        let hit=cache.0.as_ref().is_some_and(|entry|entry.digest==candidate_hash);
+        let settings=json!([options.preserve_source_language,options.strip_display_trailing_punctuation,options.normalize_line_endings]);
+        fingerprints["normalization_options"]=settings.clone();
+        let cache_key=hash(&json!([candidate_hash,settings]));
+        let hit=cache.0.as_ref().is_some_and(|entry|entry.digest==cache_key);
         timings.insert("text_cache_hit".into(),json!(hit));
         if !hit {
             let started=std::time::Instant::now();
-            audit.canonical_format(raw)?;
+            audit.canonical_format(raw,options)?;
             timings.insert("canonical_format".into(),json!(started.elapsed().as_millis()));
         }
         audit.root=resolve(&audit.root)?;
@@ -319,9 +322,13 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
                 let hits=if *kind=="block"{usize::from(inv.anchors.contains_key(target))}else{*inv.headings.get(target).unwrap_or(&0)};
                 audit.check("INTERNAL_TARGET",&format!("line {line}: {target}"),json!(1),json!(hits),None);
             }
-            cache.0=Some(TextAnalysis{digest:candidate_hash,checks:audit.checks.clone(),prompts:audit.prompts.clone(),inventory:inv});
+            cache.0=Some(TextAnalysis{digest:cache_key,checks:audit.checks.clone(),prompts:audit.prompts.clone(),inventory:inv});
         }
         let inv=&cache.0.as_ref().expect("completed text analysis").inventory;
+        for(line,hit) in &inv.section_mentions{
+            audit.prompts.push(json!({"code":"SECTION_REFERENCE_REVIEW","status":"pending","line":line,"text":hit,
+                "message":"核对是否确指本篇章节，外部文献指代保留原义。"}));
+        }
         counts=inv.counts.clone();
         let external_started=std::time::Instant::now();
         let mut hashes=Map::new();
@@ -330,9 +337,11 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
             audit.check("CONTRACT_VERSION","contract",json!(1),contract["schema_version"].clone(),Some(contract["schema_version"].as_u64()==Some(1)));
             let structure=contract.get("tex_structure");
             if let Some(binding)=structure {
-                let source=crate::tex_source::bound_structure(binding,path.parent().unwrap_or(Path::new(".")))?;
+                let mut source=crate::tex_source::bound_structure(binding,path.parent().unwrap_or(Path::new(".")))?;
+                source["table_delivery"]=contract["table_delivery"].clone();
                 let (checks,prompts)=crate::tex_source::check_structure(&source,raw,inv);
                 audit.checks.extend(checks);
+                audit.checks.extend(crate::tex_source::section_checks(&source,rendering,&contract["section_delivery"],raw,inv));
                 audit.prompts.extend(prompts);
             }
             let sources=if structure.is_some() && contract.get("sources").is_none(){Map::new()}else{audit.sources(&contract["sources"])};
@@ -384,7 +393,7 @@ mod cache_tests {
         let mut cache=TextCache::default();
         let mut run=|| {
             let mut timings=Map::new();
-            let result=accept_cached(&note,&contract,Some(root),&Value::Null,&mut cache,&mut timings).unwrap();
+            let result=accept_cached(&note,&contract,Some(root),&Value::Null,normalize::Options::default(),&mut cache,&mut timings).unwrap();
             (result,timings["text_cache_hit"].as_bool().unwrap())
         };
         let (first,hit)=run();

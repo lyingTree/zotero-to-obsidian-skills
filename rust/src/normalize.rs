@@ -21,7 +21,8 @@ fn token()->&'static Fancy{fx!(concat!(
     r"\\\\[^\s<>]+|<!--|%%|\\[\s\S]|\x60+|\$\$|\$|!?\[|<|",
     r"(?i:(?<![A-Za-z0-9+.-])(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>]+)|",
     r"(?<![\w.])10\.\d{4,9}/[^\s<>]+|",
-    r"(?:[A-Za-z]:[\\/]|(?:\.{0,2}/|~/)|(?<![\w.-])[\w.\-]+[/\\])[^\s<>]*|",
+    r"[0-9]{4}/[0-9]{2}(?=年)|",
+    r"(?P<path>(?:[A-Za-z]:[\\/]|(?:\.{0,2}/|~/)|(?<![\w.-])[\w.\-]+[/\\])(?:(?!!?\[\[)[^\s<>])*)|",
     r"(?i:(?<![\w.—-])[\w.—-]+\.(?:png|jpe?g|svg|gif|webp|pdf|md|csv|docx?|xlsx?|py|txt)\b)|",
     r"\^[\w-]+|(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]+"
 ))}
@@ -128,7 +129,7 @@ fn visible_right_char(text:&str,spans:&[Span],links:&HashMap<usize,syntax::Link>
 }
 
 #[derive(Clone,Copy,Debug,Default)]
-pub struct Options{pub strip_display_trailing_punctuation:bool,pub normalize_line_endings:bool}
+pub struct Options{pub strip_display_trailing_punctuation:bool,pub normalize_line_endings:bool,pub preserve_source_language:bool}
 #[derive(Clone,Debug)]
 struct Span{a:usize,b:usize,kind:&'static str}
 #[derive(Clone,Debug)]
@@ -243,7 +244,7 @@ impl<'a> Pass<'a>{
         }else{
             walk_sheet(&mut val,&mut changed)?;
         }
-        if !changed{
+        if !changed || self.options.preserve_source_language{
             if wrap{
                 for offset in [opening,closing]{
                     let eol=preceding_eol(offset);
@@ -417,14 +418,18 @@ impl<'a> Pass<'a>{
     fn scan(&mut self,links_only:bool)->Result<()>{
         let text=self.text;
         let links:HashMap<_,_>=syntax::scan_links(text).into_iter().map(|l|(l.start,l)).collect();
+        let link_starts:std::collections::BTreeSet<_>=links.keys().copied().collect();
         let mut labels=Vec::new();let mut pos=0;
         if self.rows.first().is_some_and(|l|syntax::body(text,*l).trim_start_matches('\u{feff}')=="---"){
             let end=self.rows.iter().skip(1).find(|l|matches!(syntax::body(text,**l),"---"|"...")).map(|r|r.end);
             if end.is_none(){self.issue("UNCLOSED_YAML",0,"前置 YAML 缺少结束标记。","review");}
             pos=self.protect(0,end.unwrap_or(text.len()),"yaml");
         }
-        while let Some(m)=token().find_from_pos(text,pos)?{
-            let a=m.start();let b=m.end();let raw=m.as_str();let row=syntax::row_at(&self.rows,a);
+        while let Some(captures)=token().captures_from_pos(text,pos)?{
+            let m=captures.get(0).unwrap();
+            let a=m.start();
+            let b=if captures.name("path").is_some(){link_starts.range(a+1..m.end()).next().copied().unwrap_or(m.end())}else{m.end()};
+            let raw=&text[a..b];let row=syntax::row_at(&self.rows,a);
             let at_start=a==self.rows[row].start;let mut kind="literal";let mut end=Some(b);
             let markdown_start=|offset:usize|offset==0 || matches!(text.as_bytes()[offset-1],b'\r'|b'\n');
             let fence=if at_start && markdown_start(a){rx!(r"^ {0,3}(\x60{3,}|~{3,})(.*)$").captures(raw)}else{None};
@@ -490,7 +495,7 @@ impl<'a> Pass<'a>{
                     end=Some(a+doi.len());
                     self.edit(a,a+doi.len(),"doi_link",format!("[{doi}](https://doi.org/{doi})"));
                 }
-            }else if raw.ends_with('['){
+            }else if matches!(raw,"["|"!["){
                 end=syntax::balanced(text,b-1,'[',']');
                 if let Some(e)=end{
                     if let Some(link)=links.get(&a){
@@ -725,6 +730,9 @@ impl<'a> Pass<'a>{
         }
     }
     fn finish(mut self)->(String,Vec<Value>,Vec<Value>){
+        if self.options.preserve_source_language{
+            self.edits.retain(|e| !matches!(e.rule,"cjk_space"|"table_cjk_space"|"heading_link_sync"|"dash"|"quantity"|"split_quantity"|"split_percent"|"display_trailing_punctuation"|"display_closing_punctuation"));
+        }
         self.edits.sort_by(|a,b|a.a.cmp(&b.a).then(b.b.cmp(&a.b)));
         let mut output=String::with_capacity(self.text.len());let mut changes=Vec::new();let mut cursor=0;let mut shift=0isize;let mut line=1usize;let mut column=1usize;
         for e in self.edits{
@@ -854,6 +862,20 @@ pub fn normalize_file(source:&Path,destination:&Path)->Result<Value>{
 mod tests{
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn kk02_season_before_section_link_preserves_destination() {
+        let note="## 5 波源归因\n2019/20年冬季重复了[第5节](<#5 波源归因>)。见[原图](<文献/图 件/a b.png>)。\n";
+        let normalized=normalize(note).unwrap();
+        let links=crate::syntax::scan_links(normalized["text"].as_str().unwrap());
+        assert!(links.iter().any(|link|link.href=="#5 波源归因"));
+        assert!(links.iter().any(|link|link.href=="文献/图 件/a b.png"));
+        let note="2019/20年![图](<文献/图 件/图[1].png>) 和 2019/20年![[文献/图 件/图二.png]]";
+        let result=normalize(note).unwrap();
+        let text=result["text"].as_str().unwrap();
+        assert!(text.contains("![图](<文献/图 件/图[1].png>)"));
+        assert!(text.contains("![[文献/图 件/图二.png]]"));
+    }
 
     #[test]
     fn paper_layout_keeps_source_numbers_protected_text_and_links(){
@@ -1072,7 +1094,7 @@ mod tests{
         let contract=json!({"schema_version":1,"sources":{"main":{"path":src,"sha256":files::digest(b"src")}},
             "counts":{"figures":0,"equations":0,"tables":1,"bibliography":0}});
         let r=process_with_options(Some(&cand),&Value::Null,&Value::Null,&out_root,&contract,Some(dir.path()),
-            ProcessOptions{write_normalized_to:Some(&direct),strip_display_trailing_punctuation:true,force_lf:true,convert_markdown_tables:true},|_,_,_|{}).unwrap();
+            ProcessOptions{write_normalized_to:Some(&direct),strip_display_trailing_punctuation:true,force_lf:true,convert_markdown_tables:true,..ProcessOptions::default()},|_,_,_|{}).unwrap();
         assert_eq!(r["status"],"mechanical_pass","{r}");
         assert_eq!(r["published_candidate"]["written"],true);
         assert_eq!(r["summary"]["tables_converted"],1);

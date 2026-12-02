@@ -394,14 +394,26 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
         for (idx,record) in rows.iter_mut().enumerate() { objects::annotate(record,idx+1); }
     }
     let uncommented=text.lines().map(strip_comment).collect::<Vec<_>>().join("\n");
+    let custom_table_numbers=uncommented.contains(r"\thetable")||uncommented.contains(r"\setcounter{table}")||
+        uncommented.contains(r"\numberwithin{table}")||uncommented.contains(r"\counterwithin{table}");
     let correspondence=objects::correspondence(&uncommented);
-    Ok(json!({"schema_version":1,"structure_version":1,"format":"tex","part":name,"blocks":blocks,"correspondence_notes":correspondence,
-        "equations":equations,"tables":tables,"figures":figures,"references":references,
+    let section_calls=objects::section_calls(&blocks)?;
+    Ok(json!({"schema_version":1,"structure_version":2,"format":"tex","part":name,"blocks":blocks,"section_calls":section_calls,"correspondence_notes":correspondence,
+        "equations":equations,"tables":tables,"custom_table_numbers":custom_table_numbers,"figures":figures,"references":references,
         "citations":citations,"labels":labels,"graphics":graphics,
         "source_fidelity":"not_assessed",
         "boundary":"TeX text is source-authored evidence for equations, tables and references. It does not prove the compiled PDF layout, figure graphics, page order or that the archive is the version of record."}))
 }
 fn adapt_ids(mut parsed:Value,id:&str)->Value{
+    if let Some(calls)=parsed["section_calls"].as_array_mut(){
+        for call in calls{
+            for field in ["id","origin_block","target_block"]{
+                if let Some(suffix)=call[field].as_str().and_then(|s|s.strip_prefix("__SOURCE__")){
+                    call[field]=json!(format!("{id}{suffix}"));
+                }
+            }
+        }
+    }
     if let Some(rows)=parsed["blocks"].as_array_mut(){
         for row in rows{
             let n=row["id"].as_str().and_then(|s|s.rsplit("-tex-b").next()).unwrap_or("0");
@@ -651,15 +663,21 @@ pub(crate) fn bound_structure(binding:&Value,base:&Path)->Result<Value>{
     let parsed:Value=serde_json::from_slice(&bytes)?;
     ensure!(parsed["schema_version"]==1 && parsed["format"]=="tex" && parsed["blocks"].as_array().is_some_and(|v|!v.is_empty())
         && parsed["source_file"]["sha256"].as_str().is_some_and(|h|h.len()==64 && h.bytes().all(|b|b.is_ascii_hexdigit())),"Expected source-bound TeX structure receipt");
-    if parsed["structure_version"]==1 {
-        ensure!(["tables","equations","correspondence_notes"].iter().all(|k|parsed[*k].is_array()),"Incomplete TeX structure receipt");
+    if parsed["structure_version"]==2 {
+        ensure!(["tables","equations","correspondence_notes","section_calls"].iter().all(|k|parsed[*k].is_array()),"Incomplete TeX structure receipt");
+        ensure!(parsed["section_calls"]==json!(objects::section_calls(parsed["blocks"].as_array().context("TeX blocks")?)?),
+            "Incomplete or changed TeX section occurrence inventory");
         return Ok(parsed);
     }
-    ensure!(parsed["structure_version"].is_null(),"Unsupported TeX structure version");
+    ensure!(parsed["structure_version"].is_null()||parsed["structure_version"]==1,"Unsupported TeX structure version");
     let source=&parsed["source_file"];
-    inspect(&crate::path(&source["path"] )?,"main",Some(source["sha256"].as_str().context("TeX source hash")?))
+    let id=parsed["blocks"][0]["id"].as_str().and_then(|s|s.rsplit_once("-tex-b")).map(|(id,_)|id).unwrap_or("main");
+    inspect(&crate::path(&source["path"] )?,id,Some(source["sha256"].as_str().context("TeX source hash")?))
 }
 pub(crate) use objects::check_structure;
+pub(crate) fn section_checks(source:&Value,rendering:&Value,delivery:&Value,raw:&str,inv:&crate::inventory::Inventory)->Vec<Value>{
+    objects::check_section_calls(source,rendering,delivery,raw,inv)
+}
 fn path_text_source(binding:&Value)->Result<PathBuf>{
     crate::path(&binding["path"])
 }
@@ -676,6 +694,32 @@ fn write_new(directory:&Path,name:&str,bytes:&[u8])->Result<Value>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn gg16_section_occurrences_are_distinct_and_require_actual_links(){
+        let source=adapt_ids(parse("paper.tex",r"\section{Waves}\label{sec:waves}
+See \ref{sec:waves}, then \ref{sec:waves}. % \ref{sec:waves}
+").unwrap(),"main");
+        let calls=source["section_calls"].as_array().unwrap();
+        assert_eq!(calls.len(),2);
+        assert_ne!(calls[0]["id"],calls[1]["id"]);
+        for title in ["1 Waves","1 波浪"] {
+            let note=format!("## {title}\n[§1](<#{title}>) and [§1](<#{title}>)\n");
+            let mut delivery=json!({"headings":{},"calls":{}});
+            for c in calls {
+                delivery["headings"][c["target_block"].as_str().unwrap()]=json!(1);
+                delivery["calls"][c["id"].as_str().unwrap()]=json!(2);
+            }
+            let check=|text:&str|section_checks(&source,&Value::Null,&delivery,text,&crate::inventory::inspect(text).unwrap());
+            assert!(check(&note).iter().all(|r|r["status"]=="pass"));
+            let mut stable=delivery.clone();
+            stable["headings"][calls[0]["target_block"].as_str().unwrap()]=json!({"contains":format!("## {title}")});
+            for c in calls {stable["calls"][c["id"].as_str().unwrap()]=json!({"contains":" and "});}
+            let shifted=format!("\u{feff}intro\r\n\r\n{}",note.replace('\n',"\r\n"));
+            assert!(section_checks(&source,&Value::Null,&stable,&shifted,&crate::inventory::inspect(&shifted).unwrap())
+                .iter().all(|r|r["status"]=="pass"));
+            assert!(check(&note.replacen(&format!("[§1](<#{title}>)"),"§1",1)).iter().any(|r|r["status"]=="fail"));
+        }
+    }
     #[test]
     fn parses_sections_equations_tables_and_references(){
         let text=r#"\documentclass{article}

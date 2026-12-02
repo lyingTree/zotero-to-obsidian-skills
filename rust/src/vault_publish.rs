@@ -19,6 +19,39 @@ fn segment(s:&str)->Result<()>{
     Ok(())
 }
 fn relative(s:&str)->Result<PathBuf>{let mut p=PathBuf::new();for v in s.split('/'){segment(v)?;p.push(v);}Ok(p)}
+fn resolved_entry(path:&Path)->Result<PathBuf>{
+    ensure!(path.is_absolute()&&!path.components().any(|c|matches!(c,std::path::Component::ParentDir)),"Expected an absolute path without traversal");
+    for ancestor in path.ancestors(){
+        match fs::symlink_metadata(ancestor){
+            Ok(m)=>{
+                ensure!(!files::is_linked(ancestor,&m),"Linked path not permitted");
+                let suffix=path.strip_prefix(ancestor)?;
+                ensure!(suffix.as_os_str().is_empty()||m.is_dir(),"Expected directory ancestor");
+                let actual=files::canonical(ancestor)?;
+                return Ok(if suffix.as_os_str().is_empty(){actual}else{actual.join(suffix)});
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+            Err(e)=>return Err(e.into())
+        }
+    }
+    anyhow::bail!("Existing vault ancestor required")
+}
+pub(crate) fn directory_identity(path:&Path)->Result<PathBuf>{
+    let actual=resolved_entry(path)?;
+    #[cfg(windows)] {Ok(PathBuf::from(key(&path_text(&actual)?)))}
+    #[cfg(not(windows))] {Ok(actual)}
+}
+fn within(path:&Path,root:&Path)->Result<bool>{Ok(directory_identity(path)?.starts_with(directory_identity(root)?))}
+pub(crate) fn vault_relative_directory(vault:&Path,path:&Path)->Result<String>{
+    let root=actual_root(vault)?;
+    actual_root(&root.join(".obsidian"))?;
+    ensure!(within(path,&root)?,"Directory is outside vault");
+    let actual=resolved_entry(path)?;
+    let rel:PathBuf=actual.components().skip(root.components().count()).collect();
+    let rel=rel.to_str().context("Unicode relative directory required")?.replace('\\',"/");
+    target(&root,&rel,true)?;
+    Ok(rel)
+}
 pub(crate) fn actual_root(p:&Path)->Result<PathBuf>{
     let m=fs::symlink_metadata(p).with_context(||format!("Directory not found or inaccessible: {}",p.display()))?;
     ensure!(m.is_dir()&&!files::is_linked(p,&m),"Expected real directory: {}",p.display());
@@ -73,9 +106,9 @@ pub fn plan(opt:Options<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<V
     let lit=target(&root,opt.literature_relative,true)?;
     ensure!(lit.is_dir(),"Confirmed literature directory must exist");
     let assets=target(&root,opt.assets_relative,true)?;
-    ensure!(assets.starts_with(&lit)&&assets!=lit,"Confirm separate asset directory within literature root");
+    ensure!(!within(&lit,&assets)?,"The note root cannot lie inside the shared asset directory");
     let note=target(&root,opt.note_relative,false)?;
-    ensure!(note.starts_with(&lit)&&!note.starts_with(&assets)&&note.extension().is_some_and(|v|v=="md"),"Note target must be a Markdown file within the literature root, outside assets");
+    ensure!(within(&note,&lit)?&&!within(&note,&assets)?&&note.extension().is_some_and(|v|v=="md"),"Note target must be a Markdown file within the literature root, outside assets");
     let rp=path(&run_binding["path"])?;let base=rp.parent().context("Run directory")?;
     let work=actual_root(&base.join(path(&run["config"]["work_root"])?))?;
     let resource_root=actual_root(&base.join(path(&run["config"]["resource_root"])?))?;
@@ -126,7 +159,7 @@ pub fn plan(opt:Options<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<V
     let mut resource_rows=Vec::with_capacity(embeds.len());let n=embeds.len();
     for (i,(href,lines)) in embeds.into_iter().enumerate(){
         let dst=target(&root,&href,false)?;
-        ensure!(dst.starts_with(&assets),"Embed outside declared vault asset directory");
+        ensure!(within(&dst,&assets)?,"Embed outside declared vault asset directory");
         let src=target(&resource_root,&href,false)?;
         let source=record(&src)?.context("Actual candidate embed bytes missing")?;
         ensure!(fs::metadata(&src)?.len()>0,"Candidate embed is empty");
@@ -168,7 +201,7 @@ pub fn plan(opt:Options<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<V
 // Independent Markdown file transaction. The full workflow gate remains
 // mandatory for complete_workflow; standalone edits do not grant acceptance.
 use std::io::{self,Write};
-const TX_BOUNDARY:&str="Exact file write/readback only. Locks coordinate native writers sharing the backup root, not external editors. Rollback preserves later user changes and all possibly shared assets. No scientific acceptance or Zotero sync is inferred.";
+const TX_BOUNDARY:&str="Exact file write/readback. Native writers using the same user state directory coordinate by canonical vault identity. Rollback retains later edits and shared resources.";
 const NOTE_LIMIT:u64=32*1024*1024;
 const RESOURCE_LIMIT:u64=4*1024*1024*1024;
 fn hash(v:&Value)->Result<&str>{v.as_str().filter(|s|sha(s)).context("Actual SHA-256 required")}
@@ -225,7 +258,14 @@ fn copy_resource(src:&Path,h:&str,dst:&Path)->Result<Value>{
 }
 fn tx_lock(vault:&Path,backup:&Path)->Result<crate::check_write::TargetLock>{
     ensure!(!backup.starts_with(vault)&&!vault.starts_with(backup),"Use a separate existing backup root outside vault");
-    crate::check_write::lock_target(&backup.join(format!("vault-{}",files::digest(path_text(vault)?.as_bytes()))))
+    #[cfg(not(test))]
+    let state=crate::user_profile::state_root()?;
+    #[cfg(test)]
+    let state=tests::transaction_state_root()?;
+    crate::pipeline::ensure_outside_vault(&state.join("publication.lock"))?;
+    let directory=crate::check_write::ensure_state_path(&state)?;
+    let id=files::digest(key(&path_text(&actual_root(vault)?)?).as_bytes());
+    crate::check_write::lock_target(&directory.join(format!("publication-{id}")))
 }
 pub struct CommitOptions<'a>{
     pub vault:&'a Path,pub backup_root:&'a Path,pub literature_relative:&'a str,pub assets_relative:&'a str,
@@ -233,14 +273,34 @@ pub struct CommitOptions<'a>{
     pub resources:&'a Value,pub authorized:bool,pub scope:&'a str,pub workflow_run:Option<(&'a Path,&'a str)>,
 }
 pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+    ensure!(matches!(opt.scope,"standalone_markdown"|"complete_workflow"),"Edition publication requires the checked publisher");
+    commit_with_source(opt,None,&mut progress)
+}
+fn commit_with_source(opt:CommitOptions<'_>,source:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
     ensure!(opt.authorized,"Explicit write authorization required");
-    ensure!(matches!(opt.scope,"standalone_markdown"|"complete_workflow")&&sha(opt.candidate_sha)&&opt.expected_existing_sha.is_none_or(sha),"Explicit scope and SHA-256 preconditions required");
+    ensure!(matches!(opt.scope,"standalone_markdown"|"complete_workflow"|"source_note"|"translated_note")&&sha(opt.candidate_sha)&&opt.expected_existing_sha.is_none_or(sha),"Explicit scope and SHA-256 preconditions required");
+    ensure!((opt.scope=="translated_note")==source.is_some(),"Translation requires the published source receipt");
     let root=actual_root(opt.vault)?;actual_root(&root.join(".obsidian"))?;
     let backup=actual_root(opt.backup_root)?;let _lock=tx_lock(&root,&backup)?;
-    let lit=target(&root,opt.literature_relative,true)?;ensure!(lit.is_dir(),"Existing literature root required");
-    let assets=target(&root,opt.assets_relative,true)?;ensure!(assets!=lit&&assets.starts_with(&lit),"Asset root must lie inside literature root");
+    let lit=target(&root,opt.literature_relative,true)?;
+    let assets=target(&root,opt.assets_relative,true)?;ensure!(!within(&lit,&assets)?,"The note root cannot lie inside the shared asset directory");
+    if matches!(opt.scope,"source_note"|"translated_note"){
+        ensure!(crate::user_profile::edition_root(&root,opt.scope)?==opt.literature_relative,"Publication must use the confirmed edition root");
+    }
     let dst=target(&root,opt.note_relative,false)?;
-    ensure!(dst.starts_with(&lit)&&!dst.starts_with(&assets)&&dst.extension().is_some_and(|e|e=="md"),"Only scoped Markdown target");
+    let verify_source=||->Result<()>{
+        if let Some(binding)=source{
+            let source=verify_source_publication(&root,binding)?;
+            let published=path(&source["note"]["path"])?;
+            let original_root=target(&root,source["literature_relative"].as_str().context("Original root")?,true)?;
+            let a=directory_identity(&lit)?;let b=directory_identity(&original_root)?;
+            ensure!(!a.starts_with(&b)&&!b.starts_with(&a),"Source and translation roots must be disjoint");
+            ensure!(directory_identity(&published)?.strip_prefix(&b)?==directory_identity(&dst)?.strip_prefix(&a)?,"Translated collection path and filename must mirror the published source");
+        }
+        Ok(())
+    };
+    verify_source()?;
+    ensure!(within(&dst,&lit)?&&!within(&dst,&assets)?&&dst.extension().is_some_and(|e|e=="md"),"Only scoped Markdown target");
     crate::check_write::no_link(opt.candidate)?;let cp=files::canonical(opt.candidate)?;
     ensure!(!cp.starts_with(&root),"Independent candidate outside vault required");
     let(raw,cb)=bounded(&cp,opt.candidate_sha)?;
@@ -258,7 +318,10 @@ pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->
         ensure!(r["preconditions_ready"]==true&&r["candidate"]==cb,"Complete workflow is not ready");Some(r)
     }else{ensure!(opt.workflow_run.is_none(),"Standalone scope cannot claim full workflow");None};
     let mut embeds=BTreeSet::new();
-    for(href,_,_)in inventory::inspect(text)?.resources{
+    for(href,_,syntax)in inventory::inspect(text)?.resources{
+        if matches!(opt.scope,"source_note"|"translated_note"){
+            ensure!(syntax=="wiki","Paired notes require vault-root-relative wiki media embeds");
+        }
         let decoded=percent_encoding::percent_decode_str(&href).decode_utf8()?.into_owned();
         ensure!(!decoded.contains(['#','?']),"Actual relative resource path required");relative(&decoded)?;embeds.insert(decoded);
     }
@@ -266,7 +329,7 @@ pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->
     for r in opt.resources.as_array().filter(|a|a.len()<=4096).context("Explicit resource list required")?{
         let rel=r["relative_path"].as_str().context("Resource relative path")?;
         ensure!(embeds.contains(rel)&&!rows.contains_key(rel),"Resource must match one actual embed");
-        let dest=target(&root,rel,false)?;ensure!(dest.starts_with(&assets),"Resource outside asset root");
+        let dest=target(&root,rel,false)?;ensure!(within(&dest,&assets)?,"Resource outside asset root");
         let h=hash(&r["expected_source_sha256"])?;
         let expected=prior(r.get("expected_existing_sha256").context("Explicit prior hash or null")?)?;
         let current=verify_prior(&dest,expected)?;
@@ -281,6 +344,16 @@ pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->
         rows.insert(rel.into(),json!({"relative_path":rel,"source":source,"expected_sha256":h,"before":current,"action":if expected.is_some(){"reuse"}else{"create"}}));
     }
     ensure!(rows.keys().eq(embeds.iter()),"Every actual embed needs explicit resource disposition");
+    if let Some(binding)=source{
+        let published=verify_source_publication(&root,binding)?;
+        let resources=published["resources"].as_array().context("Source resource list")?;
+        ensure!(resources.len()==rows.len(),"Translated note media differ from the published source");
+        for asset in resources{
+            let rel=asset["relative_path"].as_str().context("Source media path")?;
+            ensure!(rows.get(rel).is_some_and(|row|row["expected_sha256"]==asset["expected_sha256"]&&row["action"]=="reuse"),
+                "Translation must reuse published source media: {rel}");
+        }
+    }
     if let Some(r)=&full{
         let assets=r["resources"].as_array().context("Full workflow resources")?;ensure!(assets.len()==rows.len(),"Full resource coverage differs");
         for a in assets{let r=rows.get(a["relative_path"].as_str().context("Resource path")?).context("Unplanned asset")?;
@@ -293,7 +366,7 @@ pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->
     }else{None};
     let new=new_bytes(&tx.join("candidate.md"),&raw)?;
     let plan=json!({"schema_version":1,"kind":"markdown_file_transaction","vault_root":path_text(&root)?,"backup_root":path_text(&backup)?,
-        "scope":opt.scope,"note_relative":opt.note_relative,"literature_relative":opt.literature_relative,"assets_relative":opt.assets_relative,
+        "scope":opt.scope,"source_publication":source,"note_relative":opt.note_relative,"literature_relative":opt.literature_relative,"assets_relative":opt.assets_relative,
         "before":before,"before_copy":old,"candidate":cb,"candidate_copy":new,"resources":rows.values().collect::<Vec<_>>(),
         "workflow_inspection":full,"boundary":TX_BOUNDARY});
     let pb=journal(&tx.join("transaction.json"),&plan)?;
@@ -313,6 +386,7 @@ pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->
         }
         for(rel,r)in &rows{verify_prior(&target(&root,rel,false)?,Some(hash(&r["expected_sha256"])?))?;}
         ensure!(check_ledger::bind_file(&cp)?==cb,"Candidate changed before note publication");
+        verify_source()?;
         let dest=parents(&root,opt.note_relative)?;verify_prior(&dest,opt.expected_existing_sha)?;
         journal(&tx.join("note-intent.json"),&json!({"target":path_text(&dest)?,"sha256":opt.candidate_sha}))?;
         let after=if let Some(h)=opt.expected_existing_sha{replace_note(&dest,h,&raw)?}else{new_bytes(&dest,&raw)?};
@@ -320,6 +394,7 @@ pub fn commit(opt:CommitOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->
         let readback=properties::audit_write(&cp,&dest)?;
         ensure!(readback["checks"]["WRITE-A04"]["status"]=="passed"&&readback["checks"]["WRITE-A05"]["status"]=="passed","Actual readback audit failed");
         for(rel,r)in &rows{verify_prior(&target(&root,rel,false)?,Some(hash(&r["expected_sha256"])?))?;}
+        verify_source()?;
         progress(rows.len()+1,rows.len()+1,"read back actual note and assets");
         Ok(json!({"schema_version":1,"status":"verified_file_write","transaction":pb,"backup_directory":path_text(&tx)?,"note":after,
             "created_resources":created,"reused_resources":reused,"readback":readback,"scope":opt.scope,
@@ -339,8 +414,22 @@ fn rollback_locked(plan:&Value,tx:&Path,root:&Path)->Result<Value>{
     let rel=plan["note_relative"].as_str().context("Note relative path")?;
     let lit=target(root,plan["literature_relative"].as_str().context("Literature root")?,true)?;
     let assets=target(root,plan["assets_relative"].as_str().context("Asset root")?,true)?;
+    ensure!(!within(&lit,&assets)?,"Invalid rollback asset scope");
     let dst=target(root,rel,false)?;
-    ensure!(dst.starts_with(&lit)&&!dst.starts_with(&assets)&&dst.extension().is_some_and(|e|e=="md"),"Invalid rollback scope");
+    if plan["scope"]=="translated_note"{
+        let binding=&plan["source_publication"];
+        let (bytes,_)=bounded(&path(&binding["path"])?,hash(&binding["sha256"])?)?;
+        let receipt=crate::parse_json(std::str::from_utf8(&bytes)?)?;
+        let tx=&receipt["transaction"];
+        let (bytes,_)=bounded(&path(&tx["path"])?,hash(&tx["sha256"])?)?;
+        let original=crate::parse_json(std::str::from_utf8(&bytes)?)?;
+        ensure!(original["scope"]=="source_note"&&actual_root(&path(&original["vault_root"])?)?==root,"Invalid original publication scope");
+        let source_root=target(root,original["literature_relative"].as_str().context("Source root")?,true)?;
+        let source_note=target(root,original["note_relative"].as_str().context("Source note")?,false)?;
+        let a=directory_identity(&source_root)?;let b=directory_identity(&lit)?;
+        ensure!(!a.starts_with(&b)&&!b.starts_with(&a)&&directory_identity(&dst)?.strip_prefix(&b)?==directory_identity(&source_note)?.strip_prefix(&a)?,"Invalid paired rollback destination");
+    }
+    ensure!(within(&dst,&lit)?&&!within(&dst,&assets)?&&dst.extension().is_some_and(|e|e=="md"),"Invalid rollback scope");
     let before=plan["before"]["sha256"].as_str();let after=hash(&plan["candidate"]["sha256"])?;
     let current=record(&dst)?;let marker=tx.join("note-applied.json");
     let state=if current.as_ref().and_then(|b|b["sha256"].as_str())==before{"already_restored_or_not_written"}
@@ -362,7 +451,7 @@ fn rollback_locked(plan:&Value,tx:&Path,root:&Path)->Result<Value>{
     let mut retained=vec![];
     for r in plan["resources"].as_array().context("Original resource list")?{
         let rel=r["relative_path"].as_str().context("Relative path")?;
-        let p=target(root,rel,false)?;ensure!(p.starts_with(&assets),"Asset outside original scope");
+        let p=target(root,rel,false)?;ensure!(within(&p,&assets)?,"Asset outside original scope");
         if let Some(b)=record(&p)?{retained.push(json!({"relative_path":rel,"file":b,"reason":"May be shared; never delete automatically"}));}
     }
     Ok(json!({"note_disposition":state,"current_note":record(&dst)?,"retained_resources":retained,
@@ -426,7 +515,7 @@ fn choose_disambiguated_rel(
     for cand in attempts{
         if used.contains(&cand){continue;}
         let Ok(dst)=target(root,&cand,false) else {continue;};
-        if !dst.starts_with(assets){continue;}
+        if !within(&dst,assets)?{continue;}
         let dst_ok=match record(&dst)?{
             None=>true,
             Some(b)=>b["sha256"].as_str()==Some(src_sha),
@@ -518,15 +607,17 @@ fn rewrite_embed_links(text:&str,rewrites:&BTreeMap<String,String>)->Result<Stri
 }
 
 pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+    plan_edition(opt,None,&mut progress)
+}
+fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
     if let Some(h)=opt.expected_existing_sha{ensure!(sha(h),"Expected target SHA-256 must be an actual digest");}
     let root=actual_root(opt.vault).with_context(||format!("Invalid vault_root {}",opt.vault.display()))?;
     ensure!(actual_root(&root.join(".obsidian"))?.starts_with(&root),"Confirm an actual vault root");
     let lit=target(&root,opt.literature_relative,true)?;
-    ensure!(lit.is_dir(),"Confirmed literature directory must exist: {}",lit.display());
     let assets=target(&root,opt.assets_relative,true)?;
-    ensure!(assets.starts_with(&lit)&&assets!=lit,"Confirm separate asset directory within literature root: {}",assets.display());
+    ensure!(!within(&lit,&assets)?,"The note root cannot lie inside the shared asset directory: {}",assets.display());
     let note=target(&root,opt.note_relative,false)?;
-    ensure!(note.starts_with(&lit)&&!note.starts_with(&assets)&&note.extension().is_some_and(|v|v=="md"),
+    ensure!(within(&note,&lit)?&&!within(&note,&assets)?&&note.extension().is_some_and(|v|v=="md"),
         "Note target must be a Markdown file within the literature root, outside assets");
     let backup=opt.backup_root.map(|b|->Result<PathBuf>{
         crate::pipeline::ensure_outside_vault(&b.join("probe"))?;
@@ -538,9 +629,9 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
     crate::check_write::no_link(opt.candidate)?;
     let cp=files::canonical(opt.candidate).with_context(||format!("Invalid candidate_path {}",opt.candidate.display()))?;
     ensure!(!cp.starts_with(&root)&&cp!=note,"Candidate must be an independent vault-external file: {}",cp.display());
-    let rr=actual_root(opt.resource_root).with_context(||format!("Invalid resource_root {}",opt.resource_root.display()))?;
-    ensure!(!rr.starts_with(&root),"Resource root must remain outside vault: {}",rr.display());
-    let flat_asset_dir=opt.asset_source_dir.map(|d|->Result<PathBuf>{
+    let rr=if source.is_some(){root.clone()}else{actual_root(opt.resource_root)?};
+    ensure!(source.is_some()||!rr.starts_with(&root),"Resource staging root must remain outside vault");
+    let flat_asset_dir=opt.asset_source_dir.filter(|_|source.is_none()).map(|d|->Result<PathBuf>{
         let d=actual_root(d).with_context(||format!("Invalid asset_source_dir {}",d.display()))?;
         ensure!(!d.starts_with(&root)&&!root.starts_with(&d),"asset_source_dir must remain outside vault: {}",d.display());
         Ok(d)
@@ -587,7 +678,7 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
         relative(&decoded)?;
         embeds.entry(decoded).or_default().push(line);
     }
-    let can_rewrite=!has_crlf&&findings.iter().all(|f|f["code"]!="CANDIDATE_PROPERTIES"&&f["code"]!="CANDIDATE_VALIDATION_ERROR");
+    let can_rewrite=source.is_none()&&!has_crlf&&findings.is_empty();
     let mut used_rels:BTreeSet<String>=embeds.keys().cloned().collect();
     let mut rewrites=BTreeMap::<String,String>::new();
     let mut rewritten_assets=Vec::new();
@@ -596,8 +687,13 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
     let n=embeds.len();
     for(i,(href,lines))in embeds.into_iter().enumerate(){
         let dst=target(&root,&href,false)?;
-        ensure!(dst.starts_with(&assets),"Embed outside declared vault asset directory");
+        ensure!(within(&dst,&assets)?,"Embed outside declared vault asset directory");
         let src=target(&rr,&href,false)?;
+        if let Some(published)=source{
+            let row=published["resources"].as_array().context("Source resource list")?.iter()
+                .find(|r|r["relative_path"]==href).context("Embed absent from published source")?;
+            verify_prior(&dst,Some(hash(&row["expected_sha256"])?) )?;
+        }
         let (source,src_actual)=match record(&src)?{
             Some(s)=>(s,src.clone()),
             None=>{
@@ -670,7 +766,7 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
         }));
         commit_resources.push(json!({
             "relative_path":final_rel,
-            "source_path":final_src["path"],
+            "source_path":if source.is_object()&&src_actual==dst{Value::Null}else{final_src["path"].clone()},
             "expected_source_sha256":src_sha,
             "expected_existing_sha256":final_prior.as_ref().map(|p|p["sha256"].clone()).unwrap_or(Value::Null),
             "reuse_existing":reuse_existing,
@@ -678,7 +774,7 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
         }));
         progress(i+1,n,"plan standalone vault publication resources");
     }
-    if !rewrites.is_empty(){
+    if findings.is_empty() && !rewrites.is_empty(){
         let rewritten_text=rewrite_embed_links(&text,&rewrites)?;
         let post_inv=inventory::inspect(&rewritten_text)?;
         for(rem_href,_,_)in &post_inv.resources{
@@ -686,15 +782,9 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
             ensure!(!rewrites.contains_key(&decoded),"Failed to rewrite all instances of conflicting asset {decoded}");
         }
         // An immutable pipeline output may also be supplied directly as the candidate.
-        let result_file=cp.with_file_name("result.json");
-        if cp.file_name().is_some_and(|name|name=="normalized.md") && result_file.is_file(){
-            let staged=rr.join(format!("z2o-rewritten-{}.md",files::digest(rewritten_text.as_bytes())));
-            crate::pipeline::publish(&staged,rewritten_text.as_bytes())?;
-            candidate=check_ledger::bind_file(&staged)?;
-        }else{
-            crate::pipeline::publish_replace(&cp,rewritten_text.as_bytes())?;
-            candidate=check_ledger::bind_file(&cp)?;
-        }
+        let staged=rr.join(format!("z2o-rewritten-{}.md",files::digest(rewritten_text.as_bytes())));
+        crate::pipeline::publish(&staged,rewritten_text.as_bytes())?;
+        candidate=check_ledger::bind_file(&staged)?;
     }
     ensure!(record(&note)?==existing,"Note target changed during read-only planning");
     let mut commit_kwargs=serde_json::Map::new();
@@ -727,7 +817,7 @@ pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usi
         "schema_version":1,
         "scope":"standalone_markdown",
         "candidate":candidate,
-        "candidate_rewritten":!rewrites.is_empty(),
+        "candidate_rewritten":ready&&!rewrites.is_empty(),
         "rewritten_assets":rewritten_assets,
         "vault_root":path_text(&root)?,
         "literature_root":path_text(&lit)?,
@@ -780,16 +870,58 @@ pub(crate) fn verify_acceptance(receipt:&Path,candidate_sha:&str)->Result<Value>
 pub fn publish_standalone(opt:PublishStandaloneOptions<'_>,progress:impl FnMut(usize,usize,&str))->Result<Value>{
     publish_standalone_checked(opt,None,progress)
 }
+pub(crate) fn verify_source_publication(vault:&Path,binding:&Value)->Result<Value>{
+    let root=actual_root(vault)?;
+    let receipt=path(&binding["path"])?;
+    let (bytes,_)=bounded(&receipt,hash(&binding["sha256"])?)?;
+    let result=crate::parse_json(std::str::from_utf8(&bytes)?)?;
+    ensure!(result["scope"]=="source_note"&&result["status"]=="verified_file_write","Expected a verified source-note publication receipt");
+    let tx=&result["transaction"];
+    let (bytes,_)=bounded(&path(&tx["path"])?,hash(&tx["sha256"])?)?;
+    let plan=crate::parse_json(std::str::from_utf8(&bytes)?)?;
+    ensure!(plan["scope"]=="source_note"&&actual_root(&path(&plan["vault_root"])?)?==root,"Source receipt belongs to a different vault or role");
+    let note=target(&root,plan["note_relative"].as_str().context("Source note relative path")?,false)?;
+    ensure!(record(&note)?.as_ref()==Some(&result["note"])&&result["note"]["sha256"]==plan["candidate"]["sha256"],"Published source note changed");
+    let assets=target(&root,plan["assets_relative"].as_str().context("Source media root")?,true)?;
+    let literature=target(&root,plan["literature_relative"].as_str().context("Source note root")?,true)?;
+    ensure!(within(&note,&literature)?&&!within(&note,&assets)?&&!directory_identity(&literature)?.starts_with(directory_identity(&assets)?),"Original source note outside its publication scope");
+    let resources=plan["resources"].as_array().context("Source resource list")?;
+    for row in resources{
+        let dst=target(&root,row["relative_path"].as_str().context("Source media path")?,false)?;
+        ensure!(within(&dst,&assets)?,"Source publication media scope changed");
+        verify_prior(&dst,Some(hash(&row["expected_sha256"]) ?))?;
+    }
+    let snapshot=&plan["candidate_copy"];
+    ensure!(snapshot["sha256"]==result["note"]["sha256"],"Published source snapshot differs from the note");
+    bounded(&path(&snapshot["path"])?,hash(&snapshot["sha256"])?)?;
+    Ok(json!({"status":"source_published","note":result["note"],"literature_relative":plan["literature_relative"],"translation_input":snapshot,"receipt":binding,"resources":resources}))
+}
 pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receipt:Option<&Path>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+    publish_edition(opt,receipt,"standalone_markdown",None,None,&mut progress)
+}
+pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&Path>,role:&str,source:Option<&Value>,previous:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
     ensure!(opt.authorized,"Explicit write authorization required (authorized=true)");
+    ensure!(matches!(role,"standalone_markdown"|"source_note"|"translated_note"),"Unknown publication role");
+    ensure!(role=="standalone_markdown"||receipt.is_some(),"Edition publication requires the candidate acceptance receipt");
+    ensure!((role=="translated_note")==source.is_some(),"Translation requires the same source receipt used to start translation");
     let root=actual_root(opt.vault).with_context(||format!("Invalid vault_root {}",opt.vault.display()))?;
+    if role!="standalone_markdown" && opt.expected_existing_sha.is_some(){
+        let prior=previous.context("Updating an edition requires the previous publication receipt")?;
+        let (raw,_)=bounded(&path(&prior["path"])?,hash(&prior["sha256"])?)?;
+        let prior=crate::parse_json(std::str::from_utf8(&raw)?)?;
+        let dst=target(&root,opt.note_relative,false)?;
+        ensure!(prior["status"]=="verified_file_write" && prior["scope"]==role &&
+            prior["note"]["path"]==path_text(&dst)? && prior["note"]["sha256"].as_str()==opt.expected_existing_sha,
+            "Previous publication receipt does not match this edition and expected note bytes");
+    }
     crate::pipeline::ensure_outside_vault(&opt.backup_root.join("probe"))?;
     if !opt.backup_root.exists(){fs::create_dir_all(opt.backup_root).with_context(||format!("Create backup_root {}",opt.backup_root.display()))?;}
     if let Some(rep)=opt.report_output{
         crate::pipeline::ensure_outside_vault(rep)?;
         ensure!(!rep.starts_with(&root),"report_output must remain outside vault");
     }
-    let plan=plan_standalone(StandalonePlanOptions{
+    let published=source.map(|binding|verify_source_publication(&root,binding)).transpose()?;
+    let plan=plan_edition(StandalonePlanOptions{
         vault:&root,
         literature_relative:opt.literature_relative,
         assets_relative:opt.assets_relative,
@@ -800,9 +932,9 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
         backup_root:Some(opt.backup_root),
         expected_existing_sha:opt.expected_existing_sha,
         reuse_identical_assets:opt.reuse_identical_assets,
-        disambiguate_conflicts:opt.disambiguate_conflicts,
+        disambiguate_conflicts:source.is_none()&&opt.disambiguate_conflicts,
         commit_request_output:None,
-    },&mut progress)?;
+    },published.as_ref(),&mut progress)?;
     if plan["preconditions_ready"]!=true{
         anyhow::bail!("Standalone publish preconditions failed: {}",serde_json::to_string_pretty(&plan["findings"])?);
     }
@@ -811,7 +943,16 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
     let cand_sha=kwargs["expected_candidate_sha256"].as_str().context("planned candidate_sha256")?;
     let acceptance=receipt.map(|path|verify_acceptance(path,cand_sha)).transpose()
         .with_context(||format!("Check acceptance for planned candidate {}",cand_path.display()))?;
-    let commit_res=commit(CommitOptions{
+    if role!="standalone_markdown"{
+        let receipt=receipt.context("Edition acceptance receipt")?;
+        let result=crate::pipeline::read_json(receipt)?;
+        let request=receipt.parent().context("Acceptance directory")?.join("request.json");
+        let (data,_)=bounded(&request,hash(&result["outputs"]["request.json"]["sha256"])?)?;
+        let request=crate::parse_json(std::str::from_utf8(&data)?)?;
+        ensure!(request["preserve_source_language"].as_bool().unwrap_or(false)==(role=="source_note") &&
+            request.get("source_publication")==source,"Candidate acceptance belongs to a different edition or source publication");
+    }
+    let commit_res=commit_with_source(CommitOptions{
         vault:&root,
         backup_root:opt.backup_root,
         literature_relative:opt.literature_relative,
@@ -822,9 +963,9 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
         expected_existing_sha:opt.expected_existing_sha,
         resources:&kwargs["resources"],
         authorized:true,
-        scope:"standalone_markdown",
+        scope:role,
         workflow_run:None,
-    },progress)?;
+    },source,progress)?;
     ensure!(commit_res["status"]=="verified_file_write","Standalone commit failed: {}",commit_res["error"]);
 
     let target_path=commit_res["note"]["path"].as_str().unwrap_or("");
@@ -858,6 +999,8 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
     Ok(json!({
         "schema_version":1,
         "status":commit_res["status"],
+        "publication_state":match role{"source_note"=>"source_published","translated_note"=>"translation_published",_=>"published"},
+        "source_publication":if role=="source_note"{&commit_res["receipt"]}else{source.unwrap_or(&Value::Null)},
         "vault_write_verified":true,
         "full_workflow_accepted":commit_res["full_workflow_accepted"],
         "acceptance":acceptance,
@@ -876,7 +1019,50 @@ pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receip
 #[cfg(test)]
 mod tests{
     use super::*;
-    use tempfile::tempdir;
+    thread_local! {
+        static TRANSACTION_TEST_HOME:std::cell::RefCell<Option<PathBuf>>=const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn transaction_state_root()->Result<PathBuf>{
+        TRANSACTION_TEST_HOME.with(|home|crate::user_profile::state_root_from(home.borrow().clone()))
+    }
+    struct PublicationFixture(tempfile::TempDir);
+    impl PublicationFixture{
+        fn new()->Self{
+            let project=Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            let directory=tempfile::tempdir_in(project).unwrap();
+            TRANSACTION_TEST_HOME.with(|state|assert!(state.replace(Some(directory.path().join("home"))).is_none()));
+            Self(directory)
+        }
+        fn path(&self)->&Path{self.0.path()}
+    }
+    impl Drop for PublicationFixture{
+        fn drop(&mut self){TRANSACTION_TEST_HOME.with(|state|{state.take();});}
+    }
+    #[test]
+    fn translation_start_rechecks_source_note_and_supplement_media() {
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tmp=tempfile::tempdir_in(root).unwrap();
+        let vault=tmp.path().join("vault");
+        for dir in [".obsidian","source","media"] { fs::create_dir_all(vault.join(dir)).unwrap(); }
+        let note=new_bytes(&vault.join("source/paper.md"),b"![[media/figS1.png]]\n![[media/videoS1.mp4]]\n").unwrap();
+        let copy=new_bytes(&tmp.path().join("source.md"),&fs::read(vault.join("source/paper.md")).unwrap()).unwrap();
+        let mut resources=Vec::new();
+        for file in ["media/figS1.png","media/videoS1.mp4"] {
+            let b=new_bytes(&vault.join(file),file.as_bytes()).unwrap();
+            resources.push(json!({"relative_path":file,"expected_sha256":b["sha256"]}));
+        }
+        let transaction=journal(&tmp.path().join("transaction.json"),&json!({"scope":"source_note",
+            "vault_root":vault,"literature_relative":"source","note_relative":"source/paper.md","assets_relative":"media",
+            "candidate":copy,"candidate_copy":copy,"resources":resources})).unwrap();
+        let receipt=journal(&tmp.path().join("write-receipt.json"),&json!({"status":"verified_file_write",
+            "scope":"source_note","transaction":transaction,"note":note})).unwrap();
+        assert_eq!(verify_source_publication(&vault,&receipt).unwrap()["translation_input"],copy);
+        fs::write(vault.join("media/videoS1.mp4"),b"edited").unwrap();
+        assert!(verify_source_publication(&vault,&receipt).is_err());
+        fs::write(vault.join("media/videoS1.mp4"),b"media/videoS1.mp4").unwrap();
+        fs::write(vault.join("source/paper.md"),b"manual edit").unwrap();
+        assert!(verify_source_publication(&vault,&receipt).is_err());
+    }
 
     #[test]
     fn publish_requires_the_candidate_and_acceptance_bound_by_the_receipt(){
@@ -901,7 +1087,7 @@ mod tests{
     }
     #[test]
     fn standalone_planner_reuses_identical_disambiguates_conflicts_and_commits(){
-        let dir=tempdir().unwrap();
+        let dir=PublicationFixture::new();
         let vault=dir.path().join("vault");
         let backup=dir.path().join("backup");
         let work=dir.path().join("work");
@@ -959,7 +1145,9 @@ mod tests{
 
         let new_rel=plan["rewritten_assets"][0]["to"].as_str().unwrap();
         assert!(new_rel.starts_with("03_Literature/Assets/Paper/diff-"));
-        assert!(fs::read_to_string(&cand).unwrap().contains(new_rel));
+        assert!(!fs::read_to_string(&cand).unwrap().contains(new_rel));
+        let planned_path=path(&plan["commit_request"]["kwargs"]["candidate_path"]).unwrap();
+        assert!(fs::read_to_string(&planned_path).unwrap().contains(new_rel));
 
         // Commit using the planned resources
         let kwargs=&plan["commit_request"]["kwargs"];
@@ -969,7 +1157,7 @@ mod tests{
             literature_relative:"03_Literature",
             assets_relative:"03_Literature/Assets",
             note_relative:"03_Literature/Paper.md",
-            candidate:&cand,
+            candidate:&planned_path,
             candidate_sha:kwargs["expected_candidate_sha256"].as_str().unwrap(),
             expected_existing_sha:None,
             resources:&kwargs["resources"],
@@ -986,7 +1174,7 @@ mod tests{
 
     #[test]
     fn publish_standalone_auto_creates_backup_resolves_flat_assets_and_writes_report(){
-        let dir=tempdir().unwrap();
+        let dir=PublicationFixture::new();
         let vault=dir.path().join("vault");
         let missing_backup=dir.path().join("new-backups/tx");
         let work=dir.path().join("work");

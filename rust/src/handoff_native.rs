@@ -366,12 +366,15 @@ impl Ctx{
                 "citation"=>u["references"].as_array().unwrap().iter().map(|r|r.as_str().unwrap().to_owned()).collect(),
                 "cross_reference"=>BTreeSet::from([u["target_unit"].as_str().unwrap().to_owned()]),_=>continue
             };
-            ensure!(calls.get(id)==Some(&wanted),"MAP_CALL_COVERAGE: {id}");
+            require_call_coverage(id,calls.get(id),&wanted)?;
         }
         let mut v=json!({"schema_version":1,"bindings":self.common,"status":"extracted","review_status":"pending","source_fidelity":"not_assessed",
             "boundary":BOUNDARY,"anchors":anchors,"unresolved":unresolved});
         for(k,rows)in out{v[k]=json!(rows);}Ok(v)
     }
+}
+pub(crate) fn require_call_coverage<T:PartialEq+?Sized>(id:&str,actual:Option<&T>,expected:&T)->Result<()>{
+    ensure!(actual==Some(expected),"MAP_CALL_COVERAGE: {id}");Ok(())
 }
 fn owner(targets:&BTreeMap<String,Span>,span:Span)->Option<&str>{
     let mut result=None;let mut size=usize::MAX;

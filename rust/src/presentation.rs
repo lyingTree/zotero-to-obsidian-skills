@@ -201,19 +201,24 @@ fn sheets(data:&Value)->Vec<&Value>{
     if data["version"]==3{data["sheets"].as_array().map(|s|s.iter().collect()).unwrap_or_default()}else{vec![data]}
 }
 fn table_scan(data:&Value,line:usize,out:&mut Vec<Prompt>)->Result<()>{
-    for sheet in sheets(data){
+    let mut titles=sheets(data);
+    if data["version"]==3{titles.insert(0,data);}
+    for sheet in &titles{
         if !sheet.is_object(){continue;}
         for field in ["title","footer"]{if let Some(s)=sheet[field].as_str(){scan(s,line,out)?;}}
         if let Some(columns)=sheet["columns"].as_array(){for c in columns{if let Some(s)=c["name"].as_str(){scan(s,line,out)?;}}}
         if let Some(rows)=sheet["rows"].as_array(){for row in rows{if let Some(cells)=row["cells"].as_object(){for v in cells.values(){if let Some(s)=v.as_str(){scan(s,line,out)?;}}}}}
     }
-    for (i,sheet) in sheets(data).into_iter().enumerate(){
+    for (i,sheet) in titles.into_iter().enumerate(){
         let Some(title)=sheet["title"].as_str()else{continue;};
-        let location=format!("第{}张工作表",i+1);
+        let location=if data["version"]==3&&i==0{"工作簿".into()}else{format!("第{}张工作表",if data["version"]==3{i}else{i+1})};
         let title=visible(title)?.trim().to_owned();if title.is_empty(){continue;}
         let plain=replace(re!(r"(?<!\\)(?:\*\*|__)"),&title,"")?.trim_start().to_owned();
+        if data["version"]==3 && !re!(r"(?i)^(?:表|图|table\s+)\s*(?:[A-Z]?\d+|[IVXLCDM]+\b)").is_match(&plain)?{
+            continue;
+        }
         let mut label=None;
-        for r in [re!(r"^(?P<kind>表)(?P<number>[^：:\r\n]+)(?=[:：])"),re!(r"^(?P<kind>图)(?P<number>[^\r\n]+?)(?=内表格)"),re!(r"^(?P<kind>表|图)(?P<number>[A-Za-z0-9](?:\\.|[A-Za-z0-9.()_ -])*)")]{
+        for r in [re!(r"(?i)^(?P<kind>Table\s+)(?P<number>[A-Z]?\d+(?:\.\d+)*|[IVXLCDM]+)\b"),re!(r"^(?P<kind>表)(?P<number>[^：:\r\n]+)(?=[:：])"),re!(r"^(?P<kind>图)(?P<number>[^\r\n]+?)(?=内表格)"),re!(r"^(?P<kind>表|图)(?P<number>[A-Za-z0-9](?:\\.|[A-Za-z0-9.()_ -])*)")]{
             if let Some(c)=r.captures(&plain)?{label=Some(c);break;}
         }
         let strong=re!(r"^(?P<marker>\*\*|__)(?P<label>.+?)\k<marker>").captures(&title)?;

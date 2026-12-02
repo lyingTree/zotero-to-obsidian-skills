@@ -43,6 +43,8 @@ Windows 启动器支持 `$requestJson | & $bootstrap -SkillFile $skill -Run @('i
 
 ## 五阶段驱动脚本
 
+原文 `finish` 使用 `publication_role=source_note`，回读后保存 `summary.source_publication`。译前向 `start-translation` 传 `vault_root`、`source_publication`，按返回的 `translation_input` 哈希读取快照。译文 `finish` 传 `publication_role=translated_note` 及同一凭证。更新已发布版本时，同时传该版 `previous_publication`（前次的 `publication_receipt`）与前次回执的 `expected_existing_sha256`。
+
 单篇新任务固定使用 `scripts/run-paper-stage.ps1`，不再手工拼请求。脚本每次调用生成独占 `work/stage-runs/<run-id>-<stage>/request-*.json` 与 `result-*.json`，失败即停并打印 stderr 尾部；它校验 `-Runtime --version`，且只接受本次 prepare 的 `result.json` 作为后续 `prepare_result`。正常路径无需 `describe`/`list`/`help`。
 
 ```powershell

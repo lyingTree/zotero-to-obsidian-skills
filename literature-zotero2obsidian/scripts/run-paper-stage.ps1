@@ -48,7 +48,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish','finish')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish','finish','start-translation')][string]$Stage,
     [Parameter(Mandatory)][string]$Runtime,
     [string]$WorkDir,
     [string]$InputFile,
@@ -321,11 +321,28 @@ try {
                 force_lf = $true
                 convert_markdown_tables = if ($null -ne $convert) { [bool]$convert } else { $true }
                 strip_display_trailing_punctuation = if ($null -ne $strip) { [bool]$strip } else { $true }
+                preserve_source_language = (Get-Field $input 'publication_role') -ne 'translated_note'
             }
             if ($null -ne $texStructure) {
                 $kwargs['contract'] = [ordered]@{ schema_version = 1; tex_structure = $texStructure }
+                $delivery = Get-Field $input 'section_delivery'
+                if ($null -ne $delivery) { $kwargs['contract']['section_delivery'] = $delivery }
+                $tables = Get-Field $input 'table_delivery'
+                if ($null -ne $tables) { $kwargs['contract']['table_delivery'] = $tables }
+            }
+            if ((Get-Field $input 'publication_role') -eq 'translated_note') {
+                $binding = Get-Field $input 'source_publication'
+                if (-not $binding) { throw 'Translated candidate check requires the source publication receipt used to start translation.' }
+                $kwargs['source_publication'] = $binding
+                $kwargs['resource_root'] = [string](Get-Field $input 'vault_root')
             }
             New-Request 'check' 'note_pipeline.process_markdown' @($candidate) $kwargs
+        }
+        'start-translation' {
+            $source = Get-Field $input 'source_publication'
+            $vault = [string](Get-Field $input 'vault_root')
+            if (-not $source -or -not $vault) { throw 'start-translation requires vault_root and source_publication' }
+            New-Request 'start-translation' 'vault_publish.start_translation' @($vault) @{source_publication=$source}
         }
         'publish' {
             if (-not $Authorized) { throw "publish requires explicit -Authorized" }
@@ -362,7 +379,11 @@ try {
                 }
                 $kwargs['acceptance_receipt'] = $acceptance
             }
-            foreach ($key in 'asset_source_dir','expected_existing_sha256','reuse_identical_assets','disambiguate_conflicts','report_output') {
+            $role = [string](Get-Field $input 'publication_role')
+            if (-not $role) { $role = 'source_note' }
+            if ($role -notin @('source_note','translated_note')) { throw 'Expected source_note or translated_note' }
+            $kwargs['publication_role'] = $role
+            foreach ($key in 'asset_source_dir','expected_existing_sha256','reuse_identical_assets','disambiguate_conflicts','report_output','source_publication','previous_publication') {
                 $value = Get-Field $input $key
                 if ($null -ne $value) { $kwargs[$key] = $value }
             }
@@ -381,6 +402,11 @@ try {
         $outPath = Join-Path $runRoot "stdout-$($entry.suffix).log"
         if ($entry.suffix -eq 'publish') {
             $location = $results['location']
+            $rootField = if ($entry.request.kwargs.publication_role -eq 'source_note') { 'source_relative' } else { 'translation_relative' }
+            if ($location.note_root_selection.requires_user_confirmation -ne $false -or
+                (Get-Field $location.note_root_selection $rootField) -cne $entry.request.kwargs.literature_relative) {
+                throw 'Confirm and save both source and translated note roots for this vault before publishing.'
+            }
             if ($location.asset_selection.requires_user_confirmation -ne $false -or
                 $location.asset_selection.assets_relative -cne $entry.request.kwargs.assets_relative -or
                 (Resolve-Path -LiteralPath $vault).Path -ne (Resolve-Path -LiteralPath $location.profile.paths.obsidian_vault_root).Path) {
@@ -416,7 +442,9 @@ try {
             $sel = Get-Field $r 'config_selection'
             $summary['configured'] = Get-Field $r 'status'
             $summary['asset_selection'] = Get-Field $r 'asset_selection'
-            $summary['requires_user_confirmation'] = (Get-Field $sel 'requires_user_confirmation') -or (Get-Field $summary['asset_selection'] 'requires_user_confirmation')
+            $summary['note_root_selection'] = Get-Field $r 'note_root_selection'
+            $summary['naming_plan'] = Get-Field $r 'naming_plan'
+            $summary['requires_user_confirmation'] = (Get-Field $sel 'requires_user_confirmation') -or (Get-Field $summary['asset_selection'] 'requires_user_confirmation') -or (Get-Field $summary['note_root_selection'] 'requires_user_confirmation')
             $summary['selection_status'] = Get-Field $sel 'status'
             $summary['selection_reason'] = Get-Field $sel 'reason'
             $summary['template_root'] = Get-Field $sel 'template_root'
@@ -493,7 +521,13 @@ try {
             $summary['backup_directory'] = Get-Field $commit 'backup_directory'
             $summary['readback'] = Get-Field $commit 'readback'
             $summary['scope'] = Get-Field $commit 'scope'
+            $summary['publication_state'] = Get-Field $r 'publication_state'
+            $summary['source_publication'] = Get-Field $r 'source_publication'
+            $summary['publication_receipt'] = Get-Field $commit 'receipt'
             $summary['acceptance'] = Get-Field $r 'acceptance'
+        }
+        'start-translation' {
+            $summary['source'] = $results['start-translation']
         }
     }
 

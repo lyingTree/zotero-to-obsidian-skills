@@ -273,6 +273,7 @@ pub const OPERATIONS: &[&str] = &[
     "vault_publish.plan",
     "vault_publish.plan_standalone",
     "vault_publish.publish_standalone",
+    "vault_publish.start_translation",
     "vault_publish.commit_markdown",
     "vault_publish.rollback",
     "check_records.CheckFinding.to_dict",
@@ -689,6 +690,8 @@ pub fn invoke(request: Value) -> Result<Value> {
             let write_to=c.option("write_normalized_to",Value::Null);
             let write_to=if write_to.is_null(){None}else{Some(path(&write_to)?)};
             let strip_punct=c.option("strip_display_trailing_punctuation",json!(false)).as_bool().context("strip_display_trailing_punctuation must be boolean")?;
+            let preserve_source_language=c.option("preserve_source_language",json!(false)).as_bool().context("preserve_source_language must be boolean")?;
+            let source_publication=c.option("source_publication",Value::Null);
             let force_lf=c.option("force_lf",json!(write_to.is_some())).as_bool().context("force_lf must be boolean")?;
             let convert_tables=c.option("convert_markdown_tables",json!(false)).as_bool().context("convert_markdown_tables must be boolean")?;
             let compact=c.option("compact",json!(false)).as_bool().context("compact must be boolean")?;
@@ -696,7 +699,8 @@ pub fn invoke(request: Value) -> Result<Value> {
             c.finish()?;
             let (result,timings)=pipeline::process_with_timings(source.as_deref(),&plan,&content,&output,&contract,root.as_deref(),
                 pipeline::ProcessOptions{write_normalized_to:write_to.as_deref(),strip_display_trailing_punctuation:strip_punct,
-                    force_lf,convert_markdown_tables:convert_tables},preflight,
+                    force_lf,convert_markdown_tables:convert_tables,preserve_source_language,
+                    source_publication:(!source_publication.is_null()).then_some(&source_publication)},preflight,
                 runtime_reports::throttled_progress)?;
             if compact && result["status"]!="needs_resources" {
                 json!({"schema_version":result["schema_version"],"status":result["status"],
@@ -724,8 +728,14 @@ pub fn invoke(request: Value) -> Result<Value> {
             let contract=c.optional_positional("contract",Value::Null)?;
             let root=c.option("resource_root",Value::Null);
             let root=if root.is_null(){None}else{Some(path(&root)?)};
-            let rendering=c.option("rendering",Value::Null);c.finish()?;
-            acceptance::accept(&candidate,&contract,root.as_deref(),&rendering)?
+            let rendering=c.option("rendering",Value::Null);
+            let preserve_source_language=c.option("preserve_source_language",json!(false)).as_bool().context("preserve_source_language must be boolean")?;
+            let strip_display_trailing_punctuation=c.option("strip_display_trailing_punctuation",json!(false)).as_bool().context("strip_display_trailing_punctuation must be boolean")?;
+            let normalize_line_endings=c.option("force_lf",json!(false)).as_bool().context("force_lf must be boolean")?;
+            c.finish()?;
+            acceptance::accept_cached(&candidate,&contract,root.as_deref(),&rendering,
+                normalize::Options{preserve_source_language,strip_display_trailing_punctuation,normalize_line_endings},
+                &mut acceptance::TextCache::default(),&mut serde_json::Map::new())?
         }
         "docx_source_inventory.read_docx" | "docx_source_inventory.prepare_docx_source" => {
             let p=path(&c.positional("path")?)?;let id=string(&c.positional("source_id")?,"source_id")?;
@@ -1566,6 +1576,11 @@ pub fn invoke(request: Value) -> Result<Value> {
         "vault_library.index" => {
             let root=path(&c.positional("vault_root")?)?;
             let lit=string(&c.positional("literature_relative")?,"literature_relative")?;
+            let role=c.option("publication_role",Value::Null);
+            let lit=if role.is_null(){lit}else{
+                let selected=user_profile::edition_root(&root,&string(&role,"publication_role")?)?;
+                ensure!(selected==lit,"Literature index must use the selected edition root");selected
+            };
             let exclude=c.option("excluded_relative",json!([]));
             let id=c.option("personal_library_id",Value::Null);
             let id=if id.is_null(){None}else{Some(id.as_u64().context("personal_library_id must be an actual integer ID")?)};
@@ -1677,6 +1692,12 @@ pub fn invoke(request: Value) -> Result<Value> {
                 disambiguate_conflicts:disambiguate,commit_request_output:req_out.as_deref(),
             },runtime_reports::throttled_progress)?
         }
+        "vault_publish.start_translation" => {
+            let vault=path(&c.positional("vault_root")?)?;
+            let source=c.required("source_publication")?;
+            c.finish()?;
+            vault_publish::verify_source_publication(&vault,&source)?
+        }
         "vault_publish.publish_standalone" => {
             let vault=path(&c.positional("vault_root")?)?;
             let backup=path(&c.required("backup_root")?)?;
@@ -1696,13 +1717,16 @@ pub fn invoke(request: Value) -> Result<Value> {
             let receipt=if receipt.is_null(){None}else{Some(path(&receipt)?)};
             let rep_out=c.option("report_output",Value::Null);
             let rep_out=if rep_out.is_null(){None}else{Some(path(&rep_out)?)};
+            let role=string(&c.option("publication_role",json!("standalone_markdown")),"publication_role")?;
+            let source=c.option("source_publication",Value::Null);
+            let previous=c.option("previous_publication",Value::Null);
             c.finish()?;
-            vault_publish::publish_standalone_checked(vault_publish::PublishStandaloneOptions{
+            vault_publish::publish_edition(vault_publish::PublishStandaloneOptions{
                 vault:&vault,backup_root:&backup,literature_relative:&literature,assets_relative:&assets,
                 note_relative:&note,candidate:&candidate,resource_root:&resource_root,asset_source_dir:asset_src.as_deref(),
                 expected_existing_sha:expected.as_deref(),reuse_identical_assets:reuse_identical,
                 disambiguate_conflicts:disambiguate,authorized,report_output:rep_out.as_deref(),
-            },receipt.as_deref(),runtime_reports::progress_line)?
+            },receipt.as_deref(),&role,(!source.is_null()).then_some(&source),(!previous.is_null()).then_some(&previous),runtime_reports::progress_line)?
         }
         "native_runtime.package" => {
             let source=path(&c.positional("source_root")?)?;let dest=path(&c.positional("destination")?)?;
