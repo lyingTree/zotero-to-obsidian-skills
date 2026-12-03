@@ -7,7 +7,7 @@
   Wraps the registered operations used by one paper workflow:
     preflight -> prepare -> crop -> check -> publish
 
-  Each invocation creates its own directory under <WorkDir>/work/stage-runs,
+  Each invocation creates its stage receipts under <ProjectRoot>/.z2o_work,
   writes the exact request JSON, runs `z2o invoke --output result.json`, and
   never reads an earlier stage result implicitly. A failing request stops the
   stage and exits non-zero with the stderr tail.
@@ -22,7 +22,7 @@
   Path to the validated z2o executable.
 
 .PARAMETER WorkDir
-  Per-paper working directory, outside the Obsidian vault. Required for every
+  Run directory under the project .z2o_work, outside the Vault. Required for every
   stage except preflight.
 
 .PARAMETER InputFile
@@ -48,9 +48,10 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish','finish','start-translation')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('preflight','prepare','crop','check','publish','finish','start-translation','link-bibliography','verify-pair')][string]$Stage,
     [Parameter(Mandatory)][string]$Runtime,
     [string]$WorkDir,
+    [string]$ProjectRoot = (Get-Location).ProviderPath,
     [string]$InputFile,
     [switch]$Authorized
 )
@@ -130,14 +131,20 @@ try {
     $workRoot = if ($WorkDir) { (Resolve-Path -LiteralPath $WorkDir).Path } else { $null }
 
     $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6))
-    $runRoot = if ($workRoot) { Join-Path $workRoot "work/stage-runs/$runId-$Stage" } else {
-        Join-Path ([IO.Path]::GetTempPath()) "z2o-stage/$runId-$Stage"
-    }
+    $project = (Resolve-Path -LiteralPath $ProjectRoot).ProviderPath
+    $workspaceArgs = @('stage', 'workspace', $project, "$runId-$Stage")
+    if ($workRoot) { $workspaceArgs += $workRoot }
+    $workspace = & $runtimePath @workspaceArgs
+    if ($LASTEXITCODE -ne 0) { throw "Cannot allocate stage workspace under $project" }
+    $runWorkspace = [string](Get-Field ($workspace | ConvertFrom-Json -AsHashtable) 'work_dir')
+    if (-not $runWorkspace) { throw 'Runtime returned no workspace directory' }
+    if (-not $workRoot) { $workRoot = $runWorkspace }
+    $runRoot = Join-Path $runWorkspace "work/stage-runs"
     New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
 
     if ($Stage -eq 'finish') {
         if (-not $Authorized) { throw 'finish requires explicit -Authorized' }
-        $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
+        $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $checked.summary.mechanical_status -ne 'pass') {
             throw ("Correct the candidate and retry finish: " + ($checked | ConvertTo-Json -Depth 12 -Compress))
         }
@@ -146,7 +153,7 @@ try {
         if (-not $input['candidate_path'] -or -not $input['acceptance_receipt']) { throw 'check returned incomplete publication bindings' }
         $publishInput = Join-Path $runRoot 'publish-input.json'
         Write-JsonFile $publishInput $input
-        $published = (& $PSCommandPath -Stage publish -Runtime $runtimePath -WorkDir $workRoot -InputFile $publishInput -Authorized | Out-String) | ConvertFrom-Json
+        $published = (& $PSCommandPath -Stage publish -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $publishInput -Authorized | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $published.summary.status -ne 'verified_file_write') {
             throw ("Publication incomplete: " + ($published | ConvertTo-Json -Depth 12 -Compress))
         }
@@ -170,6 +177,26 @@ try {
                 if ($null -ne $value) { $kwargs[$key] = $value }
             }
             New-Request 'preflight' 'user_profile.preflight' @() $kwargs
+        }
+        'verify-pair' {
+            foreach ($required in 'vault_root','source_publication','translation_publication') {
+                if (-not (Get-Field $input $required)) { throw "verify-pair requires $required" }
+            }
+            New-Request 'pair' 'vault_publish.verify_bilingual_pair' @(
+                (Get-Field $input 'vault_root'), (Get-Field $input 'source_publication'),
+                (Get-Field $input 'translation_publication')
+            ) @{}
+        }
+        'link-bibliography' {
+            $references = [string](Get-Field $input 'references_path')
+            $candidate = [string](Get-Field $input 'candidate_path')
+            if (-not $references -or -not $candidate) { throw 'link-bibliography requires references_path and candidate_path' }
+            New-Request 'links' 'vault_library.match_zotero_catalogs' @($references) @{
+                candidate_path = $candidate
+                cache_directory = (Join-Path $project '.z2o_work/cache/zotero')
+                linked_output_path = (Join-Path $runRoot 'linked.md')
+                output_path = (Join-Path $runRoot 'bibliography-zotero-matches.json')
+            }
         }
         'prepare' {
             if ([string]::IsNullOrWhiteSpace([string](Get-Field $input 'pdf_path')) -and
@@ -440,6 +467,7 @@ try {
         'preflight' {
             $r = $results['preflight']
             $sel = Get-Field $r 'config_selection'
+            $summary['work_dir'] = $workRoot
             $summary['configured'] = Get-Field $r 'status'
             $summary['asset_selection'] = Get-Field $r 'asset_selection'
             $summary['note_root_selection'] = Get-Field $r 'note_root_selection'
@@ -457,6 +485,8 @@ try {
             $summary['matched_templates'] = Get-Field $r 'matched_templates'
             $summary['config_selection'] = $sel
         }
+        'link-bibliography' { $summary = $results['links'] }
+        'verify-pair' { $summary = $results['pair'] }
         'prepare' {
             $r = $results['prepare']
             $summary['tex_status'] = Get-Field $r 'tex_status'

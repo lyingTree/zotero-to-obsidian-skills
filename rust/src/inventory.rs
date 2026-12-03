@@ -8,6 +8,7 @@ fn compile_rx(pat:&str)->Regex{Regex::new(pat).expect("inventory regex")}
 macro_rules! rx{($pat:expr)=>{{static RE:OnceLock<Regex>=OnceLock::new();RE.get_or_init(||compile_rx($pat))}}}
 #[derive(Default,Debug)]
 pub struct Inventory{
+    pub bibliography_anchors:BTreeMap<String,usize>,
     pub anchors:BTreeMap<String,usize>,pub counts:BTreeMap<String,usize>,pub dimensions:BTreeMap<String,Value>,
     pub resources:Vec<(String,usize,&'static str)>,pub targets:Vec<(&'static str,String,usize)>,
     pub headings:HashMap<String,usize>,pub events:BTreeMap<usize,Vec<(&'static str,usize)>>,
@@ -52,7 +53,7 @@ impl Inventory{
         }
     }
 }
-fn visible(text:&str,keep_tables:bool)->Vec<String>{
+pub(crate) fn visible(text:&str,keep_tables:bool)->Vec<String>{
     let mut out=Vec::new();let mut fenced:Option<(u8,usize,String)>=None;let mut comment=None;
     let mut front=text.split('\n').next().is_some_and(|s|s.trim()=="---");
     for(index,line)in text.split('\n').enumerate(){
@@ -147,7 +148,12 @@ pub fn inspect(text:&str)->Result<Inventory>{
             if bibliography.is_some_and(|b|level<=b){bibliography=None;}
             if rx!(r"(?i)^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|References|Bibliography)(?:[ \t]*[：:])?$").is_match(title.as_str()){bibliography=Some(level);}
         }else if rx!(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$").is_match(&line){bibliography=None;}
-        else if bibliography.is_some()&&validate::entry(&line).is_some(){inv.count("bibliography");}
+        else if bibliography.is_some()&&validate::entry(&line).is_some(){
+            inv.count("bibliography");
+            if let Some(id) = anchor.filter(|id| validate::citation_preview_anchor(id).is_some()) {
+                inv.bibliography_anchors.insert(id.into(), number);
+            }
+        }
         if !line.trim().is_empty(){
             if syntax::standalone_image(&line){let p=prior.last().map(|p|p.0).unwrap_or(0);images.insert(number,*images.get(&p).unwrap_or(&number));}
             if validate::entry(&line).is_some()&&anchor.is_some_and(|a|rx!(r"(?i)^(?:s?ref)(?:-[A-Za-z][A-Za-z0-9]*)*-?[1-9][0-9]{0,8}$").is_match(a)){
@@ -156,7 +162,7 @@ pub fn inspect(text:&str)->Result<Inventory>{
             if rx!(r"^(?:- |[0-9]+\. )").is_match(&line){inv.event("list",number,number);}
             if line.starts_with("> "){inv.event("metadata",number,number);}
             if line.starts_with("> 译注："){inv.event("translator_note",number,number);}
-            if line.starts_with("## [Zotero原条目](zotero://select/"){inv.event("zotero_link",number,number);}
+            if rx!(r"^ {0,3}##[ \t]+\[(?:Zotero ?原条目|Zotero Item)\]\(zotero://select/[^\s)]+\)[ \t]*$").is_match(&line){inv.event("zotero_link",number,number);}
             inv.event("paragraph",number,number);
             if prior.len()==2{prior.remove(0);}prior.push((number,line.clone()));
         }

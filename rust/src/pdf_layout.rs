@@ -23,6 +23,7 @@ struct LineItem{
     text:String,
     bbox:Box4,
     height:f64,
+    glyph_height:f64,
     garbled:bool,
     col:i8, // -1 left, 0 span/single, 1 right
 }
@@ -75,12 +76,14 @@ fn extract_lines(native:&Value,bounds:Box4)->Vec<LineItem>{
     for (line_index,rows) in grouped{
         let mut text=String::new();
         let mut b:Option<Box4>=None;
+        let mut glyph_heights = Vec::new();
         for g in rows{
             let reading=g["text"].as_str().unwrap_or("");
             if g["space_before"]==true&&!text.is_empty(){text.push(' ');}
             text.push_str(reading);
             if let Some(c)=box4(&g["bbox"]).and_then(|gb|intersect(bounds,gb)){
                 b=Some(b.map_or(c,|a|union(a,c)));
+                if !reading.trim().is_empty() { glyph_heights.push(c[3]-c[1]); }
             }
         }
         let trimmed=text.trim();
@@ -88,7 +91,8 @@ fn extract_lines(native:&Value,bounds:Box4)->Vec<LineItem>{
         if trimmed.is_empty(){continue;}
         let height=(bbox[3]-bbox[1]).max(1.0);
         let garbled=is_garbled_str(trimmed);
-        out.push(LineItem{line_index,text:trimmed.to_owned(),bbox,height,garbled,col:0});
+        let glyph_height = median(&mut glyph_heights, height);
+        out.push(LineItem{line_index,text:trimmed.to_owned(),bbox,height,glyph_height,garbled,col:0});
     }
     out.sort_by(|a,b|a.bbox[1].total_cmp(&b.bbox[1]).then(a.bbox[0].total_cmp(&b.bbox[0])));
     out
@@ -164,7 +168,7 @@ fn is_margin_line(line:&LineItem,idx:usize,total:usize,lines:&[LineItem],page:u6
     false
 }
 
-fn classify_line(line:&LineItem,min_x:f64,max_x:f64,med_h:f64,in_references:bool)->Role{
+fn classify_line(line:&LineItem,min_x:f64,max_x:f64,med_glyph:f64,in_references:bool)->Role{
     let t=line.text.trim();
     if rx!(r"^(?:Figure|Fig\.|Table|Tbl\.|图|表)\s*S?\d+(?:\.\d+)?\s*[:.：]").is_match(t){
         return Role::Caption;
@@ -173,7 +177,9 @@ fn classify_line(line:&LineItem,min_x:f64,max_x:f64,med_h:f64,in_references:bool
         return Role::ReferenceStart;
     }
     if t.len()<=100 && (rx!(r"^(?:\d+(?:\.\d+)*\.?\s+[A-Z\u{4e00}-\u{9fff}].*|(?:Abstract|Introduction|Background|Preliminaries|Conclusion|Conclusions|Acknowledgments?|References|Bibliography|Appendix(?:\s+[A-Z0-9]+)?|Code\s+Availability|Data\s+Availability)\.?)$").is_match(t)
-        || (line.height>=1.14*med_h && !t.ends_with('.') && !t.ends_with(','))){
+        || (line.glyph_height>=1.14*med_glyph && t.split_whitespace().count() <= 14
+            && t.chars().next().is_some_and(|c| c.is_uppercase() || ('\u{4e00}'..='\u{9fff}').contains(&c))
+            && !t.ends_with(['.', ',']))){
         return Role::Heading;
     }
     let cw=(max_x-min_x).max(1.0);
@@ -220,6 +226,11 @@ pub(crate) fn analyze_page_with_quality(
     let mut heights:Vec<f64>=raw_lines.iter().filter(|l|l.text.len()>=20).map(|l|l.height).collect();
     if heights.is_empty(){heights=raw_lines.iter().map(|l|l.height).collect();}
     let med_h=median(&mut heights,10.0);
+    let mut glyph_heights: Vec<_> = raw_lines.iter()
+        .filter(|line| line.text.chars().count() >= 20)
+        .map(|line| line.glyph_height)
+        .collect();
+    let med_glyph = median(&mut glyph_heights, med_h);
 
     let mut body=Vec::with_capacity(raw_lines.len());
     let mut margin_lines=Vec::new();
@@ -258,7 +269,7 @@ pub(crate) fn analyze_page_with_quality(
     let mut visual_regions:Vec<Value>=Vec::new();
 
     for line in &body{
-        let role=classify_line(line,min_x,max_x,med_h,*in_references);
+        let role=classify_line(line,min_x,max_x,med_glyph,*in_references);
         if role==Role::Heading && rx!(r"(?i)^(?:\d+(?:\.\d+)*\.?\s+)?(?:References|Bibliography)\.?$").is_match(line.text.trim()){
             *in_references=true;
         }
@@ -602,8 +613,48 @@ fn sanitize_stem(id:&str)->String{
     id.chars().map(|c|if c.is_ascii_alphanumeric()||matches!(c,'_'|'-'){c}else{'_'}).collect()
 }
 
+fn prose_continues(left: &Value, right: &Value) -> bool {
+    let (Some(previous), Some(next)) = (left["text"].as_str(), right["text"].as_str()) else {
+        return false;
+    };
+    if [left, right].iter().any(|block|
+        block["kind"] != "paragraph" || block["visual_required"] == true || block["garbled"] == true
+    ) {
+        return false;
+    }
+    let first = next.trim_start();
+    !previous.trim().is_empty()
+        && !previous.trim_end().ends_with(['.', ':', '!', '?', '。', '：', '！', '？'])
+        && !rx!(r"^(?:[-+*]\s|\d+[.)]\s|[A-Z][a-z]+\s*:)").is_match(first)
+        && first.chars().next().is_some_and(|ch| ch.is_lowercase())
+}
+
 fn render_clean_layout_markdown(source_id:&str,pages:&[Value])->String{
     let mut out=String::from("<!-- Derived from pure-Rust PDF geometric layout clustering with pdf-inspector preflight & zero-Mojibake firewall. Resolve every VISUAL_REQUIRED marker against ocr-verify-sheet.png / rendered pages before publishing. -->\n\n");
+    let mut continuations = std::collections::BTreeMap::new();
+    let mut consumed = BTreeSet::new();
+    for (index, page) in pages.iter().enumerate() {
+        let Some(blocks) = page["blocks"].as_array().filter(|blocks| !blocks.is_empty()) else {
+            continue;
+        };
+        let cross_page = pages.get(index + 1).and_then(|next| {
+            if page["page_visual_required"] == true || next["page_visual_required"] == true {
+                return None;
+            }
+            Some((blocks.last()?, next["blocks"].as_array()?.first()?))
+        });
+        let cross_columns = blocks.windows(2)
+            .filter(|pair| pair[0]["column"] == -1 && pair[1]["column"] == 1)
+            .map(|pair| (&pair[0], &pair[1]));
+        for (left, right) in cross_columns.chain(cross_page) {
+            if let (Some(left_id), Some(right_id)) = (left["id"].as_str(), right["id"].as_str()) {
+                if !consumed.contains(left_id) && prose_continues(left, right) {
+                    consumed.insert(right_id);
+                    continuations.insert(left_id, right);
+                }
+            }
+        }
+    }
     for p in pages{
         let page_num=p["page"].as_u64().unwrap_or(0);
         out.push_str(&format!("<!-- page {page_num} -->\n\n"));
@@ -614,6 +665,9 @@ fn render_clean_layout_markdown(source_id:&str,pages:&[Value])->String{
         }
         for b in p["blocks"].as_array().into_iter().flatten(){
             let id=b["id"].as_str().unwrap_or("");
+            if consumed.contains(id) {
+                continue;
+            }
             let kind=b["kind"].as_str().unwrap_or("paragraph");
             let text=b["text"].as_str().unwrap_or("").trim();
             let garbled=b["garbled"]==true;
@@ -634,7 +688,14 @@ fn render_clean_layout_markdown(source_id:&str,pages:&[Value])->String{
                 "display_math"=>out.push_str(&format!("<!-- {id} (math) -->\n$$\n{text}\n$$\n\n")),
                 "caption"=>out.push_str(&format!("<!-- {id} (caption) -->\n**{text}**\n\n")),
                 "reference"=>out.push_str(&format!("- <!-- {id} --> {text}\n")),
-                _=>out.push_str(&format!("<!-- {id} --> {text}\n\n")),
+                _ => {
+                    let mut prose = text.to_owned();
+                    if let Some(next) = continuations.get(id) {
+                        join_lines(&mut prose, next["text"].as_str().unwrap_or("").trim(), false);
+                        prose.push_str(&format!(" <!-- {} -->", next["id"].as_str().unwrap_or("")));
+                    }
+                    out.push_str(&format!("<!-- {id} --> {prose}\n\n"));
+                }
             }
         }
     }
@@ -1008,11 +1069,11 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     if let Some(expected)=opt.expected_pdf_sha256{ensure!(pdf_sha==Some(expected),"Source PDF SHA-256 mismatch");}
     let render=if opt.render_pages=="auto"{"selective"}else{opt.render_pages};
     let ocr_package=opt.pdf_path.and_then(|_|crate::ocr_backend::discover_bundled_package()).map(|(_,sha)|sha);
-    let layout_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"matrix-fragment-review-v1",pdf_binding,render,opt.dpi,ocr_package]))?);
+    let layout_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"matrix-fragment-review-v2-prose",pdf_binding,render,opt.dpi,ocr_package]))?);
     let layout_dir=evidence.join("pdf-layout").join(layout_key);
     let local_tex=opt.tex_target.and_then(Value::as_str).map(str::trim).map(Path::new).filter(|p|p.is_file());
     let tex_binding=local_tex.map(check_ledger::bind_file).transpose()?;
-    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v1",opt.tex_target,tex_binding,pdf_sha]))?);
+    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v2-prose",opt.tex_target,tex_binding,pdf_sha]))?);
     let tex_dir=evidence.join("tex").join(tex_key);
     let matched_glossary_file=evidence.join("matched-glossary.md");
     fs::create_dir_all(&evidence)?;
@@ -1213,6 +1274,22 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn comma_continuation_stitches_columns_and_pages() {
+        let block = |id, text, col| json!({"id":id,"kind":"paragraph","text":text,"column":col});
+        let left = block("left", "After the first example,", -1);
+        let right = block("right", "the argument continues.", 1);
+        for pages in [
+            vec![json!({"page":1,"blocks":[left.clone(), right.clone()]})],
+            vec![json!({"page":1,"blocks":[left.clone()]}),json!({"page":2,"blocks":[right.clone()]})],
+        ] {
+            let text = super::render_clean_layout_markdown("main", &pages);
+            assert!(text.contains("After the first example, the argument continues. <!-- right -->"));
+            assert_eq!(text.matches("the argument continues.").count(), 1);
+        }
+        assert!(!super::prose_continues(&block("left", "A sentence.", -1), &right));
+    }
+
     use super::*;
     use lopdf::{Document,Object,Stream,dictionary};
 

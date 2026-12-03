@@ -71,7 +71,7 @@
 
 - 先明确本次步骤、允许写入的目标和已有运行记录，再只读检查本次实际使用的来源接口与文件工具。只有本次消费的依赖才是必需；单项本地 Markdown 修复不因未使用 Zotero 而启动全流程。
 - 核对源文件可读、目标根及工作根可用，并检查解析后的路径包含关系。工作稿、备份和缓存必须位于 vault 之外；不能只凭目录名为 `Backups` 判定合规。
-- 默认工作根若落入 vault，优先复用已核实的库外配置；否则规划 `<vault_root 的父目录>/literature-pipeline-work/<vault 标识>/`，核对身份、可写性及包含关系后登记。不能安全确定时阻断需要落地工作文件的步骤，保留已完成的只读发现。
+- 调用项目下的 `.z2o_work` 必须位于 Vault 外。冲突时从 Vault 外的项目目录启动。既有 `paths.work_root` 仍可读取。
 - 在内容处理前核对所需模板、术语表及文件解析工具版本。发现表格后核对实际模板使用的 Rich Table 数据版本，并检查对应的 YAML/JSON 结构。
 - 记录本次来源文件和目标目录的访问结果。
 
@@ -83,7 +83,7 @@
 
 候选中的库根相对资源路径以 `candidate_root` 为解析根。例如笔记嵌入 `文献/attachments/<年份>/<首作者>/<资源桶>/fig1.png`，对应文件就放在输出根内的同一路径。该输出树可用于之后的落库规划；不得声称已写入真实 vault。工作文件继续保留在单独的工作根。
 
-没有实际原条目 URI 时，保留模板要求的「Zotero原条目」末尾标题，记录链接待验证，不编造 URI。
+没有实际原条目 URI 时，保留模板要求的「Zotero Item」末尾标题，记录链接待验证，不编造 URI。
 
 ## 默认相对约定
 
@@ -95,7 +95,7 @@
 | 模板 | `<vault_root>/template/`，按实际 itemType 选 `journal-article.md`、`thesis.md`、`conference-paper.md` 或 `preprint.md` |
 | 术语表 | `<vault_root>/template/glossary.md` |
 | 附件资源 | `<assets_resource_dir>`（首次由用户确认，图与视频同目录） |
-| 工作根 | `<project_root>/Backups/literature-pipeline/`，解析后必须位于 vault 之外；不满足时按运行预检选择库外位置 |
+| 工作根 | `<project_root>/.z2o_work/`，解析后必须位于 vault 之外；不满足时按运行预检选择库外位置 |
 | Rich Table 数据版本 | 按实际模板采用 v2 或 v3，逐工作表检查数据 |
 
 资源清单记录条目身份、附件身份与编号；最终文件名按下列规范生成。模板与术语表路径均可由用户另行指定。

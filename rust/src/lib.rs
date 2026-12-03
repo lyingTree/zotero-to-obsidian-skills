@@ -251,6 +251,8 @@ pub const OPERATIONS: &[&str] = &[
     "native_runtime.verify_install",
     "native_runtime.install",
     "zotero_local.inspect_item",
+    "vault_publish.verify_bilingual_pair",
+    "vault_library.match_zotero_catalogs",
     "zotero_local.catalog",
     "zotero_local.search_items",
     "zotero_local.sync_child_note",
@@ -265,6 +267,7 @@ pub const OPERATIONS: &[&str] = &[
     "prepare_source_inventory.fetch_arxiv_tex",
     "prepare_source_inventory.inspect_pdf_quality",
     "prepare_source_inventory.prepare_pdf_layout",
+    "prepare_source_inventory.draft_from_tex",
     "prepare_source_inventory.prepare_paper",
     "pdf_image_objects.render_page_regions_batch",
     "vault_library.index",
@@ -1399,6 +1402,48 @@ pub fn invoke(request: Value) -> Result<Value> {
             let writer=translation_writer::Writer::from_draft_bound(&p,expected.as_deref())?;
             json!({"data":writer.data,"prepared":writer.prepared,"decisions":writer.commands,"terminology_summary":writer.summary})
         }
+        "vault_publish.verify_bilingual_pair" => {
+            let vault = path(&c.positional("vault_root")?)?;
+            let source = c.positional("source_publication")?;
+            let translated = c.positional("translation_publication")?;
+            c.finish()?;
+            vault_publish::verify_bilingual_pair(&vault, &source, &translated)?
+        }
+        "vault_library.match_zotero_catalogs" => {
+            let input = path(&c.positional("references_path")?)?;
+            let output = c.option("output_path", Value::Null);
+            let candidate = c.option("candidate_path", Value::Null);
+            let linked_output = c.option("linked_output_path", Value::Null);
+            let cache = c.option("cache_directory", Value::Null);
+            let cache = (!cache.is_null()).then(|| path(&cache)).transpose()?;
+            c.finish()?;
+            ensure!(candidate.is_null() == linked_output.is_null(), "Supply both candidate_path and linked_output_path");
+            let (bytes, _) = files::read_bound(&input)?;
+            ensure!(bytes.len() <= 32 * 1024 * 1024, "Reference input exceeds size limit");
+            let references = parse_json(std::str::from_utf8(&bytes)?)?;
+            let references = references.get("references").unwrap_or(&references);
+            let catalogs = zotero_local::accessible_catalogs(cache.as_deref(), runtime_reports::progress_line)?;
+            let mut report = vault_library::match_zotero_catalogs(&catalogs, references)?;
+            if !candidate.is_null() {
+                let candidate = path(&candidate)?;
+                ensure!(std::fs::metadata(&candidate)?.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
+                let (bytes, _) = files::read_bound(&candidate)?;
+                ensure!(bytes.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
+                let linked = vault_library::link_zotero_references(std::str::from_utf8(&bytes)?, &report)?;
+                let destination = path(&linked_output)?;
+                pipeline::ensure_outside_vault(&destination)?;
+                pipeline::publish(&destination, linked.as_bytes())?;
+                report["linked_candidate"] = check_ledger::bind_file(&destination)?;
+            }
+            if output.is_null() {
+                report
+            } else {
+                let saved = runtime_reports::save_new_report(&path(&output)?, &report)?;
+                json!({"saved_record":saved,"library_count":catalogs.len(),
+                    "reference_count":report["references"].as_array().map_or(0, Vec::len),
+                    "counts":report["counts"],"linked_candidate":report["linked_candidate"]})
+            }
+        }
         "zotero_local.inspect_item" | "zotero_local.catalog" => {
             let kind=string(&c.positional("library_type")?,"library_type")?;
             let id=c.positional("library_id")?.as_u64().context("library_id must be an integer")?;
@@ -1550,6 +1595,14 @@ pub fn invoke(request: Value) -> Result<Value> {
             let expected=if expected.is_null(){None}else{Some(string(&expected,"expected_source_sha256")?)};
             c.finish()?;
             pdf_layout::prepare_pdf_layout(&source,&destination,&id,&render,dpi,expected.as_deref())?
+        }
+        "prepare_source_inventory.draft_from_tex" => {
+            let binding = c.positional("tex_structure")?;
+            let properties = c.positional("properties")?;
+            let item_type = string(&c.positional("item_type")?, "item_type")?;
+            let output = path(&c.positional("output_path")?)?;
+            c.finish()?;
+            tex_source::draft_from_tex(&binding, &properties, &item_type, &output)?
         }
         "prepare_source_inventory.prepare_paper" => {
             let work_dir=path(&c.positional("work_dir")?)?;

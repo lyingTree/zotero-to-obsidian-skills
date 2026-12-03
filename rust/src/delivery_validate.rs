@@ -322,6 +322,7 @@ fn targets(a:&mut Audit,inv:&Value,manifest:&Value,candidate:&Candidate,root:&Pa
                     },
                     "doi"=>ensure!(rx_doi().is_match(value)&&links.iter().any(|l|!l.image&&percent_encoding::percent_decode_str(&l.href).decode_utf8_lossy().eq_ignore_ascii_case(&format!("https://doi.org/{value}"))),"Source DOI not delivered canonically"),
                     "email"=>ensure!(rx_email().is_match(value)&&links.iter().any(|l|!l.image&&source_mailto(&l.href,value)),"Literal source email not delivered"),
+                    "header_note" if crate::tex_source::redundant_correspondence(value, visible) => {}
                     "header_note" if !header_note_layout(candidate,span)? => {
                         a.fail("HEADER_NOTE_LAYOUT",id,"Deliver this source header note inside its source-specific visible metadata blockquote.");
                     },

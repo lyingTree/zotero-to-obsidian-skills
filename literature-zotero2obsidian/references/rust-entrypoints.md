@@ -121,6 +121,7 @@ publish 要点：候选必须仍是 check 验收时的字节（check 后不得�
 | 来源、草稿队列与图件 | `prepare_source_inventory.*`、`docx_source_inventory.*`、`pdf_image_objects.*`、`draft_queue.*` |
 | PDF 质量预检、内置 PP-OCRv6 与零乱码核对 | 见[PDF 质量预检、内置 PP-OCRv6 与零乱码视觉核对指南](ocr-and-minicpm.md)（10 个 `prepare_source_inventory.*` 操作） |
 | 表格、图件与篇内锚 | `format_helpers.build_rich_table_block`、`format_helpers.new_figure_table_anchor`、`format_helpers.plan_supplement_figure_caption` |
+| 原文草稿、全库书目与回读 | `prepare_source_inventory.draft_from_tex`、`vault_library.match_zotero_catalogs`、`vault_publish.verify_bilingual_pair`，均可用 `z2o stage` 调用。 |
 | 库内链接身份 | `vault_library.index`（支持 `use_cache: true` 目录指纹缓存与 `output_path`）、`vault_library.match_reference`、`vault_library.match_references_batch`（批量 O(N+M) 匹配） |
 | 写库与恢复 | `vault_publish.publish_standalone`（一步预检+`asset_source_dir` 扁平资产查找+冲突消歧+事务写入+生成 `report.md`）、`vault_publish.plan_standalone`、`vault_publish.plan`（legacy）、`vault_publish.commit_markdown`、`vault_publish.rollback` |
 
@@ -129,3 +130,5 @@ publish 要点：候选必须仍是 check 验收时的字节（check 后不得�
 Windows 的 `runtime-state-path.ps1` 分别验证两种超时行为。1 秒用例检查启动器报告超时且主进程已经退出。10 秒用例在前 8 秒内核对后代写入的本轮随机标记、PID 和进程创建时间，并打开存活进程的句柄，随后检查超时清理使该进程退出。使用 `-TimeoutRounds` 可在每种路径长度下重复两个用例，输出每轮毫秒耗时。
 
 Windows 上，Vault 边界以已存在祖先的卷序列号和文件索引判定。未创建的尾部逐分量去除末尾 ASCII 空格和点，使用 Windows 序数忽略大小写比较（CompareStringOrdinal），保留多码点拼写差异。
+
+`z2o stage clean-pages <project> <run-id> <visual-review-regions.json>` 列出经哈希核对的页面预览。复核和发布完成后可加 `--apply` 清理；保留草稿、回执及回滚资料。

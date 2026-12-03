@@ -17,6 +17,7 @@ use crate::{check_ledger,files};
 
 #[path = "tex_objects.rs"]
 mod objects;
+pub(crate) use objects::redundant_correspondence;
 
 const MAX_ARCHIVE:u64=64*1024*1024;
 const MAX_MEMBER:u64=32*1024*1024;
@@ -393,6 +394,22 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
     for rows in [&mut equations,&mut tables] {
         for (idx,record) in rows.iter_mut().enumerate() { objects::annotate(record,idx+1); }
     }
+    for index in 2..blocks.len() {
+        let (before, rest) = blocks.split_at_mut(index);
+        let block = &mut rest[0];
+        let equation = &before[index - 1];
+        let prose = &before[index - 2];
+        let adjacent = equation["locator"]["line_end"].as_u64()
+            .zip(block["locator"]["line_start"].as_u64())
+            .is_some_and(|(end, start)| start == end.saturating_add(1));
+        if adjacent && block["kind"] == "paragraph" && equation["kind"] == "equation"
+            && prose["kind"] == "paragraph" && block["text"].as_str().is_some_and(|text|
+                text.split_whitespace().next().is_some_and(|word|
+                    matches!(word.trim_end_matches(','), "where" | "with" | "and" | "or" | "which" | "that")))
+        {
+            block["continues_previous"] = json!(&prose["id"]);
+        }
+    }
     let uncommented=text.lines().map(strip_comment).collect::<Vec<_>>().join("\n");
     let custom_table_numbers=uncommented.contains(r"\thetable")||uncommented.contains(r"\setcounter{table}")||
         uncommented.contains(r"\numberwithin{table}")||uncommented.contains(r"\counterwithin{table}");
@@ -418,6 +435,9 @@ fn adapt_ids(mut parsed:Value,id:&str)->Value{
         for row in rows{
             let n=row["id"].as_str().and_then(|s|s.rsplit("-tex-b").next()).unwrap_or("0");
             row["id"]=json!(format!("{id}-tex-b{n}"));
+            if let Some(suffix) = row["continues_previous"].as_str().and_then(|s| s.strip_prefix("__SOURCE__")) {
+                row["continues_previous"] = json!(format!("{id}{suffix}"));
+            }
         }
     }
     parsed
@@ -440,6 +460,32 @@ pub fn inspect(source:&Path,id:&str,expected:Option<&str>)->Result<Value>{
     parsed["expanded_inputs"]=json!(seen.into_iter().collect::<Vec<_>>());
     Ok(parsed)
 }
+fn unfold_prose(text: &str) -> String {
+    let mut output = String::new();
+    let mut previous = "";
+    static BLOCK_COMMAND: OnceLock<Regex> = OnceLock::new();
+    let block_command = BLOCK_COMMAND.get_or_init(|| Regex::new(
+        r"^\\(?:begin|end|item|par|section|subsection|subsubsection|chapter|paragraph|newpage|clearpage|noindent)\b"
+    ).expect("static block command regex"));
+    for line in text.lines() {
+        if !output.is_empty() {
+            if previous.trim().is_empty() || line.trim().is_empty()
+                || previous.ends_with("  ") || previous.ends_with("\\\\")
+                || block_command.is_match(line.trim_start())
+                || block_command.is_match(previous.trim_start())
+                || line.trim_start().starts_with('%')
+                || strip_comment(previous) != previous
+            {
+                output.push('\n');
+            } else {
+                output.push(' ');
+            }
+        }
+        output.push_str(line.trim_start());
+        previous = line;
+    }
+    output
+}
 fn render_clean_markdown(parsed:&Value)->String{
     let mut out=String::from("<!-- Derived from TeX source for reading/translation aid. Verify visible page order, headers & figures against PDF renders. -->\n\n");
     let mut refs_header=false;
@@ -457,7 +503,9 @@ fn render_clean_markdown(parsed:&Value)->String{
                 }
             }
             "abstract"=>{
-                out.push_str(&format!("## Abstract <!-- {id} -->\n\n{text}\n\n"));
+                let prose = text.strip_prefix("\\begin{abstract}")
+                    .and_then(|raw| raw.strip_suffix("\\end{abstract}")).unwrap_or(text);
+                out.push_str(&format!("## Abstract <!-- {id} -->\n\n{}\n\n", unfold_prose(prose.trim())));
             }
             "section"=>{
                 let prefix=if text.starts_with("\\subsubsection"){"####"}
@@ -483,7 +531,7 @@ fn render_clean_markdown(parsed:&Value)->String{
                 out.push_str(&format!("- <!-- {id} --> {single}\n"));
             }
             _=>{
-                let joined=text.lines().map(str::trim_end).collect::<Vec<_>>().join(" ");
+                let joined = unfold_prose(text);
                 out.push_str(&format!("<!-- {id} --> {joined}\n\n"));
             }
         }
@@ -674,6 +722,22 @@ pub(crate) fn bound_structure(binding:&Value,base:&Path)->Result<Value>{
     let id=parsed["blocks"][0]["id"].as_str().and_then(|s|s.rsplit_once("-tex-b")).map(|(id,_)|id).unwrap_or("main");
     inspect(&crate::path(&source["path"] )?,id,Some(source["sha256"].as_str().context("TeX source hash")?))
 }
+/// Generate a source-bound scaffold for review. Complex TeX commands are
+/// deliberately retained as evidence for the downstream source review.
+pub fn draft_from_tex(binding: &Value, properties: &Value, item_type: &str, output: &Path) -> Result<Value> {
+    crate::pipeline::ensure_outside_vault(output)?;
+    let structure = bound_structure(binding, Path::new("."))?;
+    let markdown = render_clean_markdown(&structure);
+    let draft = crate::properties::build(markdown.as_bytes(), item_type, properties)?;
+    crate::pipeline::publish(output, &draft)?;
+    Ok(json!({
+        "status":"source_scaffold", "candidate":check_ledger::bind_file(output)?,
+        "source_structure":binding, "block_count":structure["blocks"].as_array().map_or(0, Vec::len),
+        "reference_count":structure["references"].as_array().map_or(0, Vec::len),
+        "source_fidelity":"not_assessed"
+    }))
+}
+
 pub(crate) use objects::check_structure;
 pub(crate) fn section_checks(source:&Value,rendering:&Value,delivery:&Value,raw:&str,inv:&crate::inventory::Inventory)->Vec<Value>{
     objects::check_section_calls(source,rendering,delivery,raw,inv)
@@ -694,6 +758,36 @@ fn write_new(directory:&Path,name:&str,bytes:&[u8])->Result<Value>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn wraps_mayer_style_tex_prose_without_removing_real_boundaries() {
+        let source = "The functorial\nconstruction of the\npath complex.\n\nA new paragraph.";
+        assert_eq!(unfold_prose(source), "The functorial construction of the path complex.\n\nA new paragraph.");
+        assert_eq!(unfold_prose("See 10\\% and\n\\ref{sec:waves}.\n% comment\nA sentence."),
+            "See 10\\% and \\ref{sec:waves}.\n% comment\nA sentence.");
+        let authors = "[Dilan Karaguler](mailto:d@example.org)${}^{1,\\ast}$";
+        assert!(redundant_correspondence("Corresponding author: [d@example.org](mailto:d@example.org)", authors));
+        assert!(!redundant_correspondence("Corresponding author: d@example.org. Code requests: e@example.org.", authors));
+    }
+
+    #[test]
+    fn abstract_section_references_resolve_on_continuation_lines() {
+        let source = adapt_ids(parse("paper.tex", r"\begin{document}
+\begin{abstract}
+See \ref{sec:waves}.
+\end{abstract}
+\section{Waves}\label{sec:waves}
+\end{document}").unwrap(), "main");
+        let calls = source["section_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        let origin = calls[0]["origin_block"].as_str().unwrap();
+        let target = calls[0]["target_block"].as_str().unwrap();
+        let note = format!("## Abstract <!-- {origin} -->\n\nIntro.\nSee [§1](#Waves).\n\n## Waves <!-- {target} -->\n");
+        let check = |note: &str| section_checks(&source, &Value::Null, &Value::Null, note,
+            &crate::inventory::inspect(note).unwrap());
+        assert_eq!(check(&note)[0]["status"], "pass");
+        assert_eq!(check(&note.replace("[§1](#Waves)", "§1"))[0]["status"], "fail");
+    }
+
     #[test]
     fn gg16_section_occurrences_are_distinct_and_require_actual_links(){
         let source=adapt_ids(parse("paper.tex",r"\section{Waves}\label{sec:waves}

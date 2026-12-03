@@ -287,7 +287,11 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
                     if !items.is_empty(){blocks.push(items.iter().enumerate().map(|(j,item)|header_item(item,field,&format!("{p}/{field}/{j}"))).collect::<R<Vec<_>>>()?.join(sep));}
                 }
                 let note_strs:Vec<&str>=u.get("notes").and_then(Value::as_array).map(|a|a.iter().map(|n|n.as_str().unwrap()).collect()).unwrap_or_default();
-                let rendered_notes=inline_many(u,&note_strs,&format!("{p}/notes"),&targets,&numbers,&ambiguous)?;
+                let mut rendered_notes=inline_many(u,&note_strs,&format!("{p}/notes"),&targets,&numbers,&ambiguous)?;
+                let authors = blocks.get(1).filter(|_| u["authors"].as_array().is_some_and(|a| !a.is_empty()));
+                if let Some(authors) = authors {
+                    rendered_notes.retain(|note| !crate::tex_source::redundant_correspondence(note, authors));
+                }
                 if !rendered_notes.is_empty(){blocks.push(rendered_notes.into_iter().map(|n|format!("> {n}")).collect::<Vec<_>>().join("\n"));}
                 blocks.join("\n\n")
             }
@@ -329,7 +333,7 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
                 fn uri_regex()->&'static Regex{static URI:OnceLock<Regex>=OnceLock::new();URI.get_or_init(||Regex::new(r"^zotero://select/(?:library|groups/[1-9][0-9]*)/items/[A-Za-z0-9]+$").unwrap())}
                 let uri=line(&u["uri"],&format!("{p}/uri"))?;
                 check(uri_regex().is_match(uri),&format!("{p}/uri"),"expected a Zotero item selection URI")?;
-                format!("---\n\n## [Zotero原条目]({uri})")
+                format!("---\n\n## [Zotero Item]({uri})")
             }
             _=>unreachable!(),
         };

@@ -842,7 +842,7 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
                 "## 摘要",
                 "## 1 <首节>",
                 "## N 参考文献",
-                "## [Zotero原条目](zotero://select/library/items/<KEY>)"
+                "## [Zotero Item](zotero://select/library/items/<KEY>)"
             ],
             "format_cues":[
                 "yaml: 仅保留 frontmatter_keys（无作者/标题/DOI/链接/库内参考文献）",
@@ -851,10 +851,10 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
                 "figures: ![[<asset_bucket>/figN.png]]\\n**图N：** 题注\\n^fig-N（块内无空行）",
                 "sections: H2–H5 后紧跟直接下级标题时零空行",
                 "references: 标题后紧接 Markdown 有序列表，每条以 ^ref-n 结尾，条间零空行",
-                "correspondence: 原文通讯作者说明与邮箱保留在单位后",
+                "correspondence: 作者行已有同一通讯作者的星号和邮箱时省略重复说明；其他题头元信息用引用块",
                 "tables: 简单表用 GFM；多层表头和合并格直接按原跨度生成 Rich Table。无原号只加导航锚",
                 "equations: 数学阵列保留完整 TeX。仅原编号式加 \\tag{n}，导航锚用 ^eq-n",
-                "footer: ---\\n\\n## [Zotero原条目](zotero://select/library/items/<KEY>)"
+                "footer: ---\\n\\n## [Zotero Item](zotero://select/library/items/<KEY>)"
             ]
         });
     }
@@ -953,6 +953,117 @@ fn locate_at(skill_root: Option<&Path>, state: &Path) -> Result<Value> {
         "legacy_profile_present":legacy,
         "scope":"user_state","generic_user_directory_used":false}))
 }
+pub fn stage_workspace(project: &Path, run: &str, existing: Option<&Path>) -> Result<Value> {
+    ensure!(!run.is_empty() && run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "Invalid stage run identifier");
+    reject_stage_links(project)?;
+    let project = files::canonical(project)?;
+    ensure!(project.is_dir(), "Project root must be a directory");
+    let work = project.join(".z2o_work").join(run);
+    let profile = load(None, false)?;
+    let vault = profile["profile"]["paths"]["obsidian_vault_root"].as_str();
+    ensure_work_outside(&work, vault)?;
+    crate::pipeline::ensure_outside_vault(&work.join("work"))?;
+    let base = work.parent().context("Stage workspace parent")?;
+    for directory in [base, work.as_path()] {
+        check_stage_directory(directory)?;
+    }
+    if let Some(existing) = existing {
+        reject_stage_links(existing)?;
+        check_stage_directory(existing)?;
+        let existing = files::canonical(existing)?;
+        let base = files::canonical(base)?;
+        ensure!(existing.is_dir() && existing.parent() == Some(base.as_path()),
+            "WorkDir must be a run directory beneath the project .z2o_work");
+        ensure_work_outside(&existing, vault)?;
+    }
+    Ok(json!({"work_dir":path_text(&work)?}))
+}
+
+fn reject_stage_links(path: &Path) -> Result<()> {
+    let absolute = std::path::absolute(path)?;
+    for component in absolute.ancestors() {
+        match fs::symlink_metadata(component) {
+            Ok(metadata) => ensure!(!files::is_linked(component, &metadata),
+                "Linked stage path: {}", component.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn check_stage_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(metadata.is_dir() && !files::is_linked(path, &metadata),
+            "Unsafe stage directory: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Drop only generated page previews named in this run's recorded layout.
+pub fn clean_stage_pages(project: &Path, run: &str, layout: &Path, apply: bool) -> Result<Value> {
+    let work = stage_workspace(project, run, None)?;
+    let requested = crate::path(&work["work_dir"])?;
+    stage_workspace(project, run, Some(&requested))?;
+    let root = files::canonical(&requested)?;
+    ensure!(root.file_name().is_some_and(|name| name == run), "Stage workspace changed");
+    let evidence = root.join("evidence").join("pdf-layout");
+    reject_stage_links(&evidence)?;
+    let evidence = files::canonical(&evidence)?;
+    ensure!(evidence.starts_with(&root), "Layout evidence escaped the stage workspace");
+    reject_stage_links(layout)?;
+    let layout = files::canonical(layout)?;
+    ensure!(layout.starts_with(&evidence)
+        && layout.file_name().is_some_and(|name| name == "visual-review-regions.json"),
+        "Select this run's visual-review-regions.json");
+    let directories = layout.parent().context("Layout directory")?;
+    let manifest = pipeline::read_json(&layout)?;
+    let rendered = manifest["rendered_pages"].as_array().context("Rendered page inventory")?;
+    if rendered.is_empty() {
+        return Ok(json!({"status":if apply {"removed"} else {"dry_run"}, "pages":[]}));
+    }
+    let page_dir = directories.join("pages");
+    reject_stage_links(&page_dir)?;
+    check_stage_directory(&page_dir)?;
+    let pages = match fs::canonicalize(&page_dir) {
+        Ok(_) => files::canonical(&page_dir)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"status":if apply {"removed"} else {"dry_run"}, "pages":[]}));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(pages.starts_with(&root) && pages.parent() == Some(directories),
+        "Page directory escaped its layout evidence");
+    let mut targets = Vec::new();
+    for row in rendered {
+        let path = crate::path(&row["path"])?;
+        reject_stage_links(&path)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.is_file() && !files::is_linked(&path, &metadata), "Unsafe page path");
+        let path = files::canonical(&path)?;
+        ensure!(path.parent() == Some(pages.as_path()), "Page path escaped its layout evidence");
+        let binding = crate::check_ledger::bind_file(&path)?;
+        ensure!(binding["sha256"] == row["sha256"], "Page preview was modified");
+        targets.push((path, binding));
+    }
+    if apply {
+        for (path, binding) in &targets {
+            reject_stage_links(path)?;
+            ensure!(crate::check_ledger::bind_file(path)? == *binding, "Page changed before cleanup");
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(json!({"status":if apply {"removed"} else {"dry_run"},
+        "pages":targets.into_iter().map(|(_, binding)| binding).collect::<Vec<_>>() }))
+}
+
 pub fn load(skill_root:Option<&Path>,verify_paths:bool)->Result<Value>{
     load_in(skill_root,verify_paths,None)
 }
@@ -1412,6 +1523,59 @@ pub fn preflight(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&st
     preflight_in(skill_root,query,item_key,storage_override,create_work_dirs,None)
 }
 /// Like [`preflight`] but resolves `~/.z2o` from an explicit home override.
+fn discover_zotero_storage(home: Option<&Path>) -> Option<PathBuf> {
+    let user = home.map(Path::to_path_buf).or_else(|| {
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from)
+    })?;
+    let profiles = if cfg!(windows) {
+        let app_data = if home.is_none() {
+            std::env::var_os("APPDATA").filter(|value| !value.is_empty()).map(PathBuf::from)
+        } else { None };
+        app_data.unwrap_or_else(|| user.join("AppData").join("Roaming")).join("Zotero").join("Zotero")
+    } else if cfg!(target_os = "macos") {
+        user.join("Library").join("Application Support").join("Zotero")
+    } else {
+        user.join(".zotero").join("zotero")
+    };
+    let config = fs::read_to_string(profiles.join("profiles.ini")).ok();
+    if let Some(config) = config {
+        let mut candidates = Vec::new();
+        for section in config.split('[') {
+            if !section.starts_with("Profile") {
+                continue;
+            }
+            let values: std::collections::BTreeMap<_, _> = section.lines().filter_map(|s| s.trim().split_once('=')).collect();
+            if let Some(location) = values.get("Path") {
+                let location = if values.get("IsRelative") == Some(&"1") {
+                    profiles.join(*location)
+                } else {
+                    PathBuf::from(*location)
+                };
+                candidates.push((values.get("Default") == Some(&"1"), location));
+            }
+        }
+        let preferred: Vec<_> = candidates.iter().filter(|(default, _)| *default).collect();
+        let location = match (preferred.as_slice(), candidates.as_slice()) {
+            ([(_, location)], _) | ([], [(_, location)]) => location,
+            ([], []) => return user.join("Zotero").join("storage").is_dir()
+                .then(|| user.join("Zotero").join("storage")),
+            _ => return None,
+        };
+        let prefs = fs::read_to_string(location.join("prefs.js")).unwrap_or_default();
+        if prefs.lines().any(|line| line.trim() == r#"user_pref("extensions.zotero.useDataDir", true);"#) {
+            let raw = prefs.lines().find_map(|line| {
+                line.trim().strip_prefix(r#"user_pref("extensions.zotero.dataDir", "#)?.strip_suffix(");")
+            })?;
+            let custom = serde_json::from_str::<String>(raw).ok().map(PathBuf::from)?;
+            let storage = custom.join("storage");
+            return (custom.is_absolute() && storage.is_dir()).then_some(storage);
+        }
+    }
+    let standard = user.join("Zotero").join("storage");
+    standard.is_dir().then_some(standard)
+}
+
 pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<&str>,storage_override:Option<&Path>,create_work_dirs:bool,home:Option<&Path>)->Result<Value>{
     let loaded=load_in(skill_root,true,home)?;
     let profile=&loaded["profile"];
@@ -1432,7 +1596,9 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
         .or_else(||zotero_probe.get("library").filter(|v|v.is_object()));
     let lib_type=lib_obj.and_then(|v|v["type"].as_str()).unwrap_or("user");
     let lib_id=lib_obj.and_then(|v|v["id"].as_u64()).unwrap_or(0);
-    let storage_owned=profile["paths"]["zotero_storage_dir"].as_str().map(PathBuf::from);
+    let storage_owned=profile["paths"]["zotero_storage_dir"].as_str().map(PathBuf::from)
+        .or_else(|| profile["paths"]["zotero_data_dir"].as_str().map(|p| Path::new(p).join("storage")))
+        .or_else(|| if storage_override.is_none() { discover_zotero_storage(home) } else { None });
     let storage=storage_override.or(storage_owned.as_deref()).filter(|p|p.is_dir());
     let work_root=profile["paths"]["work_root"].as_str();
     let vault_root=profile["paths"]["obsidian_vault_root"].as_str();
@@ -1607,6 +1773,31 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn stage_requires_direct_run_and_tolerates_missing_preview_directory() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let scratch = tempfile::Builder::new().prefix(".tmp-stage-path-").tempdir_in(project).unwrap();
+        let work = scratch.path().join(".z2o_work");
+        let run = work.join("abc");
+        let layout = run.join("evidence").join("pdf-layout").join("snapshot");
+        fs::create_dir_all(&layout).unwrap();
+        let nested = run.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(stage_workspace(scratch.path(), "abc", Some(&run)).is_ok());
+        assert!(stage_workspace(scratch.path(), "abc", Some(&nested)).is_err());
+        fs::write(work.join("bad"), "not a directory").unwrap();
+        assert!(stage_workspace(scratch.path(), "bad", None).is_err());
+        let manifest = layout.join("visual-review-regions.json");
+        fs::write(&manifest, r#"{"rendered_pages":[{"path":"missing","sha256":"unused"}]}"#).unwrap();
+        assert_eq!(clean_stage_pages(scratch.path(), "abc", &manifest, true).unwrap()["pages"], json!([]));
+        #[cfg(unix)]
+        {
+            let alias = work.join("alias");
+            std::os::unix::fs::symlink(&run, &alias).unwrap();
+            assert!(clean_stage_pages(scratch.path(), "alias", &manifest, true).is_err());
+        }
+    }
+
     use super::*;
     #[test]
     fn rejects_mistyped_profile_fields() {

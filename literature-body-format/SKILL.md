@@ -1,6 +1,6 @@
 ---
 name: literature-body-format
-version: v2.1.10
+version: v2.1.11
 description: 规范 Obsidian 文献正文的标题层级、间距、加粗、段落、图表公式及参考文献编号。保留内容语义和既有锚点，不承担翻译或引用目标匹配。
 ---
 
@@ -59,7 +59,7 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 - [BODY-C11] 正文首个编号 H2 从 `1` 开始。
 - [BODY-C12] 参与编号的标题按 `1`、`1.1`、`1.1.1` 逐级连续编号，包含附录、参考文献和补充材料。
 - [BODY-C13] 摘要标题不参与编号。
-- [BODY-C14] 「Zotero原条目」标题不参与编号。
+- [BODY-C14] 「Zotero Item」标题不参与编号。
 - [BODY-C15] 保留原文章节层级。
 - [BODY-C16] 保留原文章节顺序。
 - [BODY-C17] 记录新旧标题映射。
@@ -262,7 +262,7 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 - [BODY-C216] 书目节序号与标题之间使用一个半角空格，如 `## 10 参考文献`、`### 11.3 参考文献`。
 - [BODY-C217] 补充材料章名统一为「补充材料」。
 - [BODY-C218] 补充材料整章位于主文全部内容之后，包括主文参考文献。
-- [BODY-C219] 补充材料整章位于「Zotero原条目」之前。
+- [BODY-C219] 补充材料整章位于「Zotero Item」之前。
 - [BODY-C220] 补充材料按最终章序编号。
 - [BODY-C221] 迁移补充材料重编号影响的章节链接。
 - [BODY-C222] 参考文献保留原文顺序。
@@ -369,7 +369,7 @@ Rich Table 的每张工作表分别检查 `title`。独立表标签使用 `**表
 - [ ] [BODY-A23] 书目标题没有附加文字。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A24] 受影响的章节链接已按第 9 步核对。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A25] 补充材料位于主文全部内容之后，包括主文参考文献。 <!-- check-type: offline_outcome -->
-- [ ] [BODY-A26] 最后一个 H2 为「Zotero原条目」链接标题，按[篇内链接验收](../literature-internal-links/SKILL.md#验收标准)核对。 <!-- check-type: offline_outcome -->
+- [ ] [BODY-A26] 最后一个 H2 为「Zotero Item」链接标题，按[篇内链接验收](../literature-internal-links/SKILL.md#验收标准)核对。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A27] 已按检查表复核源码差异。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A28] 转义处理经复跑保持幂等。 <!-- check-type: execution_process -->
 - [ ] [BODY-A29] 受影响的解析结构已核对。 <!-- check-type: offline_outcome -->

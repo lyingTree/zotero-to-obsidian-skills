@@ -78,6 +78,14 @@ impl Drop for TargetLock{
     }
 }
 pub(crate) fn lock_target(path: &Path) -> Result<TargetLock> {
+    lock_target_with_policy(path, false)
+}
+
+pub(crate) fn lock_target_wait(path: &Path) -> Result<TargetLock> {
+    lock_target_with_policy(path, true)
+}
+
+fn lock_target_with_policy(path: &Path, wait: bool) -> Result<TargetLock> {
     let file_name = path
         .file_name()
         .context("ledger file name")?
@@ -97,7 +105,8 @@ pub(crate) fn lock_target(path: &Path) -> Result<TargetLock> {
         .truncate(false)
         .open(&lock_path)?;
     no_link(&lock_path)?;
-    if let Err(e) = FileExt::try_lock_exclusive(&file) {
+    let locked = if wait { FileExt::lock_exclusive(&file) } else { FileExt::try_lock_exclusive(&file) };
+    if let Err(e) = locked {
         if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             return Err(e).context("Another native process is updating this ledger");
         }

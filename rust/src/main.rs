@@ -18,6 +18,7 @@ fn usage_json()->serde_json::Value{
             "describe":"z2o describe                  List runtime identity and all registered operation names",
             "describe_op":"z2o describe <operation>      Show positional args, kwargs, and request_template for one operation",
             "describe_all":"z2o describe --all            Include schemas for every registered operation",
+            "stage":"z2o stage <workspace|preflight|prepare|draft-from-tex|check|link-bibliography|verify-pair|clean-pages> ...",
             "invoke_file":"z2o invoke <request.json> [--output <response.json>]     Execute an operation from a UTF-8 JSON file",
             "invoke_stdin":"z2o invoke - [--output <response.json>]                  Execute an operation reading UTF-8 JSON from stdin",
             "package":"z2o package <source_root> <destination> [--ocr-bundle <ocr_dir>]",
@@ -72,6 +73,45 @@ fn run()->Result<serde_json::Value>{
                 Some(op)=>describe_operation(op),
                 None=>Err(anyhow!("operation name must be valid UTF-8")),
             }
+        }
+        Some("stage") => {
+            let action = args.next().ok_or_else(|| anyhow!("Stage name required"))?;
+            let stage = action.to_str().ok_or_else(|| anyhow!("Stage name must be UTF-8"))?;
+            if stage == "clean-pages" {
+                let project = PathBuf::from(args.next().ok_or_else(|| anyhow!("Project root required"))?);
+                let run = args.next().ok_or_else(|| anyhow!("Run identifier required"))?;
+                let layout = PathBuf::from(args.next().ok_or_else(|| anyhow!("Layout manifest required"))?);
+                let apply = match args.next() {
+                    None => false,
+                    Some(flag) if flag == "--apply" => true,
+                    _ => return Err(anyhow!("Unknown cleanup argument")),
+                };
+                ensure!(args.next().is_none(), "Unexpected cleanup argument");
+                return z2o_native::user_profile::clean_stage_pages(&project,
+                    run.to_str().ok_or_else(|| anyhow!("Run identifier must be UTF-8"))?, &layout, apply);
+            }
+            if stage == "workspace" {
+                let project = PathBuf::from(args.next().ok_or_else(|| anyhow!("Project root required"))?);
+                let run = args.next().ok_or_else(|| anyhow!("Run identifier required"))?;
+                let existing = args.next().map(PathBuf::from);
+                ensure!(args.next().is_none(), "Unexpected workspace argument");
+                return z2o_native::user_profile::stage_workspace(&project,
+                    run.to_str().ok_or_else(|| anyhow!("Run identifier must be UTF-8"))?, existing.as_deref());
+            }
+            let operation = match stage {
+                "preflight" => "user_profile.preflight",
+                "prepare" => "prepare_source_inventory.prepare_paper",
+                "draft-from-tex" => "prepare_source_inventory.draft_from_tex",
+                "check" => "note_pipeline.process_markdown",
+                "link-bibliography" => "vault_library.match_zotero_catalogs",
+                "verify-pair" => "vault_publish.verify_bilingual_pair",
+                _ => return Err(anyhow!("Unknown stage: {stage}")),
+            };
+            let file = PathBuf::from(args.next().ok_or_else(|| anyhow!("Stage request file required"))?);
+            ensure!(args.next().is_none(), "Unexpected stage argument");
+            let request = pipeline::read_json(&file)?;
+            ensure!(request["operation"] == operation, "Request operation does not match stage");
+            invoke(request)
         }
         Some("--version")=>{ensure!(args.next().is_none(),"unexpected argument");Ok(json!({"engine":"rust","version":format!("v{ENGINE_VERSION}"),"engine_version":ENGINE_VERSION}))}
         Some("verify-ocr-package")=>{

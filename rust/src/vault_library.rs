@@ -148,7 +148,7 @@ fn find_zotero_footers(bytes:&[u8])->Result<Vec<Value>>{
             let span_start=r.start+l.start;
             let span_end=r.start+l.end;
             let label=&raw[r.start+l.label_start..r.start+l.label_end];
-            if !matches!(norm(label).as_str(),"zotero 原条目"|"zotero原条目"){continue;}
+            if !matches!(norm(label).as_str(),"zotero 原条目"|"zotero原条目"|"zotero item"){continue;}
             let Some((group,k))=parse_uri(&l.href)else{continue;};
             let prefix=&raw[r.start..span_start];
             let heading=prefix.strip_prefix("##").is_some_and(|rest|!rest.is_empty()&&rest.bytes().all(|b|matches!(b,b' '|b'\t')));
@@ -339,6 +339,206 @@ fn identity(v:&Value)->Option<(&str,u64,&str)>{
     let kind=v["library"]["type"].as_str()?;let id=v["library"]["id"].as_u64()?;let key=v["key"].as_str()?;
     (matches!(kind,"user"|"group")&&id>0&&key.len()==8&&v["data"]["key"]==key).then_some((kind,id,key))
 }
+fn first_author_surname(data: &Value) -> Option<String> {
+    let author = data["creators"].as_array()?.iter().find(|row| row["creatorType"] == "author")?;
+    text(&author["lastName"]).map(norm).or_else(|| text(&author["name"]).and_then(surname_hint))
+}
+
+fn surname_hint(name: &str) -> Option<String> {
+    let surname = if let Some((surname, _)) = name.split_once(',') {
+        surname.trim()
+    } else {
+        name.split_whitespace().last()?
+    };
+    (!surname.is_empty()).then(|| norm(surname))
+}
+
+fn citation_arxiv(data: &Value) -> Option<String> {
+    for field in ["arxiv", "arxiv_id", "archiveID", "DOI", "doi", "url", "extra", "libraryCatalog"] {
+        let Some(raw) = text(&data[field]) else { continue };
+        let input = if matches!(field, "arxiv" | "arxiv_id" | "archiveID") {
+            json!({"archiveID":raw})
+        } else {
+            json!({(field):raw})
+        };
+        if let Some(id) = crate::tex_source::detect_arxiv_id(&input, None) {
+            return Some(id.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn arxiv_work(id: &str) -> &str {
+    id.rsplit_once('v').filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(id, |(work, _)| work)
+}
+
+fn close_title(first: &str, second: &str) -> bool {
+    let (short, long) = if first.chars().count() < second.chars().count() { (first, second) } else { (second, first) };
+    let short_len = short.chars().count();
+    short_len >= 20 && long.contains(short) && short_len * 100 >= long.chars().count() * 96
+}
+
+/// Match every reference against all retrieved Zotero items, including items
+/// with no corresponding Vault note. Weak evidence is reported separately.
+pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<Value> {
+    let references = references.as_array().context("Expected reference array")?;
+    let mut by_doi = BTreeMap::<String, Vec<&Value>>::new();
+    let mut by_title = BTreeMap::<String, Vec<&Value>>::new();
+    let mut by_first_author = BTreeMap::<String, Vec<&Value>>::new();
+    let mut by_arxiv = BTreeMap::<String, Vec<&Value>>::new();
+    for catalog in catalogs {
+        for row in catalog["items"].as_array().context("Expected Zotero catalog items")? {
+            let data = &row["data"];
+            if let Some(value) = text(&data["DOI"]).map(doi) {
+                by_doi.entry(value).or_default().push(row);
+            }
+            if let Some(value) = text(&data["title"]).map(norm) {
+                by_title.entry(value).or_default().push(row);
+            }
+            if let Some(name) = first_author_surname(data) {
+                by_first_author.entry(name).or_default().push(row);
+            }
+            if let Some(value) = citation_arxiv(data) {
+                by_arxiv.entry(arxiv_work(&value).to_owned()).or_default().push(row);
+            }
+        }
+    }
+    let mut decisions = Vec::with_capacity(references.len());
+    let mut counts = BTreeMap::new();
+    for reference in references {
+        let title = text(&reference["title"]).map(norm);
+        let doi_key = text(&reference["doi"]).map(doi);
+        let arxiv = citation_arxiv(reference);
+        let source_year = text(&reference["year"]).and_then(year)
+            .or_else(|| reference["year"].as_u64().filter(|n| (1000..=2999).contains(n)).map(|n| n.to_string()));
+        let source_kind = text(&reference["item_type"]);
+        let source_authors = reference["authors"].as_array().and_then(|list|
+            list.iter().map(|author| text(author).map(norm)).collect::<Option<Vec<_>>>()
+        );
+        let first_surname = text(&reference["first_author_surname"]).map(norm)
+            .or_else(|| reference["authors"].as_array()?.first()?.as_str().and_then(surname_hint));
+        let mut candidates = BTreeMap::new();
+        let rows = doi_key.as_ref().and_then(|key| by_doi.get(key)).into_iter().flatten()
+            .chain(arxiv.as_deref().and_then(|key| by_arxiv.get(arxiv_work(key))).into_iter().flatten())
+            .chain(title.as_ref().and_then(|key| by_title.get(key)).into_iter().flatten())
+            .chain(first_surname.as_ref().and_then(|key| by_first_author.get(key)).into_iter().flatten()
+                .filter(|row| {
+                    let data = &row["data"];
+                    let close_year = source_year.as_deref().and_then(|s| s.parse::<i32>().ok())
+                        .zip(text(&data["date"]).and_then(year).and_then(|s| s.parse::<i32>().ok()))
+                        .is_some_and(|(a, b)| (a-b).abs() <= 1);
+                    close_year && title.as_deref().zip(text(&data["title"]).map(norm))
+                        .is_some_and(|(source, target)| close_title(source, &target))
+                }));
+        for row in rows {
+            let (kind, library, key) = identity(row).context("Invalid Zotero record identity")?;
+            ensure!(key.bytes().all(|b| b.is_ascii_alphanumeric()), "Invalid Zotero item key");
+            let data = &row["data"];
+            let item_doi = text(&data["DOI"]).map(doi);
+            let item_arxiv = citation_arxiv(data);
+            let item_title = text(&data["title"]).map(norm);
+            let item_year = text(&data["date"]).and_then(year);
+            let item_authors = author_tokens(&data["creators"]);
+            let item_kind = text(&data["itemType"]);
+            let doi_match = doi_key.is_some() && doi_key == item_doi;
+            let arxiv_match = arxiv.is_some() && arxiv == item_arxiv && source_kind == Some("preprint");
+            let metadata_match = doi_key.is_none() && arxiv.is_none()
+                && title.is_some() && title == item_title
+                && source_year.is_some() && source_year == item_year
+                && source_authors.as_ref().is_some_and(|a| !a.is_empty())
+                && source_authors == item_authors;
+            let metadata_conflict = title.as_ref().zip(item_title.as_ref()).is_some_and(|(a, b)| a != b)
+                || source_year.as_ref().zip(item_year.as_ref()).is_some_and(|(a, b)| a != b)
+                || source_authors.as_ref().zip(item_authors.as_ref()).is_some_and(|(a, b)| !a.is_empty() && a != b);
+            let version_conflict = !item_kind.is_some_and(|kind| !matches!(kind, "attachment" | "note" | "annotation"))
+                || source_kind.is_none() || source_kind != item_kind
+                || arxiv.as_ref().zip(item_arxiv.as_ref()).is_some_and(|(a, b)| a != b)
+                || (arxiv_match && item_doi.as_deref().is_some_and(|doi| !doi.starts_with("10.48550/arxiv.")));
+            let strong = !version_conflict && !metadata_conflict
+                && (doi_match || (doi_key.is_none() && (arxiv_match || metadata_match)));
+            let uri = if kind == "group" {
+                format!("zotero://select/groups/{library}/items/{key}")
+            } else {
+                format!("zotero://select/library/items/{key}")
+            };
+            candidates.insert((kind, library, key), json!({
+                "uri": uri, "title": data["title"], "date": data["date"],
+                "item_type": data["itemType"], "strong": strong,
+                "doi_match":doi_match, "arxiv_match":arxiv_match,
+                "metadata_match":metadata_match, "metadata_conflict":metadata_conflict, "version_conflict":version_conflict
+            }));
+        }
+        let strong = candidates.values().filter(|candidate| candidate["strong"] == true).collect::<Vec<_>>();
+        let (status, uri) = match strong.as_slice() {
+            [one] => ("matched", one["uri"].clone()),
+            [] if candidates.is_empty() => ("unmatched", Value::Null),
+            _ => ("needs_review", Value::Null),
+        };
+        *counts.entry(status).or_insert(0usize) += 1;
+        decisions.push(json!({"reference":reference,"status":status,"uri":uri,
+            "candidates":candidates.into_values().collect::<Vec<_>>() }));
+    }
+    Ok(json!({
+        "library_count": catalogs.len(),
+        "libraries": catalogs.iter().map(|catalog| &catalog["library"]).collect::<Vec<_>>(),
+        "counts":counts, "references":decisions
+    }))
+}
+
+/// Apply only matched destinations to explicitly bound single-line reference
+/// entries. Keep the visible citation, DOI link, and block anchor intact.
+pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> {
+    let inventory = crate::inventory::inspect(markdown)?;
+    ensure!(inventory.counts.get("bibliography").copied().unwrap_or_default() == inventory.bibliography_anchors.len(),
+        "Every bibliography entry needs a unique recognized anchor");
+    let lines: Vec<_> = markdown.split_inclusive('\n').collect();
+    let mut entries = BTreeMap::new();
+    for decision in report["references"].as_array().context("Expected Zotero match decisions")? {
+        let reference = &decision["reference"];
+        let anchor = reference["anchor"].as_str().and_then(|value| value.strip_prefix('^'))
+            .context("Reference anchor required for link insertion")?;
+        ensure!(crate::validate::citation_preview_anchor(anchor).is_some(), "Invalid reference anchor");
+        let number = *inventory.bibliography_anchors.get(anchor).context("Reference anchor is outside the bibliography")?;
+        let line = lines[number - 1].trim_end_matches(['\r', '\n']);
+        let source = reference["source_line"].as_str().context("Exact source_line required for link insertion")?;
+        ensure!(!source.contains(['\r', '\n']) && crate::validate::anchor(source) == Some(anchor),
+            "Invalid source entry binding");
+        let replacement = match decision["uri"].as_str() {
+            Some(uri) => {
+                ensure!(parse_uri(uri).is_some(), "Invalid Zotero match URI");
+                let zotero_links: Vec<_> = syntax::scan_links(source).into_iter()
+                    .filter(|link| !link.image && parse_uri(&link.href).is_some()).collect();
+                if zotero_links.is_empty() {
+                    let trimmed = source.trim_end_matches([' ', '\t']);
+                    let anchor_start = trimmed.len() - anchor.len() - 1;
+                    let prefix = trimmed[..anchor_start].trim_end_matches([' ', '\t']);
+                    format!("{prefix} [Zotero]({uri}){}", &source[prefix.len()..])
+                } else {
+                    ensure!(zotero_links.len() == 1 && zotero_links[0].href == uri,
+                        "Existing Zotero link conflicts with the matched item");
+                    source.to_owned()
+                }
+            }
+            None => source.to_owned(),
+        };
+        ensure!(line == source || line == replacement, "Source reference line no longer matches");
+        ensure!(entries.insert(number, replacement).is_none(), "Duplicate reference anchor binding");
+    }
+    ensure!(entries.len() == inventory.bibliography_anchors.len(), "Every visible bibliography anchor must have a reference decision");
+    let mut linked = String::with_capacity(markdown.len());
+    for (index, line) in lines.into_iter().enumerate() {
+        if let Some(replacement) = entries.get(&(index + 1)) {
+            let body = line.trim_end_matches(['\r', '\n']);
+            linked.push_str(replacement);
+            linked.push_str(&line[body.len()..]);
+        } else {
+            linked.push_str(line);
+        }
+    }
+    Ok(linked)
+}
+
 /// Recheck the actual note and the actual bound raw Zotero data. Bibliographic
 /// identity requires all confirmed source fields, including publication type.
 /// Even unique exact candidates still require publication-version observation.
@@ -515,6 +715,74 @@ pub fn match_references_batch(
         "results":results,"source_fidelity":"not_assessed","boundary":BOUNDARY,
     }))
 }
+#[cfg(test)]
+mod full_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn strong_identifiers_do_not_override_conflicts() {
+        let item = json!({"key":"ABC12345","library":{"type":"user","id":9},"data":{
+            "key":"ABC12345","itemType":"journalArticle","title":"Research article with a descriptive title",
+            "date":"2024","DOI":"10.1000/a","abstractNote":"Compare arXiv:2401.00001",
+            "creators":[{"creatorType":"author","name":"Dana Example"}]
+        }});
+        let preprint = json!({"key":"BCD12345","library":{"type":"user","id":9},"data":{
+            "key":"BCD12345","itemType":"preprint","title":"Preprint work","archiveID":"2401.00001v2"
+        }});
+        let mut entries = json!([
+            {"doi":"10.1000/a","item_type":"journalArticle"},
+            {"doi":"10.1000/a","item_type":"journalArticle","title":"Different title"},
+            {"doi":"10.1000/a"},
+            {"arxiv":"2401.00001v2","item_type":"preprint"},
+            {"arxiv_id":"2401.00001v1","item_type":"preprint"},
+            {"title":"Research article with a descriptive title.","authors":["Dana Example"],"year":2025},
+            {"title":"Unrelated work"}
+        ]);
+        let mut catalog = json!({"items":[item, preprint]});
+        let report = match_zotero_catalogs(std::slice::from_ref(&catalog), &entries).unwrap();
+        let statuses: Vec<_> = report["references"].as_array().unwrap().iter()
+            .map(|decision| decision["status"].as_str().unwrap()).collect();
+        assert_eq!(statuses, ["matched","needs_review","needs_review","matched","needs_review","needs_review","unmatched"]);
+        assert_eq!(report["references"][3]["candidates"].as_array().unwrap().len(), 1);
+        catalog["items"][1]["data"]["DOI"] = json!("10.1000/formal");
+        entries[0]["year"] = json!(2020);
+        let report = match_zotero_catalogs(&[catalog], &entries).unwrap();
+        assert_eq!(report["references"][0]["status"], "needs_review");
+        assert_eq!(report["references"][3]["status"], "needs_review");
+    }
+
+    #[test]
+    fn attaches_only_unique_version_matched_items_and_checks_coverage() {
+        let item = |kind: &str, id: u64, key: &str| json!({
+            "key":key, "library":{"type":kind,"id":id},
+            "data":{"key":key, "title":"Citation identity", "itemType":"journalArticle",
+                "date":"2024", "creators":[{"creatorType":"author","firstName":"Dana","lastName":"Example"}]}
+        });
+        let personal = json!({"items":[item("user", 9, "ABC12345")]});
+        let group = json!({"items":[item("group", 15, "BCD12345")]});
+        let line = "1. Example. Citation identity (2024). ^ref-1";
+        let note = format!("# Paper\n\n## References\n{line}\n");
+        let refs = json!([{"anchor":"^ref-1", "source_line":line, "title":"Citation identity",
+            "item_type":"journalArticle", "year":"2024", "authors":["Dana Example"]}]);
+        let matched = match_zotero_catalogs(std::slice::from_ref(&personal), &refs).unwrap();
+        let linked = link_zotero_references(&note, &matched).unwrap();
+        assert!(linked.contains("[Zotero](zotero://select/library/items/ABC12345) ^ref-1"));
+        assert_eq!(link_zotero_references(&linked, &matched).unwrap(), linked);
+        let odd_line = "1. Example. Citation identity (2024).\t^REF1  ";
+        let odd_note = format!("# Paper\n\nProse. ^ref-99\n\n## References\n{odd_line}\n");
+        let mut odd_report = matched.clone();
+        odd_report["references"][0]["reference"]["anchor"] = json!("^REF1");
+        odd_report["references"][0]["reference"]["source_line"] = json!(odd_line);
+        let odd_linked = link_zotero_references(&odd_note, &odd_report).unwrap();
+        assert!(odd_linked.contains("ABC12345)\t^REF1  "));
+        assert!(link_zotero_references(&(note.clone() + "2. Another. ^ref-2\n"), &matched).is_err());
+        let duplicate = match_zotero_catalogs(&[personal, group], &refs).unwrap();
+        assert_eq!(duplicate["references"][0]["status"], "needs_review");
+        assert_eq!(duplicate["references"][0]["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(link_zotero_references(&note, &duplicate).unwrap(), note);
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

@@ -1,6 +1,6 @@
 ---
 name: literature-library-links
-version: v2.1.10
+version: v2.1.11
 description: 将文献参考条目与 Obsidian 文献库中已有笔记核对，建立有身份与版本证据的跨文件出链。保留完整书目显示文字，不凭相似题名强配、不创建缺失文献。
 ---
 
@@ -23,7 +23,7 @@ description: 将文献参考条目与 Obsidian 文献库中已有笔记核对，
 
 LIB-A08 直接使用 [确定性阶段辅助](../literature-zotero2obsidian/references/atomic-stage-checks.md) 的 audit_unchanged_properties(stage="library") 比较原始 YAML 字节；对明确列出的出链目标运行 inspect_relative_files，文件存在不等于身份或版本唯一。
 
-1. 通过 `vault_library.index` 索引实际 vault 和已确认文献根的原条目 URI，结合 `zotero_local.catalog` 实际原始条目清单，按 `vault_library.match_reference` 核对绑定快照、完整原文题名、作者、年份、出版类型和 DOI。唯一候选仍须核对实际版本；不得将库目录缺失或旧快照视为当前无候选。Rust 查询不可用时阻断，不回退旧脚本。
+1. 将每条主文与 SI 书目分别提交 `link-bibliography`，由 Rust 检索所有可访问 Zotero 库。输入 JSON 数组或 `{references: [...]}`，逐条提供 `anchor`（含 ^）、精确 `source_line`、DOI 或 arXiv 证据，以及可确认的 `title`、`authors`、`year`、`item_type`。目录不完整时中止；歧义及弱候选写入报告。
 2. 核对每个候选自身的题头、属性及关联 Zotero 条目。
 3. 保存 bibliography_id、参考 ID、目标路径、条目身份、版本证据和指纹；主文与各份 SI 的同号条目分别核对。
 

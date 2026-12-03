@@ -488,8 +488,12 @@ fn inspect(mut client:Client,kind:&str,id:u64,item_key:&str,storage_root:Option<
 /// actual page observations and no attachment downloads. For very large
 /// libraries the budget fails explicitly rather than returning a false EOF.
 pub fn catalog(kind:&str,id:u64,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+    catalog_at(SocketAddr::from((Ipv4Addr::LOCALHOST, 23119)), kind, id, &mut progress)
+}
+
+fn catalog_at(addr: SocketAddr, kind: &str, id: u64, mut progress: impl FnMut(usize, usize, &str)) -> Result<Value> {
     let prefix=library(kind,id)?;
-    let mut client=Client::new(SocketAddr::from((Ipv4Addr::LOCALHOST,23119)));
+    let mut client=Client::new(addr);
     let items=client.all(&format!("{prefix}/items/top"),kind,id,&mut progress)?;
     let actual=items.first().map(|r|r["library"]["id"].as_u64().unwrap()).or(if id>0{Some(id)}else{None});
     ensure!(items.iter().all(|r|r["library"]["id"].as_u64()==actual),"Zotero catalog spans more than one actual library");
@@ -498,6 +502,128 @@ pub fn catalog(kind:&str,id:u64,mut progress:impl FnMut(usize,usize,&str))->Resu
         "pagination_complete":true,"local_version_consistent":stable,"api_reads":client.observations,
         "attachment_downloaded":false,"zotero_modified":false,"source_fidelity":"not_assessed","boundary":BOUNDARY}))
 }
+fn catalog_snapshot_matches(catalog: &Value, kind: &str, id: u64, server: &str, version: &str) -> bool {
+    let library = &catalog["library"];
+    let actual_id = library["id"].as_u64();
+    library["type"] == kind
+        && actual_id.is_some_and(|actual| actual > 0 && (id == 0 || actual == id))
+        && catalog["pagination_complete"] == true && catalog["local_version_consistent"] == true
+        && catalog["api_reads"].as_array().is_some_and(|reads| !reads.is_empty()
+            && reads.iter().all(|read| read["library_version"].as_str() == Some(version)
+                && read["server_id"].as_str() == Some(server)))
+        && catalog["items"].as_array().is_some_and(|items| items.iter().all(|row| row["library"]["type"] == kind && row["library"]["id"].as_u64() == actual_id))
+}
+
+fn catalog_with_cache(addr: SocketAddr, kind: &str, id: u64, cache: Option<&Path>, mut progress: impl FnMut(usize, usize, &str)) -> Result<Value> {
+    let Some(cache) = cache else {
+        return catalog_at(addr, kind, id, progress);
+    };
+    let location = cache.join(format!("{kind}-{id}.json"));
+    crate::pipeline::ensure_outside_vault(&location)?;
+    fs::create_dir_all(cache)?;
+    // Acquire before probing; a waiter observes a fresh version, not the
+    // version it saw before another process completed a cache update.
+    let _lock = crate::check_write::lock_target_wait(&location)?;
+    match fs::symlink_metadata(&location) {
+        Ok(metadata) => ensure!(metadata.is_file() && !files::is_linked(&location, &metadata), "Unsafe Zotero cache entry"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut client = Client::new(addr);
+    let route = format!("{}/items/top?format=json&include=data&limit=1", library(kind, id)?);
+    let (_, headers) = client.get(&route, VersionScope::Library)?;
+    let version = headers.get("last-modified-version");
+    let server = headers.get("zotero-server-id");
+    let cached = crate::pipeline::read_json(&location).ok();
+    let valid = |entry: &Value, expected_server: &str, expected_version: &str| -> Result<bool> {
+        let snapshot = &entry["catalog"];
+        Ok(catalog_snapshot_matches(snapshot, kind, id, expected_server, expected_version)
+            && entry["digest"] == files::digest(&serde_json::to_vec(&(expected_server, expected_version, snapshot))?))
+    };
+    if let (Some(server), Some(version), Some(entry)) = (server, version, cached.as_ref()) {
+        if entry["version"].as_str() == Some(version.as_str())
+            && entry["server"].as_str() == Some(server.as_str()) && valid(entry, server, version)?
+        {
+            return Ok(entry["catalog"].clone());
+        }
+    }
+    let current = catalog_at(addr, kind, id, &mut progress)?;
+    if let (Some(server), Some(version)) = (server, version) {
+        if catalog_snapshot_matches(&current, kind, id, server, version) {
+            if let Some(entry) = cached.as_ref().filter(|entry| entry["server"].as_str() == Some(server.as_str())) {
+                if let Some(prior) = entry["version"].as_str() {
+                    if prior.parse::<u64>().ok().zip(version.parse::<u64>().ok())
+                        .is_some_and(|(a, b)| a > b) && valid(entry, server, prior)?
+                    {
+                        return Ok(current);
+                    }
+                }
+            }
+            let digest = files::digest(&serde_json::to_vec(&(server, version, &current))?);
+            let entry = json!({"server":server, "version":version, "catalog":current, "digest":digest});
+            crate::pipeline::publish_replace(&location, &serde_json::to_vec(&entry)?)?;
+        }
+    }
+    Ok(current)
+}
+
+pub fn accessible_catalogs(cache: Option<&Path>, mut progress: impl FnMut(usize, usize, &str)) -> Result<Vec<Value>> {
+    accessible_catalogs_at(SocketAddr::from((Ipv4Addr::LOCALHOST, 23119)), cache, &mut progress)
+}
+
+fn discover_groups(client: &mut Client) -> Result<BTreeSet<u64>> {
+    let mut groups = BTreeSet::new();
+    let mut total = None;
+    let mut observed_version = None;
+    loop {
+        let start = groups.len();
+        let route = format!("/api/users/0/groups?format=json&limit={PAGE}&start={start}");
+        let (body, headers) = client.get(&route, VersionScope::Library)?;
+        let version = headers.get("last-modified-version").cloned();
+        if let Some(first) = &observed_version {
+            ensure!(first == &version && version.is_some(), "Cannot verify group directory version across pages");
+        } else {
+            observed_version = Some(version);
+        }
+        let rows = body.as_array().context("Expected Zotero group array")?;
+        if let Some(count) = headers.get("total-results") {
+            let count = count.parse::<usize>()?;
+            ensure!(count <= MAX_ROWS && total.is_none_or(|old| old == count), "Unstable or oversized Zotero group list");
+            total = Some(count);
+        }
+        ensure!(rows.len() <= PAGE && start + rows.len() <= MAX_ROWS, "Invalid Zotero group page size");
+        let more = headers.get("link").is_some_and(|s| s.contains("rel=\"next\"") || s.contains("rel=next"));
+        for row in rows {
+            let id = row["id"].as_u64().filter(|id| *id > 0).context("Invalid Zotero group identity")?;
+            ensure!(groups.insert(id), "Duplicate group during Zotero pagination");
+        }
+        ensure!(total.is_none_or(|count| groups.len() <= count), "Zotero group pagination exceeds declared total");
+        if total == Some(groups.len()) {
+            ensure!(!more, "Inconsistent Zotero group pagination");
+            break;
+        }
+        if rows.is_empty() {
+            ensure!(!more && total.is_none(), "Incomplete Zotero group list");
+            break;
+        }
+        if total.is_none() && !more && rows.len() < PAGE {
+            break;
+        }
+    }
+    Ok(groups)
+}
+
+fn accessible_catalogs_at(addr: SocketAddr, cache: Option<&Path>, mut progress: impl FnMut(usize, usize, &str)) -> Result<Vec<Value>> {
+    let groups = discover_groups(&mut Client::new(addr))?;
+    let mut catalogs = vec![catalog_with_cache(addr, "user", 0, cache, &mut progress)?];
+    for id in groups {
+        catalogs.push(catalog_with_cache(addr, "group", id, cache, &mut progress)?);
+    }
+    ensure!(catalogs.iter().all(|c| c["local_version_consistent"] == true),
+        "Could not establish a complete, stable Zotero snapshot");
+    Ok(catalogs)
+}
+
 pub fn inspect_item(kind:&str,id:u64,item_key:&str,storage_root:Option<&Path>,paths:&Value,progress:impl FnMut(usize,usize,&str))->Result<Value>{
     inspect(Client::new(SocketAddr::from((Ipv4Addr::LOCALHOST,23119))),kind,id,item_key,storage_root,paths,progress)
 }
@@ -588,6 +714,146 @@ pub(crate) fn search_items_at(addr:SocketAddr,kind:&str,id:u64,opt:SearchOptions
 mod tests{
     use super::*;
     use std::{io::Cursor,net::TcpListener,thread};
+
+    fn catalog_server(
+        responses: Vec<(&'static str, &'static str, Value)>,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            for (route, headers, body) in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("Expected {route}: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = BufReader::new(&mut socket);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {route} ")), "{line}");
+                loop {
+                    line.clear();
+                    assert!(request.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break }
+                }
+                let body = serde_json::to_vec(&body).unwrap();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{headers}\r\n", body.len()).unwrap();
+                socket.write_all(&body).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn group_pagination_accepts_link_without_total_and_checks_version() {
+        const FIRST: &str = "/api/users/0/groups?format=json&limit=100&start=0";
+        const SECOND: &str = "/api/users/0/groups?format=json&limit=100&start=1";
+        const NEXT: &str = "Link: </api/users/0/groups?start=1>; rel=\"next\"\r\nLast-Modified-Version: 7\r\n";
+        for (version, success) in [
+            ("Last-Modified-Version: 7\r\n", true),
+            ("Last-Modified-Version: 8\r\n", false),
+        ] {
+            let (addr, server) = catalog_server(vec![
+                (FIRST, NEXT, json!([{"id":9}])), (SECOND, version, json!([{"id":11}]))
+            ]);
+            let result = discover_groups(&mut Client::new(addr));
+            if success {
+                assert_eq!(result.unwrap(), BTreeSet::from([9, 11]));
+            } else {
+                assert!(result.is_err());
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn accessible_catalogs_include_personal_and_all_group_items() {
+        const HEADERS: &str = "Zotero-Server-ID: local\r\nLast-Modified-Version: 7\r\nTotal-Results: 1\r\n";
+        let item = |kind: &str, id: u64| json!([{"key":"ABC12345","library":{"type":kind,"id":id},
+            "data":{"key":"ABC12345","itemType":"journalArticle"}}]);
+        let (addr, server) = catalog_server(vec![
+            ("/api/users/0/groups?format=json&limit=100&start=0", "Total-Results: 2\r\n", json!([{"id":9},{"id":11}])),
+            ("/api/users/0/items/top?format=json&include=data&limit=100&start=0", HEADERS, item("user", 1)),
+            ("/api/groups/9/items/top?format=json&include=data&limit=100&start=0", HEADERS, item("group", 9)),
+            ("/api/groups/11/items/top?format=json&include=data&limit=100&start=0", HEADERS, item("group", 11)),
+        ]);
+        let catalogs = accessible_catalogs_at(addr, None, |_, _, _| {}).unwrap();
+        assert_eq!(catalogs.iter().map(|catalog| catalog["library"]["id"].as_u64().unwrap()).collect::<Vec<_>>(),
+            vec![1, 9, 11]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn simultaneous_catalog_lookup_cannot_replace_a_newer_cached_version() {
+        const PROBE: &str = "/api/users/0/items/top?format=json&include=data&limit=1";
+        const FETCH: &str = "/api/users/0/items/top?format=json&include=data&limit=100&start=0";
+        const NEW: &str = "Zotero-Server-ID: local\r\nLast-Modified-Version: 8\r\nTotal-Results: 1\r\n";
+        const OLD: &str = "Zotero-Server-ID: local\r\nLast-Modified-Version: 7\r\nTotal-Results: 1\r\n";
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let scratch = tempfile::Builder::new().prefix(".tmp-zotero-lock-").tempdir_in(project).unwrap();
+        let item = json!([{"key":"ABC12345","library":{"type":"user","id":1},
+            "data":{"key":"ABC12345","itemType":"journalArticle"}}]);
+        let cache = scratch.path();
+        let (addr, server) = catalog_server(vec![(PROBE, NEW, item.clone()), (FETCH, NEW, item.clone())]);
+        catalog_with_cache(addr, "user", 0, Some(cache), |_, _, _| {}).unwrap();
+        server.join().unwrap();
+        let (new, new_server) = catalog_server(vec![(PROBE, NEW, item.clone())]);
+        let (old, old_server) = catalog_server(vec![(PROBE, OLD, item.clone()), (FETCH, OLD, item)]);
+        let barrier = std::sync::Barrier::new(2);
+        let look_up = |addr| {
+            barrier.wait();
+            catalog_with_cache(addr, "user", 0, Some(cache), |_, _, _| {}).unwrap();
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| look_up(new));
+            scope.spawn(|| look_up(old));
+        });
+        new_server.join().unwrap();
+        old_server.join().unwrap();
+        let record = crate::pipeline::read_json(&cache.join("user-0.json")).unwrap();
+        assert_eq!(record["version"], "8");
+    }
+
+    #[test]
+    fn catalog_cache_checks_server_version_digest_and_vault_boundary() {
+        const PROBE: &str = "/api/users/0/items/top?format=json&include=data&limit=1";
+        const FETCH: &str = "/api/users/0/items/top?format=json&include=data&limit=100&start=0";
+        const ORIGINAL: &str = "Zotero-Server-ID: local\r\nLast-Modified-Version: 7\r\nTotal-Results: 1\r\n";
+        const NEW_VERSION: &str = "Zotero-Server-ID: local\r\nLast-Modified-Version: 8\r\nTotal-Results: 1\r\n";
+        const NEW_SERVER: &str = "Zotero-Server-ID: another\r\nLast-Modified-Version: 8\r\nTotal-Results: 1\r\n";
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let scratch = tempfile::Builder::new().prefix(".tmp-zotero-cache-").tempdir_in(project).unwrap();
+        let cache = scratch.path().join("cache");
+        let item = json!([{"key":"ABC12345","library":{"type":"user","id":1},
+            "data":{"key":"ABC12345","itemType":"journalArticle"}}]);
+        let retrieve = |headers, fetch| {
+            let mut replies = vec![(PROBE, headers, item.clone())];
+            if fetch { replies.push((FETCH, headers, item.clone())); }
+            let (addr, server) = catalog_server(replies);
+            assert_eq!(catalog_with_cache(addr, "user", 0, Some(&cache), |_, _, _| {}).unwrap()["items"], item);
+            server.join().unwrap();
+        };
+        retrieve(ORIGINAL, true);
+        retrieve(ORIGINAL, false);
+        retrieve(NEW_VERSION, true);
+        retrieve(NEW_SERVER, true);
+        let record = cache.join("user-0.json");
+        let mut damaged = crate::pipeline::read_json(&record).unwrap();
+        damaged["digest"] = json!("changed");
+        fs::write(&record, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        retrieve(NEW_SERVER, true);
+        fs::create_dir(scratch.path().join(".obsidian")).unwrap();
+        assert!(catalog_with_cache(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), "user", 0,
+            Some(&cache), |_, _, _| {}).is_err());
+    }
 
     #[test]
     fn note_sync_previews_creates_updates_and_rejects_stale_versions() {

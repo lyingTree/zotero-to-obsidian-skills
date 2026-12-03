@@ -235,7 +235,7 @@ function stripReferenceTranslations(body){
  const cleaned=tail.replace(/（[^（）]*[\u3400-\u9fff][^（）]*）/g,'');
  return head+cleaned;
 }
-function validateAbstract(body,isThesis){
+function validateAbstract(body,isThesis,sourceMode){
  const lines=body.split(/\r?\n/),headings=[];
  const abstractName=/(?:[中英]文)?摘要|Abstract/i;
  const abstractTitle=new RegExp('^(?:'+abstractName.source+')(?:[ \\t]*[:：].*|[ \\t]*)$','i');
@@ -261,7 +261,7 @@ function validateAbstract(body,isThesis){
  const abstractArea=visible.slice(0,(next?.line??visible.length));
  if(abstractArea.some(line=>inlineLabel.test(line)))throw Error('请移除段首摘要标签，并用独立的 ## 摘要 作标题');
  if(!abstract)return;
- if(lines[abstract.line]!=='## 摘要'||abstract!==headings[0]||lines.slice(0,abstract.line).some(line=>line.trim()&&!/^ {0,3}>/.test(line)))throw Error('请在题头和正文之间单独一行写 ## 摘要，标题不编号');
+ if((!sourceMode&&lines[abstract.line]!=='## 摘要')||abstract!==headings[0]||lines.slice(0,abstract.line).some(line=>line.trim()&&!/^ {0,3}>/.test(line)))throw Error('请在题头和正文之间单独一行写 ## 摘要，标题不编号');
  if(!visible[abstract.line+1]?.trim()||next?.line===abstract.line+1)throw Error('摘要首段须紧接标题下一行');
  if(next?.level!==2||!/^## 1[ \t]+\S/.test(lines[next.line]))throw Error('摘要后须直接进入以 1 编号的正文 H2');
  if(isThesis){
@@ -293,13 +293,15 @@ function render(d,profile,body,key){
  const labels={journalArticle:'期刊论文',thesis:'学位论文',conferencePaper:'会议论文',preprint:'预印本'},type=labels[d.itemType];if(!type)throw Error('Unsupported actual Zotero type');
  const year=Number(String(d.date).match(/(?:18|19|20)\d{2}/)?.[0]);if(!year)throw Error('Missing verified publication year');
  if(!profile.authors?.length||!profile.affiliations?.length)throw Error('Authors and affiliations required');
- const yaml=['---','类型: '+JSON.stringify(type),'年份: '+year,'关键词: '+JSON.stringify(profile.keywords||[])];if(d.itemType==='journalArticle')yaml.push('期刊名: '+JSON.stringify(d.publicationTitle||''));yaml.push('---','');
- const title=profile.originalTitle||d.title;let head='# '+title+'\n';if(!/[\u3400-\u9fff]/.test(title)){if(!profile.titleZh)throw Error('Translated title required');head+=profile.titleZh+'\n';}head+='\n';
+ const sourceMode=profile.publicationRole==='source_note';
+ const sourceLabels={journalArticle:'Journal Article',thesis:'Thesis',conferencePaper:'Conference Paper',preprint:'Preprint'};
+ const yaml=sourceMode?['---','type: '+JSON.stringify(sourceLabels[d.itemType]),'year: '+year,'keywords: '+JSON.stringify(profile.keywords||[])]:['---','类型: '+JSON.stringify(type),'年份: '+year,'关键词: '+JSON.stringify(profile.keywords||[])];if(d.itemType==='journalArticle')yaml.push((sourceMode?'journal: ':'期刊名: ')+JSON.stringify(d.publicationTitle||''));yaml.push('---','');
+ const title=profile.originalTitle||d.title;let head='# '+title+'\n';if(!sourceMode&&!/[\u3400-\u9fff]/.test(title)){if(!profile.titleZh)throw Error('Translated title required');head+=profile.titleZh+'\n';}head+='\n';
  const superscript=marks=>marks.length?'${}^{'+marks.join(',')+'}$':'';
  const escapeName=name=>name.replace(/[\\*_#\[\]|~=$^<>]/g,'\\$&');
  head+=profile.authors.map(a=>{const label=escapeName(a.name);const name=a.email?'['+label+'](mailto:'+a.email+')':label;const marks=[...(a.units||[]),...(a.corresponding?['\\ast']:[])];return name+superscript(marks);}).join('; ')+'\n\n';
  head+=profile.affiliations.map(a=>{const marker=superscript(a.id==null||a.id===''?[]:[a.id]);return (marker?marker+' ':'')+escapeName(a.name);}).join('  \n')+'\n\n';
- validateAbstract(body,d.itemType==='thesis');
+ validateAbstract(body,d.itemType==='thesis'&&!sourceMode,sourceMode);
  validateSourceAdditions(body);
  if(/原有书目属性备存/.test(body))throw Error('请先清理原有书目属性备存');
  if(/\|库内全文\]\]/.test(body))throw Error('库内链接应以完整参考文献条目信息为显示文字');
@@ -307,7 +309,7 @@ function render(d,profile,body,key){
  const prepared=prepareFigureLinks(prepareBody(body.replace(/\r\n/g,'\n'),profile),profile);
   const converted=richTables(prepared,tp.obsidian.parseYaml,tp.obsidian.stringifyYaml);
   const withTableLinks=prepareTableLinks(converted.text,profile,tp.obsidian.parseYaml);
-  converted.text=formatEquationNumbering(prepareEquationLinks(withTableLinks,profile));if(/^\|[\s:|-]+\|\s*$/m.test(converted.text.replace(/```[\s\S]*?```/g,'')))throw Error('表格只能用 Rich Table 数据块，禁止 Markdown 管道表');return {text:yaml.join('\n')+'\n'+head+converted.text.trimEnd()+'\n\n---\n\n[Zotero 原条目](zotero://select/library/items/'+key+')\n',tables:converted.tables};
+  converted.text=formatEquationNumbering(prepareEquationLinks(withTableLinks,profile));if(/^\|[\s:|-]+\|\s*$/m.test(converted.text.replace(/```[\s\S]*?```/g,'')))throw Error('表格只能用 Rich Table 数据块，禁止 Markdown 管道表');return {text:yaml.join('\n')+'\n'+head+converted.text.trimEnd()+'\n\n---\n\n## [Zotero Item](zotero://select/library/items/'+key+')\n',tables:converted.tables};
 }
 function safeFilename(year,authors,title){let author=authors.length===1?authors[0]:authors.length===2?authors.join(' and '):authors[0]+' et al';const clean=s=>s.replace(/[<>:"/\\|?*]/g,c=>({'/':'／',':':'：','?':'？','*':'＊','"':'＂','<':'＜','>':'＞','\\':'＼','|':'｜'}[c])).replace(/[ .]+$/,'');let prefix=clean(year+'-'+author+'-'),tail='';for(const ch of clean(title)){if(prefix.length+tail.length+ch.length+3>250)break;tail+=ch;}return prefix+tail.replace(/[ .]+$/,'');}
 const expectedType="preprint";
@@ -330,7 +332,7 @@ const existing=tp.app.vault.getMarkdownFiles().filter(f=>f.path!==target?.path&&
 if(existing.length&&!isolatedTest)throw new Error('同一文件名已存在：'+existing.map(f=>f.path).join('；')+'。请使用既有文献，不创建重复条目。');
 let outputFilename=filename;
 if(isolatedTest){const chars=Array.from(filename),suffix='（临时测试）';while(chars.join('').length+suffix.length+3>250)chars.pop();outputFilename=chars.join('')+suffix;if(tp.app.vault.getAbstractFileByPath(target.parent.path+'/'+outputFilename+'.md'))throw new Error('临时输出已存在，先核查，不覆盖。');}
-const initial={originalTitle:d.title,titleZh:((d.extra||'').match(/(?:^|\n)titleTranslation:\s*([^\n]+)/)||[])[1]||'',keywords:(d.tags||[]).map(t=>t.tag),authors:names.map(name=>({name,email:'',units:[],corresponding:false})),affiliations:[{id:'1',name:''}],citationLinks:[],figureTargets:[],figureLinks:[],tableTargets:[],tableLinks:[],tableExcludedContexts:[],equationTargets:[],equationLinks:[],equationExcludedContexts:[],originalPageReferences:[]};
+const initial={publicationRole:'translated_note',originalTitle:d.title,titleZh:((d.extra||'').match(/(?:^|\n)titleTranslation:\s*([^\n]+)/)||[])[1]||'',keywords:(d.tags||[]).map(t=>t.tag),authors:names.map(name=>({name,email:'',units:[],corresponding:false})),affiliations:[{id:'1',name:''}],citationLinks:[],figureTargets:[],figureLinks:[],tableTargets:[],tableLinks:[],tableExcludedContexts:[],equationTargets:[],equationLinks:[],equationExcludedContexts:[],originalPageReferences:[]};
 const json=await tp.system.prompt('按原 PDF 核对作者、单位编号、邮箱、通讯身份；作者与单位名称照录原文，不翻译；无来源的邮箱/星号留空。保留完整作者姓名。citationLinks按原PDF内链或唯一书目信息核实，填写原引用text、参考编号reference和出现次序occurrence（从1开始）；未确定不猜配。原文有意义的页码可在originalPageReferences准确列出。figureTargets逐图填number、完整图片嵌入行image和完整题注caption；figureLinks填原文text、number、occurrence及可选唯一context。tableTargets填number和完整caption（Rich Table 的 title，或紧邻表格的旧题注）；tableLinks同样填text、number、occurrence、可选context，非正文表注在tableExcludedContexts准确列出。目标及映射按原文核实。数字引文在输入稿中提前完成整组方括号、上标与链接，覆盖题注、脚注文字和表格。citationLinks 只填尚未链接的作者—年份引文。公式引用填写equationTargets(number、含原文tag的完整math；旧独立编号label仅用于导入核对，输出自动归入数学块)及equationLinks(text、number、occurrence、可选唯一context)；非正文公式说明可在equationExcludedContexts列出，未编号公式不造号。',JSON.stringify(initial,null,2),true,true);
 const profile=JSON.parse(json);
 if(profile.authors.length!==authorRows.length||profile.authors.some(a=>!a.name)||profile.affiliations.some(a=>!a.name))throw new Error('作者人数或单位未完成核对');

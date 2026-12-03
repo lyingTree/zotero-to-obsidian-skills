@@ -1,6 +1,6 @@
 ---
 name: literature-internal-links
-version: v2.1.10
+version: v2.1.11
 description: 为文献正文中的图、表、公式和引文建立指向本篇对应对象或参考条目的链接，保留原编号与引文显示形式。用于篇内导航构建和断链修复，不匹配其他文献文件。
 ---
 
@@ -155,7 +155,7 @@ description: 为文献正文中的图、表、公式和引文建立指向本篇�
 - [LINK-C118] 仅远程可用的资源保留远程链接。
 - [LINK-C119] 仅远程可用的资源记为 remote_only。
 - [LINK-C120] 主文和补充材料结束后保留分隔线 `---`。
-- [LINK-C121] 最后一行非空内容使用无编号的 `## [Zotero原条目](已核实的 Zotero URI)`。
+- [LINK-C121] 最后一行非空内容使用无编号的 `## [Zotero Item](已核实的 Zotero URI)`。
 - [LINK-C122] 原条目链接写在标题内。
 - [LINK-C123] 原条目标题下不另列链接。
 - [LINK-C124] Zotero URI 按实际个人库或群组库构造。
@@ -218,8 +218,8 @@ Rust 操作 `format_helpers.new_figure_table_anchor` 只生成 LINK-C133 的全�
 - [ ] [LINK-A39] 表格源码验收有独立记录。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A43] 已迁移的旧调用仍可解析。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A44] 真实脚注仍可解析。 <!-- check-type: offline_outcome -->
-- [ ] [LINK-A45] 最后一行非空内容为「Zotero原条目」链接标题。 <!-- check-type: offline_outcome -->
-- [ ] [LINK-A46] 「Zotero原条目」链接标题只出现一次。 <!-- check-type: offline_outcome -->
+- [ ] [LINK-A45] 最后一行非空内容为「Zotero Item」链接标题。 <!-- check-type: offline_outcome -->
+- [ ] [LINK-A46] 「Zotero Item」链接标题只出现一次。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A50] 原条目标题下没有另列链接。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A51] 每项未决问题均有定位。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A52] 每项未决问题均有原因。 <!-- check-type: offline_outcome -->

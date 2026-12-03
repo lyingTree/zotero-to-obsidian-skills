@@ -1394,6 +1394,22 @@ const SCHEMAS: &[OpSchema] = &[
         ],
     },
     OpSchema {
+        op: "vault_publish.verify_bilingual_pair",
+        summary: "Verify bound source and translation publications and compare mechanical structure.",
+        args: &[req_arg("vault_root", "path"), req_arg("source_publication", "object"),
+            req_arg("translation_publication", "object")],
+        kwargs: &[],
+    },
+    OpSchema {
+        op: "vault_library.match_zotero_catalogs",
+        summary: "Match structured references against all accessible local Zotero libraries.",
+        args: &[req_arg("references_path", "path")],
+        kwargs: &[opt_kw("output_path", "path|null", "null"),
+            opt_kw("candidate_path", "path|null", "null"),
+            opt_kw("linked_output_path", "path|null", "null"),
+            opt_kw("cache_directory", "path|null", "null")],
+    },
+    OpSchema {
         op: "zotero_local.catalog",
         summary: "Fetch all top-level items from one local Zotero library (use output_path to avoid large stdout).",
         args: &[req_arg("library_type", "user|group"), req_arg("library_id", "integer")],
@@ -1460,6 +1476,13 @@ const SCHEMAS: &[OpSchema] = &[
         summary: "Idempotently migrate a legacy skill-local profile into ~/.z2o without writing the skill tree.",
         args: &[],
         kwargs: &[opt_kw("skill_root", "path|null", "null")],
+    },
+    OpSchema {
+        op: "prepare_source_inventory.draft_from_tex",
+        summary: "Create a review scaffold from a hash-bound TeX structure and verified source properties.",
+        args: &[req_arg("tex_structure", "object"), req_arg("properties", "object"),
+            req_arg("item_type", "string"), req_arg("output_path", "path")],
+        kwargs: &[],
     },
     OpSchema {
         op: "user_profile.preflight",

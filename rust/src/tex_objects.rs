@@ -100,10 +100,35 @@ pub(super) fn check_section_calls(source: &Value, rendering: &Value, delivery: &
             .filter_map(|entry| entry["start_line"].as_u64()?.checked_sub(1))
             .filter_map(|i| crate::validate::heading(lines.get(i as usize)?).map(|(_, title)| title))
             .collect::<Vec<_>>();
-        let source_line = resolve_line(&delivery["calls"][call["id"].as_str().unwrap_or("")]);
+        let explicit_call = &delivery["calls"][call["id"].as_str().unwrap_or("")];
+        let explicit_heading = &delivery["headings"][target];
+        let source_marker = |block: &str, heading: bool| {
+            let marker = format!("<!-- {block} -->");
+            let mut matches = lines.iter().enumerate().filter(|(_, row)| {
+                row.contains(&marker) && (!heading || crate::validate::heading(row).is_some())
+            });
+            let (i, _) = matches.next()?;
+            matches.next().is_none().then_some(i)
+        };
+        let source_line = resolve_line(explicit_call);
+        let source_span = if explicit_call.is_null() {
+            source_marker(origin, false).map(|start| {
+                let abstract_block = source["blocks"].as_array().into_iter().flatten()
+                    .any(|block| block["id"] == origin && block["kind"] == "abstract");
+                let end = lines.iter().enumerate().skip(start + 1)
+                    .find(|(_, row)| (!abstract_block && row.trim().is_empty()) || row.contains("<!--")
+                        || crate::validate::heading(row).is_some())
+                    .map_or(lines.len(), |(i, _)| i);
+                start + 1..=end
+            })
+        } else { None };
         if rendering.is_null() {
-            if let Some(i) = resolve_line(&delivery["headings"][target]).and_then(|n| n.checked_sub(1)) {
-                if let Some((_,name)) = lines.get(i as usize).and_then(|line| crate::validate::heading(line)) { title.push(name); }
+            let heading_line = resolve_line(explicit_heading).and_then(|n| n.checked_sub(1))
+                .map(|n| n as usize).or_else(|| explicit_heading.is_null().then(|| source_marker(target, true)).flatten());
+            if let Some(i) = heading_line {
+                if let Some((_,name)) = lines.get(i).and_then(|line| crate::validate::heading(line)) {
+                    title.push(name.split("<!--").next().unwrap_or(name).trim_end());
+                }
             }
         }
         let hit = match title.as_slice() {
@@ -111,7 +136,7 @@ pub(super) fn check_section_calls(source: &Value, rendering: &Value, delivery: &
                 let title = rx!(r"\\([^\w\s])").replace_all(title, "$1");
                 let unique=*target_ids.entry(title.to_string()).or_insert(target)==target;
                 inv.targets.iter().enumerate().find(|(i,(kind, href, line))| unique && inv.headings.get(title.as_ref())==Some(&1) && !consumed.contains(i) &&
-                    *kind == "heading" && href == title.as_ref() && (rendering.is_null() && source_line == Some(*line as u64) ||
+                    *kind == "heading" && href == title.as_ref() && (rendering.is_null() && (source_line == Some(*line as u64) || source_span.as_ref().is_some_and(|span| span.contains(line))) ||
                         units.get(origin).into_iter().flatten().any(|entry|
                         entry["start_line"].as_u64().zip(entry["end_line"].as_u64()).is_some_and(|(a,b)| (a..=b).contains(&(*line as u64))))))
                     .map(|(i,_)| i)
@@ -522,7 +547,8 @@ pub(crate) fn check_structure(
             .flatten()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
-        let found = header.iter().any(|(_, s)| {
+        let found = header.iter().any(|(_, s)| redundant_correspondence(note["text"].as_str().unwrap_or(""), s))
+            || header.iter().any(|(_, s)| {
             rx!(r"(?i)correspond(?:ing|ence)\b|通讯作者|通信作者").is_match(s)
                 && emails.iter().all(|email| s.contains(email))
         });
@@ -534,6 +560,32 @@ pub(crate) fn check_structure(
         );
     }
     (checks, prompts)
+}
+
+/// A standalone correspondence label is redundant only when every detail
+/// is already present on one starred author entry.
+pub(crate) fn redundant_correspondence(note: &str, authors: &str) -> bool {
+    let note = note.trim().trim_start_matches('>').trim();
+    let Some(label) = rx!(r"(?i)^\**(?:corresponding author|correspondence|通讯作者|通信作者)\**\s*[:：]\**\s*").find(note) else {
+        return false;
+    };
+    let detail = note[label.end()..].trim().trim_end_matches(['.', '。']).trim();
+    for author in rx!(r"\[([^\]\r\n]+)\]\(mailto:([^\s)]+)\)\$\{\}\^\{([^{}]+)\}\$").captures_iter(authors) {
+        if !author[3].split(',').any(|mark| matches!(mark.trim(), "*" | "\\ast" | "\\star")) {
+            continue;
+        }
+        let name = &author[1];
+        let email = &author[2];
+        let labeled = format!("[{email}](mailto:{email})");
+        let tex = format!("\\href{{mailto:{email}}}{{{email}}}");
+        if [email, labeled.as_str(), tex.as_str()].iter().any(|value|
+            detail.eq_ignore_ascii_case(value)
+                || detail.eq_ignore_ascii_case(&format!("{name} ({value})"))
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn correspondence(text: &str) -> Vec<Value> {

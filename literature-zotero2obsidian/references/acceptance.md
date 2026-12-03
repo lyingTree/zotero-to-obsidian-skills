@@ -146,7 +146,7 @@
 - [ ] [AC-A15] 每幅范围内 PDF 图像具有[裁剪视觉验收](../../literature-fulltext-extract/references/figure-crop.md)的逐项记录。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A16] 最终嵌入图片的哈希与已验资源一致。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A17] 补充材料位于主文全部内容之后。 <!-- check-type: offline_outcome -->
-- [ ] [AC-A18] 「Zotero原条目」位于补充材料之后；无 SI 时位于主文之后。 <!-- check-type: offline_outcome -->
+- [ ] [AC-A18] 「Zotero Item」位于补充材料之后；无 SI 时位于主文之后。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A19] 书目标题采用实际节序号。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A20] 补充书目处于补充材料章节内。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A21] 新建主文书目锚点采用 `^ref-N`。 <!-- check-type: offline_outcome -->
@@ -197,7 +197,7 @@
 - [ ] [AC-A61] 书目标题的同级节序号连续。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A62] 首条书目紧接书目标题。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A63] 改名后的书目章节链接落点正确。 <!-- check-type: offline_outcome -->
-- [ ] [AC-A64] 「Zotero原条目」标题只出现一次。 <!-- check-type: offline_outcome -->
+- [ ] [AC-A64] 「Zotero Item」标题只出现一次。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A65] 原条目链接写在最后一个 H2 内。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A66] 原条目标题行是文件最后的非空内容。 <!-- check-type: offline_outcome -->
 - [ ] [AC-A68] 原条目链接的显示文字正确。 <!-- check-type: offline_outcome -->

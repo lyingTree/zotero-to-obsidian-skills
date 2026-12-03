@@ -276,7 +276,7 @@ impl<'a> Pass<'a>{
     }
     fn heading_cjk_space(&mut self,a:usize,b:usize)->Result<()>{
         let line=&self.text[a..b];
-        let body_start=if let Some(m)=rx!(r"^ {0,3}#{1,6} +(?:[0-9]+(?:\.[0-9]+)* +)?").find(line){
+        let body_start=if let Some(m)=rx!(r"^ {0,3}#{1,6}[ \t]+(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?").find(line){
             a+m.end()
         }else{
             return Ok(());
@@ -411,7 +411,7 @@ impl<'a> Pass<'a>{
         while let Some(m)=spaces.find_from_pos(end,pos)?{
             let start=m.start();let finish=m.end();pos=finish;
             let line_start=self.rows[syntax::row_at(&self.rows,start)].start;
-            if rx!(r"^ {0,3}#{1,6} +[0-9]+(?:\.[0-9]+)*$").is_match(&text[line_start..start]){continue;}
+            if rx!(r"^ {0,3}#{1,6}[ \t]+[0-9]+(?:\.[0-9]+)*$").is_match(&text[line_start..start]){continue;}
             if a<=start&&finish<=b{self.edit(start,finish,"cjk_space","");}
         }Ok(())
     }
@@ -651,8 +651,8 @@ impl<'a> Pass<'a>{
         let role=|i:usize|->String{
             if protected.contains(&i){return roles.get(&i).cloned().unwrap_or_else(||"protected".into());}
             let s=syntax::body(text,self.rows[i]);
-            if s.starts_with("# "){return "h1".into();}
-            if rx!(r"^ {0,3}#{1,6} +\S").is_match(s){return "heading".into();}
+            if rx!(r"^ {0,3}#[ \t]+\S").is_match(s){return "h1".into();}
+            if rx!(r"^ {0,3}#{1,6}[ \t]+\S").is_match(s){return "heading".into();}
             if syntax::standalone_image(s){return "image".into();}
             if let Some(c)=rx!(r"(?i)^\^(fig|eq|tbl|tab)[-\w]*$").captures(s){return format!("anchor_{}",c.get(1).unwrap().as_str().to_lowercase());}
             if rx!(r"(?i)^\*\*(?:图|Fig(?:ure)?\.?)\s*[\w.-]*[：:.]").is_match(s){return "caption".into();}
@@ -689,8 +689,60 @@ impl<'a> Pass<'a>{
                 }
             }
         }
+        // Only act on an unambiguous title/author/affiliation/section sequence.
+        if let Some(title_index) = roles.iter().position(|role| role == "h1") {
+            let section_index = (title_index + 1..roles.len()).find(|&j| roles[j] == "heading");
+            if let Some(section_index) = section_index {
+                let item = |j: usize| syntax::body(text, self.rows[occupied[j]]);
+                let affiliation = rx!(r"^\s*\$\{\}\^\{[A-Za-z0-9]+\}\$");
+                let author_index = (title_index + 1..section_index).find(|&j| {
+                    !protected.contains(&occupied[j])
+                        && (item(j).contains("](mailto:") || item(j).contains("${}^{"))
+                        && !affiliation.is_match(item(j))
+                });
+                if let Some(author_index) = author_index {
+                    let mut first_meta = author_index + 1;
+                    while first_meta < section_index && affiliation.is_match(item(first_meta)) {
+                        first_meta += 1;
+                    }
+                    if first_meta > author_index + 1 && first_meta < section_index
+                        && (first_meta..section_index).all(|j|
+                            !protected.contains(&occupied[j]) && matches!(roles[j].as_str(), "text" | "other")
+                            && !rx!(r"^(?:[<|`]|(?:[-+*]|[0-9]+[.)])[ \t]|[-*_]{3,}[ \t]*$)").is_match(item(j).trim_start())
+                        )
+                    {
+                        let start = self.rows[occupied[first_meta]].start;
+                        let end = self.rows[occupied[section_index - 1]].body_end;
+                        let eol = &text[self.rows[occupied[first_meta]].body_end..self.rows[occupied[first_meta]].end];
+                        let metadata = (first_meta..section_index).filter_map(|j| {
+                            let line = item(j);
+                            if crate::tex_source::redundant_correspondence(line, item(author_index)) {
+                                None
+                            } else if line.trim_start().starts_with('>') {
+                                Some(line.to_owned())
+                            } else {
+                                Some(format!("> {}", line.trim()))
+                            }
+                        }).collect::<Vec<_>>().join(eol);
+                        if metadata != text[start..end] {
+                            self.edit(start, end, "header_metadata", metadata);
+                        }
+                    }
+                }
+            }
+        }
         let author=rx!(r"(?i)^(?:\*\*)?(?:作者|Authors?)\s*[:：]|\(mailto:|\$\{\}\^");
         let title=rx!(r"^(?:\*\*)?(?:中译名|中文译名|中文题名|译名|中文标题|译题)\s*[:：]");
+        if self.options.preserve_source_language {
+            if let Some(&last) = occupied.last().filter(|i| !protected.contains(i)) {
+                let row = self.rows[last];
+                if let Some(label) = rx!(r"^ {0,3}##[ \t]+\[(Zotero ?原条目)\]\(zotero://select/[^\s)]+\)\s*$")
+                    .captures(syntax::body(text, row)).and_then(|m| m.get(1))
+                {
+                    self.edit(row.start + label.start(), row.start + label.end(), "zotero_footer_label", "Zotero Item");
+                }
+            }
+        }
         for j in 0..occupied.len().saturating_sub(1){
             let i=occupied[j];let k=occupied[j+1];
             let mut left=roles[j].as_str();let mut right=roles[j+1].as_str();
@@ -704,7 +756,7 @@ impl<'a> Pass<'a>{
             let left_line=syntax::body(text,self.rows[i]);
             let right_line=syntax::body(text,self.rows[k]);
             let eol=&text[self.rows[i].body_end..self.rows[i].end];
-            if right=="heading"&&j+2==occupied.len()&&rx!(r"^ {0,3}##[ \t]+(?:Zotero原条目|\[Zotero原条目\]\(zotero://select/[^\s)]+\))[ \t]*#*[ \t]*$").is_match(right_line)
+            if right=="heading"&&j+2==occupied.len()&&rx!(r"^ {0,3}##[ \t]+(?:(?:Zotero ?原条目|Zotero Item)|\[(?:Zotero ?原条目|Zotero Item)\]\(zotero://select/[^\s)]+\))[ \t]*#*[ \t]*$").is_match(right_line)
                 &&(left_line.trim()!="---"||protected.contains(&i)){
                 self.edit(self.rows[i].end,self.rows[k].start,"zotero_separator",format!("{eol}---{eol}{eol}"));
                 continue;
@@ -862,6 +914,27 @@ pub fn normalize_file(source:&Path,destination:&Path)->Result<Value>{
 mod tests{
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn bold_metadata_and_legacy_footer_preserve_document_structure() {
+        let header = "# Paper\n\n[Ada](mailto:a@example.org)${}^{1,\\ast}$\n\n${}^{1}$Institute\n\n";
+        let note = format!("{header}**Corresponding author:** [a@example.org](mailto:a@example.org)\n\n**Received:** June 2020\n\n## Abstract\nBody\n");
+        let normalized = normalize(&note).unwrap();
+        let text = normalized["text"].as_str().unwrap();
+        assert!(!text.contains("Corresponding author"));
+        assert!(text.contains("> **Received:** June 2020"));
+        assert_eq!(normalize(text).unwrap()["text"], text);
+        let list = format!("{header}* Keep as list\n\n## Abstract\nBody\n");
+        assert!(normalize(&list).unwrap()["text"].as_str().unwrap().contains("\n* Keep as list\n"));
+        let note = "# Paper\n\nBody.\n\n  ## [Zotero 原条目](zotero://select/library/items/ABC12345)\n";
+        assert!(normalize(note).unwrap()["text"].as_str().unwrap().contains("\n---\n\n  ## [Zotero原条目]"));
+        let tab_note = note.replace("## [", "##\t[");
+        let tab = normalize(&tab_note).unwrap();
+        assert!(tab["text"].as_str().unwrap().contains("\n---\n\n  ##\t[Zotero原条目]"));
+        let source = normalize_with_options(note, Options {preserve_source_language:true,..Options::default()}).unwrap();
+        assert!(source["text"].as_str().unwrap().contains("\n---\n\n  ## [Zotero Item](zotero://select/library/items/ABC12345)"));
+        assert!(crate::inventory::inspect(note).unwrap().events.values().flatten().any(|(kind, _)| *kind == "zotero_link"));
+    }
 
     #[test]
     fn kk02_season_before_section_link_preserves_destination() {

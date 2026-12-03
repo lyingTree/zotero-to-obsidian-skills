@@ -1,6 +1,6 @@
 ---
 name: literature-supplement-materials
-version: v2.1.10
+version: v2.1.11
 description: 提取并翻译 Zotero 条目的补充材料（SI 文本、图、表、视频），合并为正文后的补充材料章节；在第 8 步排版与第 9 步链接之前执行。
 ---
 
@@ -88,7 +88,7 @@ DOCX 补充材料直接进入[DOCX 结构证据入口](../literature-zotero2obsi
 - [SI-C50] 不改绘视频画面。
 - [SI-C51] 新建或修复时，SI 章名统一为「补充材料」。
 - [SI-C52] 补充材料整章位于主文全部内容之后，包括附录、声明和主文参考文献。
-- [SI-C53] 补充材料整章位于「Zotero原条目」之前。
+- [SI-C53] 补充材料整章位于「Zotero Item」之前。
 - [SI-C54] 补充材料章号交第 8 步处理。
 - [SI-C55] 补充书目保留在补充材料章内。
 - [SI-C56] 补充书目标题使用 H3。
@@ -257,7 +257,7 @@ DOCX 补充材料直接进入[DOCX 结构证据入口](../literature-zotero2obsi
 - [ ] [SI-A38] 旧书目 ID 未因新增、减少或重排 SI 而重命名。 <!-- check-type: offline_outcome -->
 - [ ] [SI-A39] 主稿仅有一个「补充材料」章节。 <!-- check-type: offline_outcome -->
 - [ ] [SI-A40] 补充材料整章位于主文全部内容之后。 <!-- check-type: offline_outcome -->
-- [ ] [SI-A41] 补充材料整章位于「Zotero原条目」之前。 <!-- check-type: offline_outcome -->
+- [ ] [SI-A41] 补充材料整章位于「Zotero Item」之前。 <!-- check-type: offline_outcome -->
 - [ ] [SI-A42] 补充书目仍位于补充材料章内。 <!-- check-type: offline_outcome -->
 - [ ] [SI-A43] 补充材料最终章号已交第 8 步核对。 <!-- check-type: execution_process -->
 - [ ] [SI-A44] 补充材料小节序号已交第 8 步核对。 <!-- check-type: execution_process -->

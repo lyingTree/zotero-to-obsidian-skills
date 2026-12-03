@@ -871,15 +871,22 @@ pub fn publish_standalone(opt:PublishStandaloneOptions<'_>,progress:impl FnMut(u
     publish_standalone_checked(opt,None,progress)
 }
 pub(crate) fn verify_source_publication(vault:&Path,binding:&Value)->Result<Value>{
+    verify_edition_publication(vault, binding, "source_note", None)
+}
+
+fn verify_edition_publication(vault: &Path, binding: &Value, role: &str, source: Option<&Value>) -> Result<Value> {
     let root=actual_root(vault)?;
     let receipt=path(&binding["path"])?;
     let (bytes,_)=bounded(&receipt,hash(&binding["sha256"])?)?;
     let result=crate::parse_json(std::str::from_utf8(&bytes)?)?;
-    ensure!(result["scope"]=="source_note"&&result["status"]=="verified_file_write","Expected a verified source-note publication receipt");
+    ensure!(result["scope"]==role&&result["status"]=="verified_file_write","Expected a verified {role} publication receipt");
     let tx=&result["transaction"];
     let (bytes,_)=bounded(&path(&tx["path"])?,hash(&tx["sha256"])?)?;
     let plan=crate::parse_json(std::str::from_utf8(&bytes)?)?;
-    ensure!(plan["scope"]=="source_note"&&actual_root(&path(&plan["vault_root"])?)?==root,"Source receipt belongs to a different vault or role");
+    ensure!(plan["scope"]==role&&actual_root(&path(&plan["vault_root"])?)?==root,"Source receipt belongs to a different vault or role");
+    if let Some(source) = source {
+        ensure!(&plan["source_publication"] == source, "Translation receipt belongs to a different source publication");
+    }
     let note=target(&root,plan["note_relative"].as_str().context("Source note relative path")?,false)?;
     ensure!(record(&note)?.as_ref()==Some(&result["note"])&&result["note"]["sha256"]==plan["candidate"]["sha256"],"Published source note changed");
     let assets=target(&root,plan["assets_relative"].as_str().context("Source media root")?,true)?;
@@ -896,6 +903,112 @@ pub(crate) fn verify_source_publication(vault:&Path,binding:&Value)->Result<Valu
     bounded(&path(&snapshot["path"])?,hash(&snapshot["sha256"])?)?;
     Ok(json!({"status":"source_published","note":result["note"],"literature_relative":plan["literature_relative"],"translation_input":snapshot,"receipt":binding,"resources":resources}))
 }
+fn bilingual_structure(text: &str) -> Result<Value> {
+    let inventory = crate::inventory::inspect(text)?;
+    let counts = ["figures", "images", "equations", "tables", "bibliography"]
+        .map(|key| (key, inventory.counts.get(key).copied().unwrap_or_default()))
+        .into_iter().collect::<BTreeMap<_, _>>();
+    let lines = crate::inventory::visible(text.trim_start_matches('\u{feff}'), false);
+    let mut outline = Vec::new();
+    let mut heading_ids = BTreeMap::new();
+    let mut omitted = BTreeSet::new();
+    let mut in_note = false;
+    let mut body = false;
+    let mut prose = false;
+    let mut structure = Vec::new();
+    let mut footers = Vec::new();
+    let heading_escape = regex::Regex::new(r"\\([^\w\s])")?;
+    let lists = regex::Regex::new(r"^(\s*)([-+*]|[0-9]+[.)])[ \t]+")?;
+    for (index, raw) in lines.iter().enumerate() {
+        let number = index + 1;
+        let line = raw.trim();
+        let quote = line.strip_prefix('>').map(str::trim_start);
+        if quote.is_some_and(|line| line.starts_with("译注：") || line.starts_with("译注:")) {
+            in_note = true;
+        }
+        if in_note && quote.is_some() {
+            omitted.insert(number);
+            continue;
+        }
+        in_note = false;
+        if inventory.events.get(&number).is_some_and(|events| events.iter().any(|(kind, _)| *kind == "zotero_link")) {
+            footers.extend(crate::syntax::scan_links(raw).into_iter().map(|link| link.href));
+            prose = false;
+            continue;
+        }
+        if let Some((level, title)) = crate::validate::heading(raw) {
+            outline.push(level);
+            let title = heading_escape.replace_all(title, "$1").into_owned();
+            heading_ids.insert(title, outline.len());
+            structure.push(format!("h{level}"));
+            // The renderer emits an optional translation on the next line,
+            // followed by the blank line separating the author block.
+            if level == 1 && lines.get(index + 1).is_some_and(|row|
+                !row.trim().is_empty() && crate::validate::heading(row).is_none()
+                    && !row.contains("mailto:") && !row.starts_with('>'))
+                && lines.get(index + 2).is_some_and(|row| row.trim().is_empty())
+            {
+                omitted.insert(number + 1);
+            }
+            body |= level >= 2;
+            prose = false;
+            continue;
+        }
+        if omitted.contains(&number) || !body {
+            continue;
+        }
+        if line.is_empty() {
+            prose = false;
+            continue;
+        }
+        if let Some(list) = lists.captures(raw) {
+            let ordered = list[2].as_bytes()[0].is_ascii_digit();
+            structure.push(format!("list:{}:{ordered}", crate::validate::indentation(&list[1])));
+            prose = false;
+            continue;
+        }
+        if !inventory.events.get(&number).is_some_and(|events| events.iter().any(|(kind, _)| *kind == "paragraph"))
+            || crate::validate::whole_anchor(line).is_some() || crate::syntax::standalone_image(line)
+            || matches!(line, "---" | "***" | "___")
+        {
+            prose = false;
+            continue;
+        }
+        if !prose {
+            structure.push("paragraph".into());
+            prose = true;
+        }
+    }
+    let targets = inventory.targets.iter().filter(|(_, _, line)| !omitted.contains(line))
+        .map(|(kind, target, _)| {
+            if *kind == "heading" {
+                json!([kind, heading_ids.get(target).copied()])
+            } else {
+                json!([kind, target])
+            }
+        }).collect::<Vec<_>>();
+    Ok(json!({"anchors":inventory.anchors.keys().collect::<Vec<_>>(), "counts":counts,
+        "dimensions":inventory.dimensions, "structure":structure, "targets":targets, "footers":footers}))
+}
+
+pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -> Result<Value> {
+    let original = verify_source_publication(vault, source)?;
+    let translation = verify_edition_publication(vault, translated, "translated_note", Some(source))?;
+    fn structure(verified: &Value) -> Result<Value> {
+        let note = &verified["note"];
+        let (bytes, _) = bounded(&path(&note["path"])?, hash(&note["sha256"])?)?;
+        bilingual_structure(std::str::from_utf8(&bytes)?)
+    }
+    let original_structure = structure(&original)?;
+    let translation_structure = structure(&translation)?;
+    Ok(json!({
+        "status": if original_structure == translation_structure { "verified" } else { "structure_mismatch" },
+        "source_note":original["note"], "translated_note":translation["note"],
+        "source_structure":original_structure, "translation_structure":translation_structure,
+        "source_fidelity":"not_assessed"
+    }))
+}
+
 pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receipt:Option<&Path>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
     publish_edition(opt,receipt,"standalone_markdown",None,None,&mut progress)
 }
@@ -1018,6 +1131,22 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn bilingual_structure_ignores_translation_extras_but_checks_dropped_sections() {
+        let source = "# Original\n\nAuthor\n\n## First\n\n[Next](#Second) here.\n\n- Item\n\n## Second\n\nParagraph. ^p2\n\n---\n\n## [Zotero Item](zotero://select/library/items/ABC12345)\n";
+        let translated = "# Original\n中文译名\n\nAuthor\n\n## 第一\n\n[下一节](#第二) 正文。\n\n> 译注：补充说明\n> 续行\n\n- 列表项\n\n## 第二\n\n第二节。 ^p2\n\n---\n\n## [Zotero原条目](zotero://select/library/items/ABC12345)\n";
+        let expected = super::bilingual_structure(source).unwrap();
+        assert_eq!(super::bilingual_structure(translated).unwrap(), expected);
+        for changed in [
+            translated.replace("## 第二", "### 第二"),
+            translated.replace("- 列表项\n\n", ""),
+            translated.replace("## 第二\n\n第二节。 ^p2\n\n", ""),
+            translated.replace("[下一节](#第二)", "下一节"),
+        ] {
+            assert_ne!(super::bilingual_structure(&changed).unwrap(), expected);
+        }
+    }
+
     use super::*;
     thread_local! {
         static TRANSACTION_TEST_HOME:std::cell::RefCell<Option<PathBuf>>=const { std::cell::RefCell::new(None) };

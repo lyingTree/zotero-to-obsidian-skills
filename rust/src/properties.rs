@@ -54,18 +54,19 @@ fn mapping(payload:Option<&[u8]>)->Result<Map<String,Value>>{
     parse_yaml(payload.ok_or_else(||anyhow!("missing beginning YAML frontmatter"))?)?
         .as_object().cloned().ok_or_else(||anyhow!("frontmatter must be a mapping of string keys"))
 }
-fn managed(item_type:&str)->Result<Vec<&'static str>>{
+fn managed(item_type:&str, english:bool)->Result<Vec<&'static str>>{
     ensure!(["journalArticle","conferencePaper","thesis","preprint"].contains(&item_type),
         "unsupported or unconfirmed Zotero itemType");
-    let mut keys=vec!["类型","年份","关键词"];
-    if item_type=="journalArticle"{keys.push("期刊名");}Ok(keys)
+    let mut keys = if english { vec!["type", "year", "keywords"] } else { vec!["类型", "年份", "关键词"] };
+    if item_type == "journalArticle" { keys.push(if english { "journal" } else { "期刊名" }); }
+    Ok(keys)
 }
 fn valid_types(values:&Map<String,Value>,keys:&[&str])->bool{
     keys.iter().all(|key|{
         let Some(value)=values.get(*key)else{return true;};
         match *key{
-            "年份"=>value.is_null()||value.is_i64()||value.is_u64(),
-            "关键词"=>value.as_array().is_some_and(|words|words.iter().all(Value::is_string)),
+            "年份"|"year"=>value.is_null()||value.is_i64()||value.is_u64(),
+            "关键词"|"keywords"=>value.as_array().is_some_and(|words|words.iter().all(Value::is_string)),
             _=>value.is_null()||value.is_string(),
         }
     })
@@ -81,12 +82,13 @@ fn inline_json(value:&Value)->Result<String>{
 fn newline(data:&[u8])->&[u8]{if data.windows(2).any(|w|w==b"\r\n"){b"\r\n"}else{b"\n"}}
 pub fn build(data:&[u8],item_type:&str,confirmed:&Value)->Result<Vec<u8>>{
     let parts=split(data)?;
-    let keys=managed(item_type)?;
     let fields=confirmed.as_object().ok_or_else(||anyhow!("confirmed fields must be an object"))?;
+    let english = fields.contains_key("type");
+    let keys = managed(item_type, english)?;
     ensure!(parts.payload.is_none(),"existing YAML: use repair_properties");
     ensure!(fields.len()==keys.len()&&keys.iter().all(|key|fields.contains_key(*key)),"confirmed fields must exactly match template");
     ensure!(valid_types(fields,&keys),"managed property value type differs from template");
-    let year=&fields["年份"];
+    let year = &fields[if english { "year" } else { "年份" }];
     ensure!(year.is_null()||year.as_u64().is_some_and(|v|(1..=9999).contains(&v)),"invalid confirmed year");
     let nl=newline(parts.body);
     let mut result=Vec::with_capacity(data.len()+256);
@@ -165,7 +167,6 @@ fn put(checks:&mut Map<String,Value>,id:&str,result:Option<bool>,reason:&str){
 }
 pub fn audit(before:&Path,after:&Path,mode:&str,item_type:&str)->Result<Value>{
     ensure!(["new","repair"].contains(&mode),"mode must be new or repair");
-    let keys=managed(item_type)?;
     let (original,a)=files::read_bound(before)?;let (candidate,b)=files::read_bound(after)?;
     let old=split(&original);let new=split(&candidate);
     let mut checks=Map::new();
@@ -174,6 +175,7 @@ pub fn audit(before:&Path,after:&Path,mode:&str,item_type:&str)->Result<Value>{
     let payload=new.as_ref().ok().and_then(|p|p.payload);
     let parse=payload.ok_or_else(||anyhow!("beginning YAML missing or unclosed")).and_then(parse_yaml);
     let values=mapping(payload);
+    let keys = managed(item_type, values.as_ref().is_ok_and(|v| v.contains_key("type")))?;
     // Parser rejects duplicate keys. A generic parse error cannot alone prove
     // that a duplicate occurred (or that ordinary YAML syntax is invalid).
     let parse_ok=parse.is_ok();
@@ -210,4 +212,31 @@ pub fn audit_write(candidate:&Path,written:&Path)->Result<Value>{
     Ok(json!({"stage":"write","inputs":[first,second],
         "checks":{"WRITE-A04":decision("WRITE-A04",Some(files::digest(&a)==files::digest(&b)),"actual candidate and readback SHA-256"),
         "WRITE-A05":decision("WRITE-A05",absent,"parsed actual written YAML")},"source_fidelity":"not_assessed"}))
+}
+
+#[cfg(test)]
+mod english_property_tests {
+    use super::*;
+
+    #[test]
+    fn english_properties_build_and_audit_rejects_missing_or_mixed_keys() {
+        let fields = json!({"type":"Journal Article","year":2025,"keywords":["Ice"],"journal":"Example"});
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let scratch = tempfile::Builder::new().prefix(".tmp-english-properties-").tempdir_in(project).unwrap();
+        let before = scratch.path().join("before.md");
+        let after = scratch.path().join("after.md");
+        let body = b"# Paper\n";
+        std::fs::write(&before, body).unwrap();
+        std::fs::write(&after, build(body, "journalArticle", &fields).unwrap()).unwrap();
+        assert_eq!(audit(&before, &after, "new", "journalArticle").unwrap()["checks"]["PROP-A05"]["status"], "passed");
+        for invalid in [
+            json!({"type":"Journal Article","year":2025,"keywords":["Ice"]}),
+            json!({"type":"Journal Article","year":2025,"keywords":["Ice"],"journal":"Example","年份":2025}),
+        ] {
+            assert!(build(body, "journalArticle", &invalid).is_err());
+            let yaml = crate::yaml_emit::dump(&invalid).unwrap();
+            std::fs::write(&after, format!("---\n{yaml}---\n# Paper\n")).unwrap();
+            assert_eq!(audit(&before, &after, "new", "journalArticle").unwrap()["checks"]["PROP-A05"]["status"], "failed");
+        }
+    }
 }

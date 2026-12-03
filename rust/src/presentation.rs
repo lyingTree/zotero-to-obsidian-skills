@@ -176,8 +176,8 @@ fn url()->&'static Regex{re!(r###"(?i)(?:https?://|www\.)[^\s<>]+"###)}
 fn percent()->&'static Regex{re!(r###"\d+(?:\.\d+)?\s*[%％]"###)}
 fn non_ascii_dash()->&'static Regex{re!(r###"[\x{2010}-\x{2015}]"###)}
 fn space()->&'static Regex{re!(r###"[\x{3400}-\x{9fff}] +(?=[0-9A-Za-zⓜ])|[0-9A-Za-zⓜ] +(?=[\x{3400}-\x{9fff}])"###)}
-fn numbered_heading_prefix()->&'static Regex{re!(r###"^ {0,3}#{1,6} +[0-9]+(?:\.[0-9]+)* +"###)}
-fn heading()->&'static Regex{re!(r###"^ {0,3}#{1,6} +\S"###)}
+fn numbered_heading_prefix()->&'static Regex{re!(r###"^ {0,3}#{1,6}[ \t]+[0-9]+(?:\.[0-9]+)*[ \t]+"###)}
+fn heading()->&'static Regex{re!(r###"^ {0,3}#{1,6}[ \t]+\S"###)}
 fn panel_label()->&'static Regex{re!(r###"(?i)(?P<prefix>图)?\s*(?P<object>S?\d+)(?P<panel>[a-z])"###)}
 fn panel_join()->&'static Regex{re!(r###"(?:\s|[,，、和及与\-\x{2010}-\x{2015}]|以及)*"###)}
 fn math_number_range()->&'static Regex{re!(r###"(?<![0-9A-Za-z_.])\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?(?![0-9.])"###)}
@@ -403,7 +403,9 @@ pub fn lint(text:&str)->Result<Vec<Prompt>>{
             add(&mut out,rule,position+1,"FIGURE_CAPTION_SPACE",&line,"粗体图号标签闭合后保留模板中的空格，再接题注正文。");
         }
         if syntax::standalone_image(&line)&&!raw.ends_with("  "){add(&mut out,"BODY-C92",position+1,"IMAGE_HARD_BREAK",line.trim(),"图片独占行的末尾使用两个空格硬换行；所属题注紧接下一行。");}
-        if found(re!(r"^ {0,3}##\s+Zotero原条目(?:\s+#+)?\s*$"),&v)?&&last_visible.as_ref().is_none_or(|(k,s)|*k!="text"||s!="---"){
+        if (found(re!(r"^ {0,3}##\s+(?:Zotero ?原条目|Zotero Item)(?:\s+#+)?\s*$"),&v)?
+            || found(re!(r"^ {0,3}##\s+\[(?:Zotero ?原条目|Zotero Item)\]\(zotero://select/[^\s)]+\)\s*$"), &line)?)
+            &&last_visible.as_ref().is_none_or(|(k,s)|*k!="text"||s!="---"){
             add(&mut out,"LINK-C120",position+1,"ZOTERO_SEPARATOR_MISSING",&line,"文献内容与末尾 Zotero 原条目标题之间应有独立的 --- 分隔线。");
         }
         scan(&line,position+1,&mut out)?;
