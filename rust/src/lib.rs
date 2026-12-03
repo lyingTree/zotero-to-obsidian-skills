@@ -57,6 +57,9 @@ pub mod translation_writer;
 pub mod translation_tasks;
 pub mod schema;
 pub mod pdf_layout;
+mod pdf_native_backends;
+mod pdf_reconcile;
+mod translation_math;
 pub mod tex_source;
 pub mod user_profile;
 pub mod mojibake;
@@ -406,11 +409,20 @@ pub fn describe() -> Value {
         .filter(|v|v["qualified"]!=true).filter_map(|v|v["blocker"].as_str().map(str::to_owned)).collect();
     blockers.extend(modules.iter().filter(|(_,v)|*v!="qualified").map(|(name,status)|format!("Unqualified module: {name} ({})",status.as_str().unwrap_or("unknown"))));
     if ENGINE_VERSION!=manifest["release_target"].as_str().unwrap_or(""){blockers.push("Rust engine version mismatch".into());}
+    let native_pdf = match pdf_native_backends::Engines::open() {
+        Ok(Some(_)) => json!({"status":"available", "engines":["mupdf","poppler"]}),
+        Ok(None) => json!({"status":"not_bundled"}),
+        Err(error) => json!({"status":"unavailable", "error":error.to_string()}),
+    };
+    if cfg!(windows) && native_pdf["status"] != "available" {
+        blockers.push("Native MuPDF and Poppler runtime unavailable".into());
+    }
     json!({
         "schema_version": SCHEMA_VERSION, "engine": "rust", "version": format!("v{ENGINE_VERSION}"), "engine_version": ENGINE_VERSION,
         "reference_version": REFERENCE_VERSION, "platform": std::env::consts::OS,
         "architecture": std::env::consts::ARCH,
         "pdf_backend": {"name":"pdfcraft-render","revision":pdfcraft_backend::PDFCRAFT_REV,"qualification":"qualified"},
+        "native_pdf": native_pdf,
         "pdf_inspector": {"name":"pdf-inspector","version":pdf_inspector_bridge::PDF_INSPECTOR_VERSION,"features":"pure_rust_no_pdfium","qualification":"qualified"},
         "ocr_backend":{"name":"ppocr-rs","revision":ocr_backend::OCR_REV,"policy":"cpu_first","dynamic_runtime":"ONNX API 28; 1.28.3 or 1.32.0 candidate","gpu_required":false,"qualification":"bundled_package","bundled_status":ocr_backend::bundled_status()},
         "full_workflow_ready": blockers.is_empty(), "operations": OPERATIONS,
@@ -737,7 +749,7 @@ pub fn invoke(request: Value) -> Result<Value> {
             let normalize_line_endings=c.option("force_lf",json!(false)).as_bool().context("force_lf must be boolean")?;
             c.finish()?;
             acceptance::accept_cached(&candidate,&contract,root.as_deref(),&rendering,
-                normalize::Options{preserve_source_language,strip_display_trailing_punctuation,normalize_line_endings},
+                normalize::Options{preserve_source_language,strip_display_trailing_punctuation,normalize_line_endings,..Default::default()},
                 &mut acceptance::TextCache::default(),&mut serde_json::Map::new())?
         }
         "docx_source_inventory.read_docx" | "docx_source_inventory.prepare_docx_source" => {
@@ -1414,6 +1426,10 @@ pub fn invoke(request: Value) -> Result<Value> {
             let output = c.option("output_path", Value::Null);
             let candidate = c.option("candidate_path", Value::Null);
             let linked_output = c.option("linked_output_path", Value::Null);
+            let vault = c.option("vault_root", Value::Null);
+            let role = c.option("publication_role", Value::Null);
+            ensure!(role.is_null() || matches!(role.as_str(), Some("source_note" | "translated_note")),
+                "Unknown bibliography publication role");
             let cache = c.option("cache_directory", Value::Null);
             let cache = (!cache.is_null()).then(|| path(&cache)).transpose()?;
             c.finish()?;
@@ -1424,6 +1440,9 @@ pub fn invoke(request: Value) -> Result<Value> {
             let references = references.get("references").unwrap_or(&references);
             let catalogs = zotero_local::accessible_catalogs(cache.as_deref(), runtime_reports::progress_line)?;
             let mut report = vault_library::match_zotero_catalogs(&catalogs, references)?;
+            if !vault.is_null() {
+                vault_library::add_vault_reference_matches(&path(&vault)?, &mut report, role.as_str())?;
+            }
             if !candidate.is_null() {
                 let candidate = path(&candidate)?;
                 ensure!(std::fs::metadata(&candidate)?.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
@@ -1441,7 +1460,7 @@ pub fn invoke(request: Value) -> Result<Value> {
                 let saved = runtime_reports::save_new_report(&path(&output)?, &report)?;
                 json!({"saved_record":saved,"library_count":catalogs.len(),
                     "reference_count":report["references"].as_array().map_or(0, Vec::len),
-                    "counts":report["counts"],"linked_candidate":report["linked_candidate"]})
+                    "counts":report["counts"],"vault_scan":report["vault_scan"],"linked_candidate":report["linked_candidate"]})
             }
         }
         "zotero_local.inspect_item" | "zotero_local.catalog" => {
@@ -1749,7 +1768,7 @@ pub fn invoke(request: Value) -> Result<Value> {
             let vault=path(&c.positional("vault_root")?)?;
             let source=c.required("source_publication")?;
             c.finish()?;
-            vault_publish::verify_source_publication(&vault,&source)?
+            vault_publish::start_translation(&vault,&source)?
         }
         "vault_publish.publish_standalone" => {
             let vault=path(&c.positional("vault_root")?)?;

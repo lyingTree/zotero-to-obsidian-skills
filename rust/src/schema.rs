@@ -1407,6 +1407,8 @@ const SCHEMAS: &[OpSchema] = &[
         kwargs: &[opt_kw("output_path", "path|null", "null"),
             opt_kw("candidate_path", "path|null", "null"),
             opt_kw("linked_output_path", "path|null", "null"),
+            opt_kw("vault_root", "path|null", "null"),
+            opt_kw("publication_role", "string|null", "null"),
             opt_kw("cache_directory", "path|null", "null")],
     },
     OpSchema {

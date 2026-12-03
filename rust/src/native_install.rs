@@ -32,6 +32,35 @@ fn exe_name()->&'static str{EXE_NAME}
 // skill tree; `install`/`verify_install` publish it into ~/.z2o.
 fn exe_relative()->String{format!("{}/{STAGED}/{}",SKILLS[0],exe_name())}
 fn ocr_relative()->String{format!("{}/{STAGED}/{OCR_PACKAGE}",SKILLS[0])}
+fn pdf_relative() -> String { format!("{}/{STAGED}/pdf-native", SKILLS[0]) }
+
+pub(crate) fn pdf_runtime_binding(directory: &Path) -> Result<Value> {
+    Ok(serde_json::to_value(scan(directory, false)?)?)
+}
+
+fn pdf_files(files: &FileMap) -> FileMap {
+    let prefix = format!("{}/", pdf_relative());
+    files.iter().filter_map(|(path, record)| {
+        path.strip_prefix(&prefix).map(|name| (name.to_owned(), record.clone()))
+    }).collect()
+}
+
+fn publish_pdf_native(bundle: &Bundle, runtime: &Path) -> Result<()> {
+    let expected = pdf_files(&bundle.files);
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let destination = runtime.join("pdf-native");
+    if destination.try_exists()? {
+        ensure!(scan(&destination, false)? == expected, "Existing native PDF runtime differs from package");
+        return Ok(());
+    }
+    let candidate = tempfile::Builder::new().prefix(".pdf-native-").tempdir_in(runtime)?;
+    copy_map(&bundle.payload.join(pdf_relative()), candidate.path(), &expected)?;
+    ensure!(scan(candidate.path(), false)? == expected, "Staged native PDF runtime differs from package");
+    fs::rename(candidate.path(), destination)?;
+    Ok(())
+}
 /// Directory that holds all skills (`<skills_root>/literature-...`).
 fn skills_base(skills_root:&Path)->Result<PathBuf>{
     if skills_root.file_name().is_some_and(|n|SKILLS.iter().any(|s|n==*s)){
@@ -66,6 +95,7 @@ fn publish_runtime(bundle:&Bundle)->Result<(PathBuf,Value)>{
         ensure!(record(part.path())?["sha256"]==expected,"Published runtime hash differs");
         publish_replace(&dest,part)?;
     }
+    publish_pdf_native(bundle, &dir)?;
     let ocr=published_ocr(bundle)?;
     // A receipt is only written after the executable and every OCR asset it
     // names are actually present with the bound hashes, so a later
@@ -104,6 +134,10 @@ fn runtime_receipt_for(installed:&FileMap)->Result<(PathBuf,Value)>{
         .context("NATIVE_RUNTIME_RECEIPT_MISSING: run install to publish the runtime")?;
     let actual=installed_runtime_matches(&exe,&installed[&exe_relative()]);
     ensure!(actual,"NATIVE_RUNTIME_EXE_MISMATCH: published executable is missing or changed");
+    let pdf = pdf_files(installed);
+    if !pdf.is_empty() {
+        ensure!(scan(&dir.join("pdf-native"), false)? == pdf, "Installed native PDF runtime differs from package");
+    }
     let manifest_key=format!("{}/package.json",ocr_relative());
     if let Some(bound)=installed.get(&manifest_key){
         let store=dir.join(OCR_PACKAGE);
@@ -461,6 +495,15 @@ pub fn package_with_ocr(
         "Missing actual executable"
     );
     copy_file(&exe, &target, &executable)?;
+    let bridge = crate::pdf_native_backends::bridge_path()?;
+    if bridge.try_exists()? {
+        let source = bridge.parent().context("Missing native PDF runtime directory")?;
+        let pdf = scan(source, false)?;
+        let destination = payload.join(pdf_relative());
+        fs::create_dir(&destination)?;
+        copy_map(source, &destination, &pdf)?;
+        ensure!(scan(source, false)? == pdf, "Native PDF runtime changed during packaging");
+    }
     #[cfg(unix)]
     ensure!(
         executable["executable"] == true,

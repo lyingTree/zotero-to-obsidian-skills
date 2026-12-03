@@ -104,6 +104,14 @@ fn median(vals:&mut [f64],fallback:f64)->f64{
     vals[vals.len()/2]
 }
 
+fn body_line_ids(lines: &[LineItem], column: i8, gutter: f64) -> Vec<u64> {
+    lines.iter()
+        .filter(|line| line.col == column && line.text.len() >= 18
+            && if column < 0 { line.bbox[2] < gutter } else { line.bbox[0] > gutter })
+        .map(|line| line.line_index)
+        .collect()
+}
+
 fn order_columns(lines:&mut Vec<LineItem>,bounds:Box4)->bool{
     if lines.len()<6{return false;}
     let min_x=lines.iter().map(|l|l.bbox[0]).fold(bounds[2],f64::min);
@@ -125,7 +133,16 @@ fn order_columns(lines:&mut Vec<LineItem>,bounds:Box4)->bool{
             overlap_pairs+=1;
         }
     }
-    if overlap_pairs<4{
+    // Sparse columns can still be established when the extractor supplied
+    // two complete, separately ordered runs with geometrically distinct lanes.
+    let sparse_columns = overlap_pairs >= 2 && {
+        let mut left = body_line_ids(lines, -1, mid_x);
+        let mut right = body_line_ids(lines, 1, mid_x);
+        left.sort_unstable();
+        right.sort_unstable();
+        left.len() >= 2 && right.len() >= 2 && left.last() < right.first()
+    };
+    if overlap_pairs<4 && !sparse_columns{
         for l in lines.iter_mut(){l.col=0;}
         return false;
     }
@@ -170,13 +187,14 @@ fn is_margin_line(line:&LineItem,idx:usize,total:usize,lines:&[LineItem],page:u6
 
 fn classify_line(line:&LineItem,min_x:f64,max_x:f64,med_glyph:f64,in_references:bool)->Role{
     let t=line.text.trim();
-    if rx!(r"^(?:Figure|Fig\.|Table|Tbl\.|图|表)\s*S?\d+(?:\.\d+)?\s*[:.：]").is_match(t){
+    if rx!(r"^(?:Figure|Fig\.|Table|Tbl\.|图|表)\s*[A-Z]?\d+(?:\.\d+)?\s*[:.：]").is_match(t){
         return Role::Caption;
     }
     if in_references && rx!(r"^(?:\[\d+\]|\d{1,3}\.)\s+[A-Z\u{4e00}-\u{9fff}]").is_match(t){
         return Role::ReferenceStart;
     }
-    if t.len()<=100 && (rx!(r"^(?:\d+(?:\.\d+)*\.?\s+[A-Z\u{4e00}-\u{9fff}].*|(?:Abstract|Introduction|Background|Preliminaries|Conclusion|Conclusions|Acknowledgments?|References|Bibliography|Appendix(?:\s+[A-Z0-9]+)?|Code\s+Availability|Data\s+Availability)\.?)$").is_match(t)
+    let date_continuation = rx!(r"^(?:\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\b|(?:19|20)\d{2}\.\s)").is_match(t);
+    if !date_continuation && t.len()<=100 && (rx!(r"^(?:\d+(?:\.\d+)*\.?\s+[A-Z\u{4e00}-\u{9fff}].*|(?:Abstract|Introduction|Background|Preliminaries|Conclusion|Conclusions|Acknowledgments?|References|Bibliography|Appendix(?:\s+[A-Z0-9]+)?|Code\s+Availability|Data\s+Availability)\.?)$").is_match(t)
         || (line.glyph_height>=1.14*med_glyph && t.split_whitespace().count() <= 14
             && t.chars().next().is_some_and(|c| c.is_uppercase() || ('\u{4e00}'..='\u{9fff}').contains(&c))
             && !t.ends_with(['.', ',']))){
@@ -268,8 +286,24 @@ pub(crate) fn analyze_page_with_quality(
     let mut drafts:Vec<Draft>=Vec::new();
     let mut visual_regions:Vec<Value>=Vec::new();
 
+    let mut column_left = [f64::INFINITY; 3];
+    for line in &body {
+        let slot = (line.col + 1) as usize;
+        column_left[slot] = column_left[slot].min(line.bbox[0]);
+    }
     for line in &body{
-        let role=classify_line(line,min_x,max_x,med_glyph,*in_references);
+        let reference_entry = *in_references
+            && (line.bbox[0] - column_left[(line.col + 1) as usize]).abs() < med_h * 0.5
+            && drafts.last().is_none_or(|previous| previous.kind != "reference"
+                || previous.col != line.col
+                || line.bbox[1] - previous.last_line_bottom > med_gap * 1.65 + 2.0
+                || rx!(r"(?:\b(?:19|20)\d{2}[.)]?|10\.\d{4,}/\S+)[.]?\s*$").is_match(&previous.text))
+            && rx!(r"^\p{Lu}[\p{L}.'’ -]{1,70},\s+\p{Lu}\.").is_match(line.text.trim());
+        let role = if reference_entry {
+            Role::ReferenceStart
+        } else {
+            classify_line(line,min_x,max_x,med_glyph,*in_references)
+        };
         if role==Role::Heading && rx!(r"(?i)^(?:\d+(?:\.\d+)*\.?\s+)?(?:References|Bibliography)\.?$").is_match(line.text.trim()){
             *in_references=true;
         }
@@ -278,7 +312,15 @@ pub(crate) fn analyze_page_with_quality(
             Role::Caption=>"caption",
             Role::DisplayMath=>"display_math",
             Role::ReferenceStart=>"reference",
-            Role::Prose=>if *in_references && drafts.last().is_some_and(|d|d.kind=="reference"){"reference"}else{"paragraph"},
+            Role::Prose => match drafts.last() {
+                Some(previous) if *in_references && previous.kind == "reference" => "reference",
+                Some(previous) if previous.kind == "caption" && previous.col == line.col
+                    && !previous.last_line_ended_sentence
+                    && line.text.trim_start().chars().next().is_some_and(char::is_lowercase)
+                    && (line.bbox[0] - previous.block_left).abs() <= med_h
+                    && line.bbox[1] - previous.last_line_bottom <= med_gap * 1.65 + 2.0 => "caption",
+                _ => "paragraph",
+            },
         };
         let split_gap=line.bbox[1]-drafts.last().map_or(line.bbox[1],|d|d.last_line_bottom)>med_gap*1.65+2.0;
         let same_block=if let Some(prev)=drafts.last(){
@@ -728,6 +770,7 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
     if render_pages!="none"{fs::create_dir_all(&pages_dir)?;}
     fs::create_dir_all(&image_dir)?;
 
+    let native_engines = crate::pdf_native_backends::Engines::open().context("Load native PDF engines")?;
     let total_pages=backend.len();
     let mut analyzed=Vec::with_capacity(total_pages);
     let mut raw_line_total=0usize;
@@ -760,7 +803,35 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
         }));
         let structure=backend.structure(page)?;
         let pq=pdf_quality_report.as_ref().and_then(|r|r.pages.get(&page));
-        let mut page_doc=analyze_page_with_quality(source_id,page,bounds,&native,&structure,&mut in_references,pq);
+        let mut original_references = in_references;
+        let original = analyze_page_with_quality(source_id,page,bounds,&native,&structure,&mut original_references,pq);
+        let mut candidates = vec![("pdfcraft", original, original_references)];
+        let mut failures = Vec::new();
+        if native["truncated"] == true {
+            failures.push(json!({"engine":"pdfcraft","error":"truncated or unavailable glyph extraction"}));
+        }
+        match &native_engines {
+            Some(engines) => {
+                for (engine, result) in engines.extract(backend.source_bytes(), n) {
+                    match result {
+                        Ok(native) => {
+                            let mut references = in_references;
+                            let layout = analyze_page_with_quality(
+                                source_id, page, bounds, &native, &structure, &mut references, pq);
+                            candidates.push((engine, layout, references));
+                        }
+                        Err(error) => failures.push(json!({"engine":engine,"error":error.to_string()})),
+                    }
+                }
+            }
+            None => failures.push(json!({"engine":"native_pdf","error":"native library missing"})),
+        }
+        let (mut page_doc, selected_references) = crate::pdf_reconcile::select(candidates, json!(failures));
+        in_references = selected_references;
+        if page_doc["extraction_comparison"]["requires_review"] == true && page_doc["page_visual_required"] != true {
+            page_doc["page_visual_required"] = json!(true);
+            page_doc["page_visual_reason"] = json!("pdf_engines_disagree");
+        }
 
         let blocks=page_doc["blocks"].as_array().context("expected analyzed page blocks")?;
         matrix_fragments_for_review+=blocks.iter().filter(|b|b["visual_reason"]=="matrix_delimiter_fragment").count();
@@ -1016,6 +1087,31 @@ pub struct PreparePaperOptions<'a>{
     pub arxiv_timeout_seconds:u64,
 }
 
+fn complete_engine_comparison(layout: &Value) -> bool {
+    layout["pages"].as_array().is_some_and(|pages| !pages.is_empty() && pages.iter().all(|page| {
+        let comparison = &page["extraction_comparison"];
+        comparison["failures"].as_array().is_some_and(Vec::is_empty)
+            && comparison["candidates"].as_array().is_some_and(|items| {
+                ["pdfcraft", "mupdf", "poppler"].iter().all(|name| {
+                    items.iter().any(|item| item["engine"].as_str() == Some(*name))
+                })
+            })
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn only_complete_three_engine_layouts_are_cacheable() {
+    let mut layout = json!({"pages":[{"extraction_comparison":{
+        "failures":[], "candidates":[{"engine":"pdfcraft"},{"engine":"mupdf"},{"engine":"poppler"}]
+    }}]});
+    assert!(complete_engine_comparison(&layout));
+    layout["pages"][0]["extraction_comparison"]["failures"] = json!([{"engine":"poppler"}]);
+    assert!(!complete_engine_comparison(&layout));
+    layout["pages"][0]["extraction_comparison"] = json!({"failures":[],"candidates":[{"engine":"pdfcraft"}]});
+    assert!(!complete_engine_comparison(&layout));
+}
+
 fn load_cached_layout(layout_dir:&Path,pdf_sha:&str)->Result<Option<Value>>{
     let blocks_file=layout_dir.join("layout-blocks.json");
     let regions_file=layout_dir.join("visual-review-regions.json");
@@ -1024,7 +1120,7 @@ fn load_cached_layout(layout_dir:&Path,pdf_sha:&str)->Result<Option<Value>>{
         return Ok(None);
     }
     let blocks:Value=crate::parse_json(&fs::read_to_string(&blocks_file)?)?;
-    if blocks["source_file"]["sha256"]!=pdf_sha{
+    if blocks["source_file"]["sha256"]!=pdf_sha || !complete_engine_comparison(&blocks) {
         return Ok(None);
     }
     let regions:Value=crate::parse_json(&fs::read_to_string(&regions_file)?)?;
@@ -1069,11 +1165,20 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     if let Some(expected)=opt.expected_pdf_sha256{ensure!(pdf_sha==Some(expected),"Source PDF SHA-256 mismatch");}
     let render=if opt.render_pages=="auto"{"selective"}else{opt.render_pages};
     let ocr_package=opt.pdf_path.and_then(|_|crate::ocr_backend::discover_bundled_package()).map(|(_,sha)|sha);
-    let layout_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"matrix-fragment-review-v2-prose",pdf_binding,render,opt.dpi,ocr_package]))?);
+    let native_bridge = crate::pdf_native_backends::bridge_path()?;
+    let native_binding = if native_bridge.try_exists()? {
+        Some(crate::native_install::pdf_runtime_binding(
+            native_bridge.parent().context("Native PDF runtime directory")?)?)
+    } else {
+        None
+    };
+    let layout_key=files::digest(&serde_json::to_vec(&json!([
+        crate::ENGINE_VERSION,"three-engine-layout-v1",pdf_binding,render,opt.dpi,ocr_package,native_binding
+    ]))?);
     let layout_dir=evidence.join("pdf-layout").join(layout_key);
     let local_tex=opt.tex_target.and_then(Value::as_str).map(str::trim).map(Path::new).filter(|p|p.is_file());
     let tex_binding=local_tex.map(check_ledger::bind_file).transpose()?;
-    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v2-prose",opt.tex_target,tex_binding,pdf_sha]))?);
+    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v3-list-continuation",opt.tex_target,tex_binding,pdf_sha]))?);
     let tex_dir=evidence.join("tex").join(tex_key);
     let matched_glossary_file=evidence.join("matched-glossary.md");
     fs::create_dir_all(&evidence)?;
@@ -1121,7 +1226,13 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     let mut figure_candidates=Value::Array(vec![]);
     if let Some(pdf)=opt.pdf_path{
         let r=if let Some(cached)=load_cached_layout(&layout_dir,pdf_sha.context("PDF fingerprint")?)?{
+            ensure!(crate::pdf_native_backends::Engines::open()?.is_some(),
+                "Native PDF engines unavailable for the cached three-engine layout");
             cached
+        }else if layout_dir.exists() {
+            // Preserve degraded or incomplete evidence while retrying extraction.
+            let retry = tempfile::Builder::new().prefix("layout-retry-").tempdir_in(&evidence)?.keep();
+            prepare_pdf_layout(pdf,&retry,"main",render,opt.dpi,pdf_sha)?
         }else{
             prepare_pdf_layout(pdf,&layout_dir,"main",render,opt.dpi,pdf_sha)?
         };
@@ -1137,8 +1248,9 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
             let mut corpus=String::new();
             let tex_clean=tex_dir.join("clean-source.md");
             if tex_ok && tex_clean.is_file(){corpus.push_str(&fs::read_to_string(&tex_clean)?);corpus.push('\n');}
-            let pdf_clean=layout_dir.join("clean-layout.md");
-            if opt.pdf_path.is_some() && pdf_clean.is_file(){corpus.push_str(&fs::read_to_string(&pdf_clean)?);}
+            if let Some(pdf_clean) = pdf_summary["clean_markdown"]["path"].as_str() {
+                corpus.push_str(&fs::read_to_string(pdf_clean)?);
+            }
             if !corpus.trim().is_empty(){
                 struct GlossaryAgg{
                     en:String,
@@ -1321,6 +1433,22 @@ mod tests{
     }
 
     #[test]
+    fn sparse_columns_preserve_three_lines_per_lane() {
+        let glyphs = [(-1, 46.5, 287.4), (1, 307.3, 548.2)]
+            .into_iter().flat_map(|(column, x0, x1)| (0..3).map(move |row| {
+                let y = 677.0 + f64::from(row) * 11.0;
+                let index = if column < 0 { 11 } else { 14 } + row;
+                json!({"line_index":index, "text":format!("Column {column} prose at row {row}"),
+                    "space_before":false, "bbox":[x0, y, x1, y + 10.0]})
+            })).collect::<Vec<_>>();
+        let bounds = [0.0, 0.0, 595.0, 842.0];
+        let mut lines = extract_lines(&json!({"glyphs":glyphs}), bounds);
+        assert!(order_columns(&mut lines, bounds));
+        let indices = lines.iter().map(|line| line.line_index).collect::<Vec<_>>();
+        assert_eq!(indices, [11, 12, 13, 14, 15, 16]);
+    }
+
+    #[test]
     fn only_paired_matrix_delimiter_fragments_bypass_block_ocr(){
         for text in ["   ", "1 0 0 ξ 0 ", "01011 1 0"]{
             let native=json!({"glyphs":[{"glyph_index":0,"line_index":0,"text":text,"space_before":false,"bbox":[70,100,180,115]}]});
@@ -1394,15 +1522,19 @@ mod tests{
             pdf_path:Some(&pdf),tex_target:Some(&tex_val),work_dir:&paper_work,
             glossary_path:Some(&gl_path),render_pages:"auto",dpi:72,expected_pdf_sha256:None,arxiv_timeout_seconds:5,
         }).unwrap();
-        assert_eq!(prep_cached["pdf_layout"]["status"],"cached");
+        let layout = crate::pipeline::read_json(Path::new(prep["pdf_layout"]["layout_blocks"]["path"].as_str().unwrap())).unwrap();
+        let expect_cache = complete_engine_comparison(&layout);
+        assert_eq!(prep_cached["pdf_layout"]["status"]=="cached", expect_cache);
         let compact=prepare_paper_with_output(PreparePaperOptions{
             pdf_path:Some(&pdf),tex_target:Some(&tex_val),work_dir:&paper_work,
             glossary_path:Some(&gl_path),render_pages:"auto",dpi:72,expected_pdf_sha256:None,arxiv_timeout_seconds:5,
         },true).unwrap();
-        assert_eq!(compact["metrics"]["layout_cache_hit"],true);
-        assert_eq!(compact["metrics"]["rendered_pages"],0);
-        assert_eq!(compact["metrics"]["ocr_calls"],0);
-        assert_eq!(compact["metrics"]["matrix_fragments_for_review"],0);
+        assert_eq!(compact["metrics"]["layout_cache_hit"],expect_cache);
+        if expect_cache {
+            assert_eq!(compact["metrics"]["rendered_pages"],0);
+            assert_eq!(compact["metrics"]["ocr_calls"],0);
+            assert_eq!(compact["metrics"]["matrix_fragments_for_review"],0);
+        }
         assert_eq!(compact["tex_structure"],prep["tex"]["tex_structure"]);
         let receipt=crate::pipeline::read_json(Path::new(compact["receipt"]["path"].as_str().unwrap())).unwrap();
         assert_eq!(receipt["crop_regions"],prep["crop_regions"]);

@@ -37,7 +37,7 @@ Rust 库随预编译运行器提供，ONNX Runtime 和模型由包含 OCR 的发
 
 ## 安装
 
-v2.1.11 的 CI 和预编译发布包仅覆盖 Windows x64。Windows ARM64、Linux x86-64 / ARM64（GNU）和 macOS Apple Silicon 的预编译包可在旧版 Release 获取。将示例路径换成 Agent 实际读取的 Skills 根目录。
+v2.1.12 的 CI 和预编译发布包仅覆盖 Windows x64。Windows ARM64、Linux x86-64 / ARM64（GNU）和 macOS Apple Silicon 的预编译包可在旧版 Release 获取。将示例路径换成 Agent 实际读取的 Skills 根目录。
 
 **Windows**
 

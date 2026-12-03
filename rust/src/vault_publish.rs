@@ -903,6 +903,42 @@ fn verify_edition_publication(vault: &Path, binding: &Value, role: &str, source:
     bounded(&path(&snapshot["path"])?,hash(&snapshot["sha256"])?)?;
     Ok(json!({"status":"source_published","note":result["note"],"literature_relative":plan["literature_relative"],"translation_input":snapshot,"receipt":binding,"resources":resources}))
 }
+pub(crate) fn start_translation(vault: &Path, binding: &Value) -> Result<Value> {
+    let mut verified = verify_source_publication(vault, binding)?;
+    let snapshot = &verified["translation_input"];
+    let input = path(&snapshot["path"])?;
+    let (bytes, _) = bounded(&input, hash(&snapshot["sha256"])?)?;
+    let template = crate::translation_math::protect(std::str::from_utf8(&bytes)?)?;
+    let filename = format!("translation-math-{}.md", files::digest(template.text.as_bytes()));
+    let destination = input.parent().context("Source snapshot has no directory")?.join(filename);
+    crate::pipeline::ensure_outside_vault(&destination)?;
+    crate::pipeline::publish(&destination, template.text.as_bytes())?;
+    verified["protected_translation_input"] = check_ledger::bind_file(&destination)?;
+    Ok(verified)
+}
+
+pub(crate) fn bound_translation_source(binding: &Value) -> Result<String> {
+    let (receipt, _) = bounded(&path(&binding["path"])?, hash(&binding["sha256"])?)?;
+    let receipt = crate::parse_json(std::str::from_utf8(&receipt)?)?;
+    let transaction = &receipt["transaction"];
+    let (plan, _) = bounded(&path(&transaction["path"])?, hash(&transaction["sha256"])?)?;
+    let plan = crate::parse_json(std::str::from_utf8(&plan)?)?;
+    let vault = path(&plan["vault_root"])?;
+    let verified = verify_source_publication(&vault, binding)?;
+    let snapshot = &verified["translation_input"];
+    let (bytes, _) = bounded(&path(&snapshot["path"])?, hash(&snapshot["sha256"])?)?;
+    Ok(String::from_utf8(bytes)?)
+}
+
+pub(crate) fn verify_translation_math(original: &str, translated: &str) -> Result<()> {
+    let original = bilingual_structure(original)?;
+    let translated = bilingual_structure(translated)?;
+    ensure!(original["inline_formulas"] == translated["inline_formulas"]
+        && original["display_formulas"] == translated["display_formulas"],
+        "Translated candidate changes math content or moves it between logical blocks");
+    Ok(())
+}
+
 fn bilingual_structure(text: &str) -> Result<Value> {
     let inventory = crate::inventory::inspect(text)?;
     let counts = ["figures", "images", "equations", "tables", "bibliography"]
@@ -917,6 +953,14 @@ fn bilingual_structure(text: &str) -> Result<Value> {
     let mut prose = false;
     let mut structure = Vec::new();
     let mut footers = Vec::new();
+    let mut inline_formulas = BTreeMap::<usize, Vec<String>>::new();
+    let inline_math = crate::translation_math::inline_regex()?;
+    let display_ranges: BTreeMap<_, _> = inventory.events.iter().flat_map(|(end, events)| {
+        events.iter().filter_map(move |(kind, start)| (*kind == "formula").then_some((*start, *end)))
+    }).collect();
+    let mut display_end = 0;
+    let mut display_formulas = Vec::new();
+    let source_lines = text.trim_start_matches('\u{feff}').lines().collect::<Vec<_>>();
     let heading_escape = regex::Regex::new(r"\\([^\w\s])")?;
     let lists = regex::Regex::new(r"^(\s*)([-+*]|[0-9]+[.)])[ \t]+")?;
     for (index, raw) in lines.iter().enumerate() {
@@ -941,6 +985,10 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             let title = heading_escape.replace_all(title, "$1").into_owned();
             heading_ids.insert(title, outline.len());
             structure.push(format!("h{level}"));
+            for formula in inline_math.find_iter(raw) {
+                inline_formulas.entry(structure.len()).or_default()
+                    .push(formula?.as_str().to_owned());
+            }
             // The renderer emits an optional translation on the next line,
             // followed by the blank line separating the author block.
             if level == 1 && lines.get(index + 1).is_some_and(|row|
@@ -961,13 +1009,23 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             prose = false;
             continue;
         }
-        if let Some(list) = lists.captures(raw) {
-            let ordered = list[2].as_bytes()[0].is_ascii_digit();
-            structure.push(format!("list:{}:{ordered}", crate::validate::indentation(&list[1])));
+        if number <= display_end {
+            continue;
+        }
+        if let Some(end) = display_ranges.get(&number) {
+            display_end = *end;
+            if let Some(formula_lines) = source_lines.get(index..display_end) {
+                display_formulas.push(formula_lines.iter().map(|line| line.trim_end())
+                    .collect::<Vec<_>>().join("\n"));
+            }
             prose = false;
             continue;
         }
-        if !inventory.events.get(&number).is_some_and(|events| events.iter().any(|(kind, _)| *kind == "paragraph"))
+        if let Some(list) = lists.captures(raw) {
+            let ordered = list[2].as_bytes()[0].is_ascii_digit();
+            structure.push(format!("list:{}:{ordered}", crate::validate::indentation(&list[1])));
+            prose = true;
+        } else if !inventory.events.get(&number).is_some_and(|events| events.iter().any(|(kind, _)| *kind == "paragraph"))
             || crate::validate::whole_anchor(line).is_some() || crate::syntax::standalone_image(line)
             || matches!(line, "---" | "***" | "___")
         {
@@ -978,6 +1036,13 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             structure.push("paragraph".into());
             prose = true;
         }
+        for formula in inline_math.find_iter(raw) {
+            inline_formulas.entry(structure.len()).or_default()
+                .push(formula?.as_str().to_owned());
+        }
+    }
+    for formulas in inline_formulas.values_mut() {
+        formulas.sort_unstable();
     }
     let targets = inventory.targets.iter().filter(|(_, _, line)| !omitted.contains(line))
         .map(|(kind, target, _)| {
@@ -988,19 +1053,40 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             }
         }).collect::<Vec<_>>();
     Ok(json!({"anchors":inventory.anchors.keys().collect::<Vec<_>>(), "counts":counts,
-        "dimensions":inventory.dimensions, "structure":structure, "targets":targets, "footers":footers}))
+        "dimensions":inventory.dimensions, "structure":structure, "targets":targets, "footers":footers,
+        "inline_formulas":inline_formulas, "display_formulas":display_formulas}))
+}
+
+fn verify_zotero_footer(note: &str, translated: bool, legacy_readback: bool) -> Result<&str> {
+    let inventory = crate::inventory::inspect(note)?;
+    let (last, line) = note.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()).last()
+        .context("Publication is missing the Zotero footer")?;
+    let label = crate::normalize::zotero_footer_label(translated);
+    let (level, title) = crate::validate::heading(line).context("Zotero footer must be a heading")?;
+    let (actual_label, uri) = title.strip_prefix('[').and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.split_once("](")).context("Malformed Zotero footer")?;
+    let footer_lines = inventory.events.iter().filter(|(_, events)| {
+        events.iter().any(|(kind, _)| *kind == "zotero_link")
+    }).map(|(number, _)| *number).collect::<Vec<_>>();
+    ensure!(footer_lines == [last + 1] && level == 2
+        && (actual_label == label || (legacy_readback && translated && actual_label == "Zotero Item"))
+        && crate::vault_library::parse_uri(uri).is_some(),
+        "Publication requires one final Zotero item link with label {label}");
+    Ok(uri)
 }
 
 pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -> Result<Value> {
     let original = verify_source_publication(vault, source)?;
     let translation = verify_edition_publication(vault, translated, "translated_note", Some(source))?;
-    fn structure(verified: &Value) -> Result<Value> {
+    fn structure(verified: &Value, translated: bool) -> Result<Value> {
         let note = &verified["note"];
         let (bytes, _) = bounded(&path(&note["path"])?, hash(&note["sha256"])?)?;
-        bilingual_structure(std::str::from_utf8(&bytes)?)
+        let note = std::str::from_utf8(&bytes)?;
+        verify_zotero_footer(note, translated, true)?;
+        bilingual_structure(note)
     }
-    let original_structure = structure(&original)?;
-    let translation_structure = structure(&translation)?;
+    let original_structure = structure(&original, false)?;
+    let translation_structure = structure(&translation, true)?;
     Ok(json!({
         "status": if original_structure == translation_structure { "verified" } else { "structure_mismatch" },
         "source_note":original["note"], "translated_note":translation["note"],
@@ -1057,6 +1143,17 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
     let acceptance=receipt.map(|path|verify_acceptance(path,cand_sha)).transpose()
         .with_context(||format!("Check acceptance for planned candidate {}",cand_path.display()))?;
     if role!="standalone_markdown"{
+        let (candidate, _) = bounded(&cand_path, cand_sha)?;
+        let candidate = std::str::from_utf8(&candidate)?;
+        let candidate_uri = verify_zotero_footer(candidate, role == "translated_note", false)?;
+        if let Some(original) = &published {
+            let note = &original["note"];
+            let (bytes, _) = bounded(&path(&note["path"])?, hash(&note["sha256"])?)?;
+            let original = std::str::from_utf8(&bytes)?;
+            ensure!(verify_zotero_footer(original, false, false)? == candidate_uri,
+                "Translated Zotero footer does not match the source item");
+            verify_translation_math(original, candidate)?;
+        }
         let receipt=receipt.context("Edition acceptance receipt")?;
         let result=crate::pipeline::read_json(receipt)?;
         let request=receipt.parent().context("Acceptance directory")?.join("request.json");
@@ -1131,6 +1228,24 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn math_checks_heading_reordering_and_block_boundaries() {
+        let original = "# Paper\n\n## Heading $h$\n\nOne $a$ and $$b$$ and $a$.\n\nTwo $c$.\n";
+        let reordered = "# Paper\n\n## Heading $h$\n\nOne $$b$$ and $a$ and $a$.\n\nTwo $c$.\n";
+        assert!(super::verify_translation_math(original, reordered).is_ok());
+        assert!(super::verify_translation_math(original, &reordered.replace("$h$", "$q$")).is_err());
+        let moved = reordered.replace("and $a$.", ".").replace("Two $c$.", "Two $c$ and $a$.");
+        assert!(super::verify_translation_math(original, &moved).is_err());
+    }
+
+    #[test]
+    fn strict_footer_validates_uri_and_readback_allows_legacy_translated_label() {
+        let old = "# Paper\n\n## [Zotero Item](zotero://select/library/items/ABC12345)\n";
+        assert!(super::verify_zotero_footer(old, true, true).is_ok());
+        assert!(super::verify_zotero_footer(old, true, false).is_err());
+        assert!(super::verify_zotero_footer(&old.replace("library/items/ABC12345", "foo"), false, false).is_err());
+    }
+
     #[test]
     fn bilingual_structure_ignores_translation_extras_but_checks_dropped_sections() {
         let source = "# Original\n\nAuthor\n\n## First\n\n[Next](#Second) here.\n\n- Item\n\n## Second\n\nParagraph. ^p2\n\n---\n\n## [Zotero Item](zotero://select/library/items/ABC12345)\n";

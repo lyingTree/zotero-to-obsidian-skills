@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.11
+version: v2.1.12
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -43,7 +43,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 2. `prepare`：一次驱动调用，固定 `pdf_path`、`dpi:150`、`render_pages:"auto"`。从结果读 `pdf_clean_markdown.path`、`matched_glossary`、`crop_batches`、`crop_contact_sheet_destination`；`ocr_calls=0` 且 PDF 有扫描页时先检查 `~/.z2o/runtime` 下同版本 `ocr`，不要继续生成残缺候选。Zotero 条目信息用一次本地查询或 PDF 路径/DOI 推断，不反复查库。
 3. `crop`：一次驱动调用，传 `pdf_path` 与本次 `prepare_result`；驱动已在渲染前核对回执、源 PDF、批次区域和批次 SHA。裁图落库外 `crops`，随后用**一条** PowerShell 将 `crops\*.png` 镜像到 `<WorkDir>\output\assets\<已确认的库相对附件目录>\<年份>\<第一作者>\<资源桶>`（check 的 `resource_root`）。只看拼图。
 4. 写完整原文候选，包括正文、书目、附录图与视频，资源统一写库根相对链接，如 `![[文献/attachments/…]]`。按来源登记章节调用、表题与合并跨度，保留待人工核对项。
-5. 对原文执行 `finish -Authorized`，传 `publication_role=source_note` 和原文目标。保存 `source_publication`。需要翻译时以该凭证调用 `start-translation`，读取返回的 `translation_input` 快照，保留结构并复用资源，独立执行 `finish`，传 `publication_role=translated_note`、同一凭证及译文目标。恢复只续缺失阶段。既有目标只用此前回执的 SHA 校验，出现人工改动时保留并告知用户。
+5. 对原文执行 `finish -Authorized`，传 `publication_role=source_note` 和原文目标。保存 `source_publication`。翻译时调用 `start-translation`，以 `protected_translation_input` 起稿，保留公式占位符和逻辑块。原式见 `translation_input`。执行 `finish` 时传 `publication_role=translated_note`、同一凭证及译文目标，由 Rust 还原公式。恢复只续缺失阶段。既有目标按此前回执的 SHA 校验，遇人工改动保留并告知用户。
 
 启动时传入调用项目根，使用 preflight 返回的 `work_dir`（位于 `.z2o_work`）处理本次任务。
 

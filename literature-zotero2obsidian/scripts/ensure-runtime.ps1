@@ -85,6 +85,7 @@ $mode = if ($OcrWorker) { 'ocr' } else { 'runtime' }
 $lockPath = Join-FilePath $lockDir 'runtime.lock'
 $cache = Join-FilePath $stateRoot "cache/downloads/$Version/$target"
 $asset = "z2o-$target.exe"
+$runtimeAsset = "z2o-runtime-$target.zip"
 $ocrAsset = "z2o-ocr-$target.zip"
 $proxy = @($env:Z2O_PROXY, $env:HTTPS_PROXY, $env:ALL_PROXY) | Where-Object { $_ } | Select-Object -First 1
 
@@ -249,11 +250,45 @@ function Test-RuntimeReceipt {
     if ([int]$r.schema_version -ne 1 -or [int]$r.layout -ne 2) { return $false }
     if ([string]::IsNullOrWhiteSpace([string]$r.sha256)) { return $false }
     if ((Get-Sha256 $installed) -ne ([string]$r.sha256).ToLowerInvariant()) { return $false }
+    $nativeHash = if ($r.PSObject.Properties['native_pdf_sha256']) { [string]$r.native_pdf_sha256 } else { '' }
+    if ($nativeHash) {
+      $bridge = Join-FilePath $versionDir 'pdf-native\z2o_pdf_native.dll'
+      if ((Get-Sha256 $bridge) -ne $nativeHash) { return $false }
+    }
   } catch { return $false }
   return (Test-Z2oRuntime $installed)
 }
+function Expand-NativeRuntimeArchive([string]$Archive, [string]$Destination) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+  try {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $zip.Entries) {
+      $name = $entry.FullName.Replace('\','/')
+      $parts = $name.TrimEnd('/').Split('/')
+      if ($name -cne 'z2o.exe' -and $parts[0] -cne 'pdf-native') { throw "Unexpected runtime archive entry: $name" }
+      foreach ($part in $parts) {
+        if (!$part -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
+            $part.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+            $part -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {
+          throw "Invalid runtime archive entry: $name"
+        }
+      }
+      if (-not $seen.Add(($parts -join '/'))) { throw "Duplicate runtime archive entry: $name" }
+      $output = Join-FilePath $Destination ($parts -join '\')
+      if ($name.EndsWith('/')) {
+        [void][IO.Directory]::CreateDirectory($output)
+      } else {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($output))
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $output)
+      }
+    }
+  } finally { $zip.Dispose() }
+}
 function Write-RuntimeReceipt([string]$Sha256) {
   $payload = [ordered]@{ schema_version = 1; layout = 2; version = $Version; target = $target; asset = $asset; sha256 = $Sha256; ocr = [bool](Test-OcrReady) }
+  $bridge = Join-FilePath $versionDir 'pdf-native\z2o_pdf_native.dll'
+  if (Test-Path -LiteralPath $bridge -PathType Leaf) { $payload['native_pdf_sha256'] = Get-Sha256 $bridge }
   $tmp = Join-FilePath $versionDir ('.receipt-' + [guid]::NewGuid().ToString('N'))
   try {
     [IO.File]::WriteAllText($tmp, ($payload | ConvertTo-Json -Compress) + "`n")
@@ -382,6 +417,19 @@ try {
       $source = Get-NativeIoPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LocalAsset))
       $expected = if ($LocalExpectedSha) { $LocalExpectedSha.ToLowerInvariant() } else { Read-Checksum $asset }
       if (-not $expected) { throw "Missing checksum for $asset" }
+    } elseif (Read-Checksum $runtimeAsset) {
+      $archive = Join-FilePath $state "$runtimeAsset.part"
+      Receive-VerifiedAsset $runtimeAsset (Read-Checksum $runtimeAsset) $archive 900
+      Expand-NativeRuntimeArchive $archive $stage
+      $source = Join-FilePath $stage 'z2o.exe'
+      $expected = Read-Checksum $asset
+      if (-not (Test-Path -LiteralPath (Join-FilePath $stage 'pdf-native\z2o_pdf_native.dll') -PathType Leaf)) {
+        throw 'Native PDF library missing from verified runtime archive'
+      }
+      $description = (& $source describe | Out-String) | ConvertFrom-Json
+      if ($LASTEXITCODE -ne 0 -or $description.native_pdf.status -cne 'available') {
+        throw 'Staged MuPDF and Poppler cannot be loaded'
+      }
     } else {
       $source = Join-FilePath $state "$asset.part"
       $expected = Read-Checksum $asset
@@ -415,6 +463,19 @@ try {
         if ($cause.HResult -ne -2147024891) { throw }
         throw [UnauthorizedAccessException]::new(
           "Atomic runtime rename denied at $installed (0x80070005). Verify rename permission or select a writable Z2O_HOME.", $cause)
+      }
+    }
+    $stagedPdf = Join-FilePath $stage 'pdf-native'
+    if (Test-Path -LiteralPath $stagedPdf -PathType Container) {
+      $runtimePdf = Join-FilePath $versionDir 'pdf-native'
+      $previousPdf = Join-FilePath $stage '.previous-pdf-native'
+      Assert-RealDirectory $runtimePdf -CheckOnly
+      $replacing = [IO.Directory]::Exists($runtimePdf)
+      if ($replacing) { [IO.Directory]::Move($runtimePdf, $previousPdf) }
+      try { [IO.Directory]::Move($stagedPdf, $runtimePdf) }
+      catch {
+        if ($replacing) { [IO.Directory]::Move($previousPdf, $runtimePdf) }
+        throw
       }
     }
     Write-RuntimeReceipt (Get-Sha256 $installed)

@@ -400,6 +400,23 @@ pub fn inspect(text:&str)->Inspection{
         if line.trim()=="$$"{equation=Some(index);continue;}
         visible[index]=line;
     }
+    for (index, pair) in visible.windows(2).enumerate() {
+        let opener = pair[0].trim();
+        let continuation = pair[1].trim_start();
+        let marker = if opener == "*" { "*" } else { "" };
+        if matches!(opener, "*" | "**") && continuation.strip_prefix(marker)
+            .and_then(|rest| rest.split_once("**"))
+            .is_some_and(|(label, body)| {
+                !label.starts_with(char::is_whitespace)
+                    && label.ends_with(['.', '\u{3002}', ':', '\u{ff1a}'])
+                    && body.starts_with(char::is_whitespace)
+                    && !body.trim().is_empty()
+            })
+        {
+            finding(&mut findings, "error", "SPLIT_STRONG_LABEL", index + 1,
+                "A standalone emphasis marker splits a bold paragraph label across two lines.");
+        }
+    }
     if let Some((_,_,language,opening))=active_fence{
         if language=="rich-table"{tables.push(TableRecord{line:opening+1,closing_line:None,content:fence_content,anchor:None,anchor_line:None});}
         finding(&mut findings,"error","FENCE_UNCLOSED",opening+1,"代码围栏未闭合。");
@@ -455,6 +472,15 @@ pub(crate) fn math_environment_close(line:&str)->bool{
 }
 
 pub fn validate_note(text:&str)->Vec<Finding>{inspect(text).findings}
+
+#[cfg(test)]
+#[test]
+fn detects_split_proof_label_but_accepts_intact_markup() {
+    let broken = "# Paper\n\n## Main\n\n*\n*证明。** 令 $A^*x$ 收敛。\n";
+    let intact = broken.replace("*\n*证明", "**证明");
+    assert!(validate_note(broken).iter().any(|finding| finding.code == "SPLIT_STRONG_LABEL"));
+    assert!(!validate_note(&intact).iter().any(|finding| finding.code == "SPLIT_STRONG_LABEL"));
+}
 pub fn validate_file(path:&Path)->Vec<Finding>{
     match fs::read_to_string(path){
         Ok(text)=>validate_note(&text),

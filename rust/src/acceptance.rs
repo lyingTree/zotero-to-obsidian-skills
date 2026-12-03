@@ -276,7 +276,7 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
         let candidate_hash=files::digest(&raw);
         fingerprints["candidate_sha256"]=json!(candidate_hash);
         let raw=std::str::from_utf8(&raw)?;
-        let settings=json!([options.preserve_source_language,options.strip_display_trailing_punctuation,options.normalize_line_endings]);
+        let settings=json!([options.preserve_source_language,options.strip_display_trailing_punctuation,options.normalize_line_endings,options.translated_footer]);
         fingerprints["normalization_options"]=settings.clone();
         let cache_key=hash(&json!([candidate_hash,settings]));
         let hit=cache.0.as_ref().is_some_and(|entry|entry.digest==cache_key);

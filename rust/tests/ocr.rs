@@ -53,7 +53,8 @@ fn invalid_runtime_is_reported_not_required_for_non_ocr_operations(){
     let description=z2o_native::describe();
     assert_eq!(description["engine"],"rust");
     assert_eq!(description["ocr_backend"]["gpu_required"],false);
-    assert_eq!(description["full_workflow_ready"],true);
+    assert_eq!(description["full_workflow_ready"],
+        !cfg!(windows) || description["native_pdf"]["status"] == "available");
 }
 
 #[test]

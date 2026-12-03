@@ -160,7 +160,8 @@ fn native_binary_with_empty_path(){
     let description:Value=serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(description["engine"],"rust");
     assert_eq!(description["version"],format!("v{}",z2o_native::ENGINE_VERSION));
-    assert_eq!(description["full_workflow_ready"],true);
+    assert_eq!(description["full_workflow_ready"],
+        !cfg!(windows) || description["native_pdf"]["status"] == "available");
     let request=dir.path().join("request.json");
     fs::write(&request,serde_json::to_vec(&json!({"schema_version":1,"operation":"deterministic_stage_checks.author_token",
         "args":[["欧阳","Smith"]]})).unwrap()).unwrap();

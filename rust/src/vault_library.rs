@@ -30,7 +30,7 @@ fn no_link(p:&Path)->Result<()>{
     ensure!(!files::is_linked(p,&m),"Linked vault entry requires explicit review");
     Ok(())
 }
-fn parse_uri(s:&str)->Option<(Option<u64>,String)>{
+pub(crate) fn parse_uri(s:&str)->Option<(Option<u64>,String)>{
     let s=s.strip_prefix("zotero://select/")?;
     let (group,k)=if let Some(k)=s.strip_prefix("library/items/"){(None,k)}
         else{let s=s.strip_prefix("groups/")?;let (group,k)=s.split_once("/items/")?;(Some(group.parse::<u64>().ok().filter(|n|*n>0)?),k)};
@@ -451,8 +451,11 @@ pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<V
             let metadata_conflict = title.as_ref().zip(item_title.as_ref()).is_some_and(|(a, b)| a != b)
                 || source_year.as_ref().zip(item_year.as_ref()).is_some_and(|(a, b)| a != b)
                 || source_authors.as_ref().zip(item_authors.as_ref()).is_some_and(|(a, b)| !a.is_empty() && a != b);
+            let confirmed_journal_doi = source_kind.is_none() && item_kind == Some("journalArticle")
+                && doi_match && arxiv.is_none() && source_year.is_some() && source_year == item_year
+                && doi_key.as_deref().is_some_and(|id| !id.starts_with("10.48550/arxiv."));
             let version_conflict = !item_kind.is_some_and(|kind| !matches!(kind, "attachment" | "note" | "annotation"))
-                || source_kind.is_none() || source_kind != item_kind
+                || (source_kind != item_kind && !confirmed_journal_doi)
                 || arxiv.as_ref().zip(item_arxiv.as_ref()).is_some_and(|(a, b)| a != b)
                 || (arxiv_match && item_doi.as_deref().is_some_and(|doi| !doi.starts_with("10.48550/arxiv.")));
             let strong = !version_conflict && !metadata_conflict
@@ -466,7 +469,8 @@ pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<V
                 "uri": uri, "title": data["title"], "date": data["date"],
                 "item_type": data["itemType"], "strong": strong,
                 "doi_match":doi_match, "arxiv_match":arxiv_match,
-                "metadata_match":metadata_match, "metadata_conflict":metadata_conflict, "version_conflict":version_conflict
+                "metadata_match":metadata_match, "metadata_conflict":metadata_conflict, "version_conflict":version_conflict,
+                "type_confirmed_by_journal_doi_and_year":confirmed_journal_doi
             }));
         }
         let strong = candidates.values().filter(|candidate| candidate["strong"] == true).collect::<Vec<_>>();
@@ -488,6 +492,223 @@ pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<V
 
 /// Apply only matched destinations to explicitly bound single-line reference
 /// entries. Keep the visible citation, DOI link, and block anchor intact.
+fn metadata_key(value: &Value) -> Option<(String, Vec<String>, String)> {
+    let date = value.get("year").or_else(|| value.get("年份"))?;
+    let year = text(date).and_then(year)
+        .or_else(|| date.as_u64().filter(|n| (1000..=2999).contains(n))
+            .map(|n| n.to_string()))?;
+    let authors = value.get("authors").or_else(|| value.get("作者"))?.as_array()?.iter()
+        .map(|author| text(author).map(norm)).collect::<Option<Vec<_>>>()?;
+    if authors.is_empty() {
+        return None;
+    }
+    Some((norm(text(value.get("title").or_else(|| value.get("题名"))?)?), authors, year))
+}
+
+fn metadata_type(value: &Value) -> Option<&str> {
+    let name = ["item_type", "type", "类型"].iter().find_map(|key| text(&value[*key]))?;
+    Some(match name {
+        "期刊论文" => "journalArticle",
+        "预印本" => "preprint",
+        other => other,
+    })
+}
+
+pub(crate) fn add_vault_reference_matches(
+    vault: &Path, report: &mut Value, publication_role: Option<&str>,
+) -> Result<()> {
+    let root = files::canonical(vault)?;
+    ensure!(root.join(".obsidian").is_dir(), "Confirm an actual Obsidian vault root");
+
+    let edition_roots = if let Some(role @ ("source_note" | "translated_note")) = publication_role {
+        let peer = if role == "source_note" { "translated_note" } else { "source_note" };
+        Some((
+            portable(&crate::user_profile::edition_root(&root, role)?)?,
+            portable(&crate::user_profile::edition_root(&root, peer)?)?,
+        ))
+    } else {
+        None
+    };
+    let mut paths = vec![root.clone()];
+    let mut issues = Vec::new();
+    let mut excluded = Vec::new();
+    let mut by_uri = BTreeMap::<String, Vec<(PathBuf, Value)>>::new();
+    let mut by_own_doi = BTreeMap::<String, Vec<(PathBuf, Value)>>::new();
+    let mut by_metadata = BTreeMap::<_, Vec<(PathBuf, Value)>>::new();
+    let mut count = 0usize;
+    let mut visited = 0usize;
+    while let Some(dir) = paths.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                issues.push(json!({"path":path_text(&dir)?, "reason":error.to_string()}));
+                continue;
+            }
+        };
+        for entry in entries {
+            visited += 1;
+            ensure!(visited <= MAX_NOTES * 10, "Vault traversal exceeds budget");
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    issues.push(json!({"path":path_text(&dir)?, "reason":error.to_string()}));
+                    continue;
+                }
+            };
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(name.as_str(), ".obsidian" | ".git" | ".trash" | ".z2o-backups" | ".z2o_work") {
+                excluded.push(rel(&root, &p)?);
+                continue;
+            }
+            if let Err(error) = no_link(&p) {
+                issues.push(json!({"path":rel(&root,&p)?, "reason":error.to_string()}));
+                continue;
+            }
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    issues.push(json!({"path":rel(&root,&p)?, "reason":error.to_string()}));
+                    continue;
+                }
+            };
+            if kind.is_dir() {
+                paths.push(p);
+            } else if kind.is_file() && p.extension().and_then(|s|s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("md")) {
+                count += 1;
+                ensure!(count <= MAX_NOTES, "Vault note count exceeds budget");
+                match inspect_note(&p, &root) {
+                    Ok(note) => {
+                        for identity in note["identity_candidates"].as_array().into_iter().flatten() {
+                            if let Some(uri) = text(&identity["uri"]) {
+                                by_uri.entry(uri.to_owned()).or_default().push((p.clone(), note["file"].clone()));
+                            }
+                        }
+                        let mut declared = ["DOI", "doi"].into_iter()
+                            .filter_map(|key| text(&note["metadata"][key]))
+                            .map(doi).filter(|id| id.starts_with("10.") && id.contains('/'))
+                            .collect::<BTreeSet<_>>();
+                        if declared.len() == 1 {
+                            by_own_doi.entry(declared.pop_first().unwrap()).or_default()
+                                .push((p, note["file"].clone()));
+                        } else if note["identity_candidates"].as_array().is_some_and(Vec::is_empty)
+                            && ["DOI", "doi", "arxiv", "arxiv_id"].iter().all(|key| note["metadata"][*key].is_null())
+                        {
+                            if let Some(key) = metadata_key(&note["metadata"]) {
+                                by_metadata.entry(key).or_default().push((p, note["file"].clone()));
+                            }
+                        }
+                    }
+                    Err(error) => issues.push(json!({"path":rel(&root,&p)?, "reason":error.to_string()})),
+                }
+            }
+        }
+    }
+
+    let complete = issues.is_empty();
+    let decisions = report["references"].as_array_mut().context("Expected reference decisions")?;
+    for decision in decisions {
+        let candidates = decision["candidates"].as_array().context("Expected match candidates")?;
+        let mut matches = BTreeMap::new();
+        for candidate in candidates {
+            if let Some(notes) = text(&candidate["uri"]).and_then(|uri| by_uri.get(uri)) {
+                for (path, binding) in notes {
+                    matches.insert(rel(&root, path)?, (path, binding));
+                }
+            }
+        }
+        let own_doi = text(&decision["reference"]["doi"]).map(doi);
+        if let Some(notes) = own_doi.as_ref().and_then(|id| by_own_doi.get(id)) {
+            for (path, binding) in notes {
+                matches.insert(rel(&root, path)?, (path, binding));
+            }
+        }
+        let metadata = if own_doi.is_none() && citation_arxiv(&decision["reference"]).is_none() {
+            metadata_key(&decision["reference"])
+        } else {
+            None
+        };
+        if let Some(notes) = metadata.as_ref().and_then(|key| by_metadata.get(key)) {
+            for (path, binding) in notes {
+                matches.insert(rel(&root, path)?, (path, binding));
+            }
+        }
+        let matched_notes = matches.keys().cloned().collect::<Vec<_>>();
+        let mut status = if complete { "no_identified_note" } else { "incomplete" };
+        if !matches.is_empty() {
+            status = "needs_review";
+            let mut selected = (matches.len() == 1).then(|| matches.first_key_value()).flatten();
+            if let (Some((preferred, peer)), Some(uri)) = (&edition_roots, text(&decision["uri"])) {
+                if complete && matches.len() == 2 {
+                    let mut preferred_note = None;
+                    let mut peer_count = 0;
+                    for row @ (relative, (path, binding)) in &matches {
+                        let current = inspect_note(path, &root)?;
+                        if &current["file"] != *binding
+                            || !current["identity_candidates"].as_array().is_some_and(|ids| {
+                                ids.len() == 1 && ids[0]["uri"] == uri
+                            })
+                        {
+                            continue;
+                        }
+                        if current["metadata"].get("doi").or_else(|| current["metadata"].get("DOI"))
+                            .and_then(text).map(doi).zip(own_doi.as_ref())
+                            .is_some_and(|(target, expected)| &target != expected)
+                        {
+                            continue;
+                        }
+                        let relative = portable(relative)?;
+                        if relative.starts_with(preferred) {
+                            preferred_note = Some(row);
+                        } else if relative.starts_with(peer) {
+                            peer_count += 1;
+                        }
+                    }
+                    if peer_count == 1 {
+                        selected = preferred_note;
+                    }
+                }
+            }
+            if let Some((relative, (path, binding))) = selected.filter(|_| complete) {
+                let current = inspect_note(path, &root)?;
+                let declared_dois = ["DOI", "doi"].into_iter()
+                    .filter_map(|key| text(&current["metadata"][key])).map(doi).collect::<BTreeSet<_>>();
+                let ids = current["identity_candidates"].as_array().context("Expected note identities")?;
+                let strong_uri = text(&decision["uri"]).zip(ids.first().and_then(|id| text(&id["uri"])))
+                    .is_some_and(|(source, target)| ids.len() == 1 && source == target);
+                let strong_doi = own_doi.as_ref().is_some_and(|expected| {
+                    declared_dois.len() == 1 && declared_dois.contains(expected)
+                        && (ids.is_empty() || strong_uri)
+                });
+                let doi_conflict = own_doi.as_ref().is_some_and(|expected| {
+                    !declared_dois.is_empty() && (declared_dois.len() != 1 || !declared_dois.contains(expected))
+                });
+                let strong_metadata = metadata.as_ref().is_some_and(|key| {
+                    ids.is_empty() && declared_dois.is_empty()
+                        && metadata_key(&current["metadata"]).as_ref() == Some(key)
+                        && metadata_type(&decision["reference"]).is_none_or(|expected| {
+                            metadata_type(&current["metadata"]) == Some(expected)
+                        })
+                });
+                if &current["file"] == *binding && !doi_conflict
+                    && (strong_uri || strong_doi || strong_metadata)
+                {
+                    decision["vault_relative"] = json!(relative);
+                    status = "matched";
+                }
+            }
+        }
+        decision["vault_status"] = json!(status);
+        decision["vault_candidates"] = json!(matched_notes);
+    }
+    excluded.sort();
+    report["vault_scan"] = json!({"root":path_text(&root)?, "markdown_count":count,
+        "scan_complete":complete,"excluded":excluded, "issues":issues,
+        "identity_basis":["standalone_zotero_footer","frontmatter_doi","exact_frontmatter_metadata"]});
+    Ok(())
+}
+
+/// Apply matched destinations to explicitly bound single-line reference entries.
 pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> {
     let inventory = crate::inventory::inspect(markdown)?;
     ensure!(inventory.counts.get("bibliography").copied().unwrap_or_default() == inventory.bibliography_anchors.len(),
@@ -521,6 +742,21 @@ pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> 
                 }
             }
             None => source.to_owned(),
+        };
+        let replacement = if let Some(relative) = text(&decision["vault_relative"]) {
+            portable(relative)?;
+            ensure!(!relative.contains(['[', ']', '|', '#', '^', '\r', '\n']), "Ambiguous vault link target");
+            let link = format!("[[{relative}|Obsidian]]");
+            if replacement.contains(&link) {
+                replacement
+            } else {
+                let trimmed = replacement.trim_end_matches([' ', '\t']);
+                let anchor_start = trimmed.len() - anchor.len() - 1;
+                let prefix = trimmed[..anchor_start].trim_end_matches([' ', '\t']);
+                format!("{prefix} {link}{}", &replacement[prefix.len()..])
+            }
+        } else {
+            replacement
         };
         ensure!(line == source || line == replacement, "Source reference line no longer matches");
         ensure!(entries.insert(number, replacement).is_none(), "Duplicate reference anchor binding");
@@ -720,6 +956,32 @@ mod full_catalog_tests {
     use super::*;
 
     #[test]
+    fn metadata_without_type_matches_localized_note_identity() {
+        let reference = json!({"title":"Wave dynamics", "authors":["Dana Example"], "year":2024});
+        let note = json!({"题名":"Wave dynamics", "作者":["Dana Example"], "年份":2024, "类型":"期刊论文"});
+        assert_eq!(metadata_key(&reference), metadata_key(&note));
+        assert_eq!(metadata_type(&reference), None);
+        assert_eq!(metadata_type(&note), Some("journalArticle"));
+    }
+
+    #[test]
+    fn multiple_confirmed_footers_remain_review_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".obsidian")).unwrap();
+        fs::write(root.path().join("Ambiguous.md"), concat!(
+            "# Paper\n\n## [Zotero Item](zotero://select/library/items/ABC12345)\n\n",
+            "## [Zotero Item](zotero://select/library/items/DEF67890)\n",
+        )).unwrap();
+        let uri = "zotero://select/library/items/ABC12345";
+        let mut report = json!({"references":[{"reference":{},"uri":uri,"candidates":[{"uri":uri}]}]});
+        add_vault_reference_matches(root.path(), &mut report, None).unwrap();
+        let decision = &report["references"][0];
+        assert_eq!(decision["vault_status"], "needs_review");
+        assert_eq!(decision["vault_candidates"], json!(["Ambiguous.md"]));
+        assert!(decision["vault_relative"].is_null());
+    }
+
+    #[test]
     fn strong_identifiers_do_not_override_conflicts() {
         let item = json!({"key":"ABC12345","library":{"type":"user","id":9},"data":{
             "key":"ABC12345","itemType":"journalArticle","title":"Research article with a descriptive title",
@@ -736,13 +998,17 @@ mod full_catalog_tests {
             {"arxiv":"2401.00001v2","item_type":"preprint"},
             {"arxiv_id":"2401.00001v1","item_type":"preprint"},
             {"title":"Research article with a descriptive title.","authors":["Dana Example"],"year":2025},
-            {"title":"Unrelated work"}
+            {"title":"Unrelated work"},
+            {"doi":"10.1000/a","year":2024},
+            {"doi":"10.1000/a","year":2023},
+            {"doi":"10.1000/a","year":2024,"item_type":"preprint"}
         ]);
         let mut catalog = json!({"items":[item, preprint]});
         let report = match_zotero_catalogs(std::slice::from_ref(&catalog), &entries).unwrap();
         let statuses: Vec<_> = report["references"].as_array().unwrap().iter()
             .map(|decision| decision["status"].as_str().unwrap()).collect();
-        assert_eq!(statuses, ["matched","needs_review","needs_review","matched","needs_review","needs_review","unmatched"]);
+        assert_eq!(statuses, ["matched","needs_review","needs_review","matched","needs_review","needs_review","unmatched",
+            "matched","needs_review","needs_review"]);
         assert_eq!(report["references"][3]["candidates"].as_array().unwrap().len(), 1);
         catalog["items"][1]["data"]["DOI"] = json!("10.1000/formal");
         entries[0]["year"] = json!(2020);

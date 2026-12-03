@@ -190,9 +190,14 @@ try {
         'link-bibliography' {
             $references = [string](Get-Field $input 'references_path')
             $candidate = [string](Get-Field $input 'candidate_path')
-            if (-not $references -or -not $candidate) { throw 'link-bibliography requires references_path and candidate_path' }
+            $vault = [string](Get-Field $input 'vault_root')
+            if (-not $references -or -not $candidate -or -not $vault) {
+                throw 'link-bibliography requires references_path, candidate_path and the selected vault_root'
+            }
             New-Request 'links' 'vault_library.match_zotero_catalogs' @($references) @{
                 candidate_path = $candidate
+                vault_root = $vault
+                publication_role = (Get-Field $input 'publication_role')
                 cache_directory = (Join-Path $project '.z2o_work/cache/zotero')
                 linked_output_path = (Join-Path $runRoot 'linked.md')
                 output_path = (Join-Path $runRoot 'bibliography-zotero-matches.json')

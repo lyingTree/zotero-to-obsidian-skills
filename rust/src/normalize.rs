@@ -129,7 +129,11 @@ fn visible_right_char(text:&str,spans:&[Span],links:&HashMap<usize,syntax::Link>
 }
 
 #[derive(Clone,Copy,Debug,Default)]
-pub struct Options{pub strip_display_trailing_punctuation:bool,pub normalize_line_endings:bool,pub preserve_source_language:bool}
+pub struct Options{pub strip_display_trailing_punctuation:bool,pub normalize_line_endings:bool,pub preserve_source_language:bool,pub translated_footer:bool}
+pub(crate) fn zotero_footer_label(translated: bool) -> &'static str {
+    if translated { "Zotero\u{539f}\u{6761}\u{76ee}" } else { "Zotero Item" }
+}
+
 #[derive(Clone,Debug)]
 struct Span{a:usize,b:usize,kind:&'static str}
 #[derive(Clone,Debug)]
@@ -733,13 +737,16 @@ impl<'a> Pass<'a>{
         }
         let author=rx!(r"(?i)^(?:\*\*)?(?:作者|Authors?)\s*[:：]|\(mailto:|\$\{\}\^");
         let title=rx!(r"^(?:\*\*)?(?:中译名|中文译名|中文题名|译名|中文标题|译题)\s*[:：]");
-        if self.options.preserve_source_language {
+        if self.options.preserve_source_language || self.options.translated_footer {
             if let Some(&last) = occupied.last().filter(|i| !protected.contains(i)) {
                 let row = self.rows[last];
-                if let Some(label) = rx!(r"^ {0,3}##[ \t]+\[(Zotero ?原条目)\]\(zotero://select/[^\s)]+\)\s*$")
+                if let Some(label) = rx!(r"^ {0,3}##[ \t]+\[(Zotero ?原条目|Zotero Item)\]\(zotero://select/[^\s)]+\)\s*$")
                     .captures(syntax::body(text, row)).and_then(|m| m.get(1))
                 {
-                    self.edit(row.start + label.start(), row.start + label.end(), "zotero_footer_label", "Zotero Item");
+                    let expected = zotero_footer_label(self.options.translated_footer);
+                    if label.as_str() != expected {
+                        self.edit(row.start + label.start(), row.start + label.end(), "zotero_footer_label", expected);
+                    }
                 }
             }
         }

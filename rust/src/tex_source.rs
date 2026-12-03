@@ -470,14 +470,17 @@ fn unfold_prose(text: &str) -> String {
     for line in text.lines() {
         if !output.is_empty() {
             if previous.trim().is_empty() || line.trim().is_empty()
-                || previous.ends_with("  ") || previous.ends_with("\\\\")
+                || previous.trim_end().ends_with("\\\\")
                 || block_command.is_match(line.trim_start())
-                || block_command.is_match(previous.trim_start())
+                || (block_command.is_match(previous.trim_start())
+                    && !previous.trim_start().strip_prefix("\\item")
+                        .is_some_and(|tail| tail.starts_with(char::is_whitespace) || tail.starts_with('[')))
                 || line.trim_start().starts_with('%')
                 || strip_comment(previous) != previous
             {
                 output.push('\n');
             } else {
+                output.truncate(output.trim_end_matches([' ', '\t']).len());
                 output.push(' ');
             }
         }
@@ -486,6 +489,16 @@ fn unfold_prose(text: &str) -> String {
     }
     output
 }
+#[cfg(test)]
+#[test]
+fn unfolds_item_text_without_merging_the_next_item() {
+    let source = "\\item First item  \n  continues here.\n\\item Second item\\\\  \n  stays on another line.";
+    assert_eq!(
+        unfold_prose(source),
+        "\\item First item continues here.\n\\item Second item\\\\  \nstays on another line."
+    );
+}
+
 fn render_clean_markdown(parsed:&Value)->String{
     let mut out=String::from("<!-- Derived from TeX source for reading/translation aid. Verify visible page order, headers & figures against PDF renders. -->\n\n");
     let mut refs_header=false;

@@ -277,6 +277,23 @@ jobs:
           (out_dir / "package.sha256").write_text(pkg_sha + "\n", encoding="utf-8")
           print(f"Staged OCR bundle for {target}: sha256={pkg_sha}, profiles={list(profiles_manifest.keys())}")
           PY
+      - name: Set up native PDF build tools
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-glib2
+      - name: Stage native PDF engines beside the release executable
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash native-pdf/stage-windows.sh "target/${{ matrix.target }}/release/pdf-native"
       - name: Package skill bundle, verify installation, and stage release archives
         shell: bash
         run: |
@@ -316,6 +333,10 @@ jobs:
           z2o_engine_version="$(tr -d '[:space:]' < ../VERSION)"
           installed_exe="$z2o_home/.z2o/runtime/${z2o_engine_version}/${{ matrix.target }}/z2o${suffix}"
           [[ -f "$installed_exe" ]] || { echo "runtime not published at $installed_exe" >&2; exit 1; }
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            PATH="" "$installed_exe" describe > "$RUNNER_TEMP/z2o-native-pdf.json"
+            python -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert d["native_pdf"]["status"] == "available", d["native_pdf"]' "$RUNNER_TEMP/z2o-native-pdf.json"
+          fi
           if [[ -f "$ocr_bundle/package.json" ]]; then
             "$installed_exe" describe | grep -q '"source":"exe_adjacent"'
           fi
@@ -328,6 +349,11 @@ jobs:
             --test installed_workflow installed_mixed_source_workflow_without_path -- --ignored --exact
 
           cp "$exe" "$dist/z2o-${{ matrix.target }}${suffix}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            runtime_dir="$(dirname "$installed_exe")"
+            [[ -f "$runtime_dir/pdf-native/z2o_pdf_native.dll" ]]
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '$installed_exe', '$runtime_dir/pdf-native' -DestinationPath '$dist/z2o-runtime-${{ matrix.target }}.zip' -Force"
+          fi
           (
             cd "$bundle"
             tar -czf "../z2o-skills-${{ matrix.target }}.tar.gz" package.json skills
@@ -386,6 +412,7 @@ jobs:
           target=x86_64-pc-windows-msvc
           expected=(
             "z2o-${target}.exe"
+            "z2o-runtime-${target}.zip"
             "z2o-ocr-${target}.zip"
             "z2o-skills-${target}.tar.gz"
             "z2o-skills-${target}.zip"

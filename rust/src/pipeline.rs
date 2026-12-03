@@ -484,11 +484,25 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
         }
     }
     let norm_opts=normalize::Options{strip_display_trailing_punctuation:options.strip_display_trailing_punctuation,
-        normalize_line_endings:options.force_lf,preserve_source_language:options.preserve_source_language};
+        normalize_line_endings:options.force_lf,preserve_source_language:options.preserve_source_language,
+        translated_footer:options.source_publication.is_some()};
+    let translation_source = options.source_publication
+        .map(crate::vault_publish::bound_translation_source).transpose()?;
+    let raw_with_math = if let Some(draft) = raw.as_deref()
+        .filter(|draft| crate::translation_math::uses_placeholders(draft))
+    {
+        ensure!(source.is_some(), "Protected math placeholders require a Markdown candidate");
+        let original = translation_source.as_deref().context("Protected formulas require a source publication")?;
+        let restored = crate::translation_math::protect(original)?.restore(draft)?;
+        publish_record(&directory, &mut receipts, "restored-math.md", restored.as_bytes())?;
+        Some(restored)
+    } else {
+        raw.clone()
+    };
     let conversion_started=std::time::Instant::now();
-    let (raw_for_norm,tables_converted)=match (&raw,options.convert_markdown_tables){
+    let (raw_for_norm,tables_converted)=match (&raw_with_math,options.convert_markdown_tables){
         (Some(s),true)=>{let (converted,count)=yaml_emit::convert_markdown_tables(s)?;(Some(converted),count)},
-        _=> (raw.clone(),0),
+        _=> (raw_with_math,0),
     };
     let normalization_started=std::time::Instant::now();
     let mut normalization_detail=Map::new();
@@ -497,6 +511,9 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
         normalization_detail.insert("normalize_with_proof".into(),json!(normalization_started.elapsed().as_millis()));
         let replay_started=std::time::Instant::now();
         let t=n["text"].as_str().context("normalized text")?;
+        if let Some(original) = translation_source.as_deref() {
+            crate::vault_publish::verify_translation_math(original, t)?;
+        }
         ensure!(fixed_point&&replay(s,&n["changes"])?==t,
             "Normalization failed replay or idempotence verification");
         normalization_detail.insert("replay".into(),json!(replay_started.elapsed().as_millis()));
