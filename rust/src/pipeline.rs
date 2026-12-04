@@ -489,7 +489,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     }
     let norm_opts=normalize::Options{strip_display_trailing_punctuation:options.strip_display_trailing_punctuation,
         normalize_line_endings:options.force_lf,preserve_source_language:options.preserve_source_language,
-        translated_footer:options.source_publication.is_some()};
+        translated_footer:options.source_publication.is_some(),preserve_math:options.source_publication.is_some()};
     let translation_source = options.source_publication
         .map(crate::vault_publish::bound_translation_source).transpose()?;
     let raw_with_math = if let Some(draft) = raw.as_deref()
@@ -625,6 +625,25 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    #[test]
+    fn bound_translation_preserves_prose_quantities_and_rejects_changed_math() {
+        let original = "# Paper\n\n## Abstract\n\nThe distance is 10 000 km with $x^2$.\n";
+        let draft = "# Paper\n\n## 摘要\n\n在 10 000 km 处使用$x^2$。\n";
+        let (normalized, fixed_point) = normalize::normalize_with_replay_proof(draft,
+            normalize::Options { preserve_math: true, translated_footer: true, ..Default::default() }).unwrap();
+        let result = normalized["text"].as_str().unwrap();
+        assert!(fixed_point && result.contains("10 000 km"));
+        assert_eq!(replay(draft, &normalized["changes"]).unwrap(), result);
+        crate::vault_publish::verify_translation_math(original, result).unwrap();
+        for altered in [result.replace("10 000 km", "$10\\,000\\,\\mathrm{km}$"),
+            result.replace("$x^2$", "$x^3$")] {
+            let error = crate::vault_publish::verify_translation_math(original, &altered).unwrap_err().to_string();
+            let line = altered.lines().position(|line| line.contains("使用")).unwrap() + 1;
+            assert!(error.contains("logical block 3") && error.contains("source line 5")
+                && error.contains(&format!("translation line {line}")), "{error}");
+        }
+    }
 
     #[test]
     fn compact_prompts_cover_distinct_codes_and_quote_final_candidate() {

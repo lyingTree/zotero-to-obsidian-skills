@@ -100,7 +100,7 @@ pub fn literal(s:&str)->String{
 fn percent(s:&str,allow:impl Fn(u8)->bool)->String{
     let mut out=String::new();for b in s.bytes(){if allow(b){out.push(b as char);}else{out.push_str(&format!("%{b:02X}"));}}out
 }
-fn fragment(s:&str)->String{
+pub(crate) fn fragment(s:&str)->String{
     let mut out=String::new();for c in s.chars(){if "%<>#\\&".contains(c){out.push_str(&format!("%{:02X}",c as u32));}else{out.push(c);}}out
 }
 fn marker(s:&str)->bool{!s.is_empty()&&s.bytes().all(|b|b.is_ascii_alphanumeric())}
@@ -218,7 +218,7 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
     for id in &expected{check(values.contains_key(*id),&format!("/content/{id}"),"missing unit")?;}
     for id in values.keys(){check(expected.contains(id.as_str()),&format!("/content/{id}"),"unexpected unit")?;}
     let mut targets=TextMap::new();let mut headings=TextMap::new();let mut numbers=HashMap::new();
-    let mut counts:HashMap<&str,usize>=HashMap::new();let mut levels:Vec<usize>=vec![];let mut occupied=HashSet::new();
+    let mut counts:HashMap<&str,usize>=HashMap::new();let mut sections = crate::normalize::SectionHeadings::default();let mut occupied=HashSet::new();
     let multi_si=units.iter().filter_map(|u|u["scope"].as_str().filter(|s|*s!="main")).collect::<HashSet<_>>().len()>1;
     for(i,u)in units.iter().enumerate(){
         let uid=u["unit_id"].as_str().unwrap();let k=u["kind"].as_str().unwrap();let scope=u["scope"].as_str().unwrap();
@@ -232,24 +232,20 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
             }else if k!="figure"||value!=""{line(value,&format!("{cp}/{key}"))?;}
         }
         if k=="heading"{
-            let level=u["level"].as_u64().filter(|n|(2..=6).contains(n)).ok_or_else(||bad(&p,"heading requires level 2–6 and boolean numbered"))? as usize;
-            let numbered=u.get("numbered").map(|v|v.as_bool().ok_or_else(||bad(&p,"heading requires level 2–6 and boolean numbered"))).transpose()?.unwrap_or(true);
-            let num_prefix=if numbered{
-                let depth=level-1;check(depth<=levels.len()+1,&format!("{p}/level"),"numbered heading skips a parent")?;
-                levels.resize(depth,0);levels[depth-1]+=1;
-                Some(levels.iter().map(usize::to_string).collect::<Vec<_>>().join("."))
-            }else{None};
+            let level=u["level"].as_u64().filter(|n|(2..=6).contains(n)).ok_or_else(||bad(&p,"heading requires level 2–6"))? as usize;
+            check(level <= sections.next_max_level(), &format!("{p}/level"), "heading skips a parent")?;
+            // Legacy plans may still carry a boolean numbered field.
+            check(u.get("numbered").is_none_or(Value::is_boolean), &p, "heading numbered must be boolean")?;
             let raw=v["text"].as_str().unwrap();
-            let(rendered_body,frag_source)=if u.get("literals").is_some(){
-                let expanded=inline(u,raw,&format!("{cp}/text"),&TextMap::new(),&HashMap::new(),&HashSet::new())?;
-                let combined=if let Some(num)=num_prefix{format!("{num} {expanded}")}else{expanded};
-                (combined.clone(),combined)
-            }else{
-                let name=if let Some(num)=num_prefix{format!("{num} {raw}")}else{raw.to_owned()};
-                (literal(&name),name)
+            let expanded = if u.get("literals").is_some(){
+                inline(u,raw,&format!("{cp}/text"),&TextMap::new(),&HashMap::new(),&HashSet::new())?
+            } else {
+                raw.to_owned()
             };
+            let (level, title) = sections.new_heading(level, &expanded);
+            let rendered_body = if u.get("literals").is_some(){title.clone()}else{literal(&title)};
             headings.insert(uid.to_owned(),format!("{} {rendered_body}","#".repeat(level)));
-            targets.insert(uid.to_owned(),fragment(&frag_source));continue;
+            targets.insert(uid.to_owned(),fragment(&title));continue;
         }
         let mut anchor=u.get("anchor").cloned();
         if ref_kind(k){

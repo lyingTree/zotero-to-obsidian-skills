@@ -824,7 +824,11 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
                     }
                 }
             }
-            None => failures.push(json!({"engine":"native_pdf","error":"native library missing"})),
+            None => {
+                for engine in ["mupdf", "poppler"] {
+                    failures.push(json!({"engine":engine,"error":"native library missing","attempted":false}));
+                }
+            }
         }
         let (mut page_doc, selected_references) = crate::pdf_reconcile::select(candidates, json!(failures));
         in_references = selected_references;
@@ -1022,10 +1026,12 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
     let pdf_quality_json=pdf_quality_report.as_ref().map(|r|r.to_json()).unwrap_or(Value::Null);
     let clean_md=render_clean_layout_markdown(source_id,&analyzed);
     let clean_binding=write_atomic_new(&clean_file,clean_md.as_bytes())?;
+    let engine_comparison = crate::pdf_reconcile::summarize(&analyzed, &visual_required_items);
     let layout_doc=json!({
         "schema_version":1,"backend":"pdfcraft-layout-v1","source_file":source_binding,"source_id":source_id,
         "page_count":total_pages,"render_mode":render_pages,"dpi":dpi,
         "pdf_quality":pdf_quality_json,
+        "engine_comparison":engine_comparison,
         "visual_required_count":visual_required_items.len(),
         "visual_required_items":visual_required_items,
         "ocr_verify_sheet":verify_sheet,
@@ -1056,6 +1062,7 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
         "render_mode":render_pages,
         "dpi":dpi,
         "pdf_quality":layout_doc["pdf_quality"],
+        "engine_comparison":engine_comparison,
         "visual_required_count":visual_required_items.len(),
         "visual_required_items":visual_required_items,
         "ocr_verify_sheet":verify_sheet,
@@ -1133,6 +1140,9 @@ fn load_cached_layout(layout_dir:&Path,pdf_sha:&str)->Result<Option<Value>>{
         "render_mode":blocks["render_mode"],
         "dpi":blocks["dpi"],
         "pdf_quality":blocks.get("pdf_quality").cloned().unwrap_or(Value::Null),
+        "engine_comparison":crate::pdf_reconcile::summarize(
+            blocks["pages"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            blocks["visual_required_items"].as_array().map(Vec::as_slice).unwrap_or_default()),
         "visual_required_count":blocks.get("visual_required_count").cloned().unwrap_or(json!(0)),
         "visual_required_items":blocks.get("visual_required_items").cloned().unwrap_or(json!([])),
         "ocr_verify_sheet":blocks.get("ocr_verify_sheet").cloned().unwrap_or(Value::Null),
@@ -1421,6 +1431,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         "tex_status":tex_summary["status"],"tex_reason":tex_summary["reason"],"tex_clean_markdown":tex_summary["clean_markdown"],
         "tex_structure":tex_summary.get("tex_structure").or_else(||tex_summary.get("structure_json")),
         "pdf_clean_markdown":pdf_summary["clean_markdown"],"visual_review_regions":pdf_summary["visual_review_regions"],
+        "engine_comparison":pdf_summary["engine_comparison"],
         "supplementary_sources":report["supplementary_sources"],
         "ocr_verify_sheet":pdf_summary["ocr_verify_sheet"]["contact_sheet"]["asset"],"matched_glossary":matched_glossary,
         "crop_count":crop_regions.len(),"crop_batches":batches,"crop_contact_sheet_destination":report["crop_contact_sheet_destination"],

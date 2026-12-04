@@ -11,6 +11,7 @@ pub struct Inventory{
     pub bibliography_anchors:BTreeMap<String,usize>,
     pub anchors:BTreeMap<String,usize>,pub counts:BTreeMap<String,usize>,pub dimensions:BTreeMap<String,Value>,
     pub resources:Vec<(String,usize,&'static str)>,pub targets:Vec<(&'static str,String,usize)>,
+    pub unparsed_embeds:Vec<(usize,usize)>,
     pub headings:HashMap<String,usize>,pub events:BTreeMap<usize,Vec<(&'static str,usize)>>,
     pub grid_findings:Vec<grid::GridFinding>,
     pub rich_tables:Vec<(usize,Value)>,
@@ -30,8 +31,9 @@ impl Inventory{
             visible.as_bytes().get(masked_at) == line.as_bytes().get(at)
                 && !syntax::escaped(&line, at)
         };
+        let mut resources = Vec::new();
         for link in syntax::scan_links(&line).into_iter().filter(|l|active(l.start)){
-            if link.image{self.resources.push((link.href.clone(),number,"markdown"));}
+            if link.image{resources.push((link.start,link.href.clone(),"markdown"));}
             let decoded=percent_encoding::percent_decode_str(&link.href).decode_utf8_lossy();
             if let Some(target)=decoded.strip_prefix("#^").filter(|s|rx!(r"^[A-Za-z0-9-]+$").is_match(s)){
                 self.targets.push(("block",target.into(),number));
@@ -41,10 +43,19 @@ impl Inventory{
             }
         }
         for cap in rx!(r"!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
-            if active(cap.get(0).unwrap().start()){
-                self.resources.push((cap[1].into(),number,"wiki"));
+            let start = cap.get(0).unwrap().start();
+            if active(start){
+                resources.push((start,cap[1].into(),"wiki"));
             }
         }
+        resources.sort_unstable_by_key(|(start, _, _)| *start);
+        for candidate in rx!(r"(?i)!\[|<(?:img|picture|video|audio|iframe|object|embed)\b").find_iter(&line) {
+            let start = candidate.start();
+            if active(start) && resources.binary_search_by_key(&start, |(at, _, _)| *at).is_err() {
+                self.unparsed_embeds.push((number,line_offsets.index(start)+1));
+            }
+        }
+        self.resources.extend(resources.into_iter().map(|(_, href, syntax)| (href, number, syntax)));
         for cap in rx!(r"\[\[#\^([A-Za-z0-9-]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
             if active(cap.get(0).unwrap().start()){self.targets.push(("block",cap[1].into(),number));}
         }
@@ -146,7 +157,7 @@ pub fn inspect(text:&str)->Result<Inventory>{
             let title=rx!(r"\\([^\w\s])").replace_all(title,|c:&regex::Captures|c[1].to_owned()).into_owned();
             *inv.headings.entry(title.clone()).or_default()+=1;
             if bibliography.is_some_and(|b|level<=b){bibliography=None;}
-            if rx!(r"(?i)^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|References|Bibliography)(?:[ \t]*[：:])?$").is_match(title.as_str()){bibliography=Some(level);}
+            if validate::bibliography_heading(&title){bibliography=Some(level);}
         }else if rx!(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$").is_match(&line){bibliography=None;}
         else if bibliography.is_some()&&validate::entry(&line).is_some(){
             inv.count("bibliography");

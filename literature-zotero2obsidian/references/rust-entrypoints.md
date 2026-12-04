@@ -45,7 +45,7 @@ Windows 启动器支持 `$requestJson | & $bootstrap -SkillFile $skill -Run @('i
 
 原文 `finish` 使用 `publication_role=source_note`，传入对源核实的 `source_title` 并回读保存 `summary.source_publication`。译前向 `start-translation` 传 `vault_root`、`source_publication`，按返回的 `translation_input` 哈希读取快照。译文 `finish` 传 `publication_role=translated_note` 及同一凭证。更新已发布版本时，同时传该版 `previous_publication`（前次的 `publication_receipt`）与前次回执的 `expected_existing_sha256`。
 
-单篇新任务固定使用 `scripts/run-paper-stage.ps1`，不再手工拼请求。脚本每次调用生成独占 `work/stage-runs/<run-id>-<stage>/request-*.json` 与 `result-*.json`，失败即停并打印 stderr 尾部；它校验 `-Runtime --version`，且只接受本次 prepare 的 `result.json` 作为后续 `prepare_result`。正常路径无需 `describe`/`list`/`help`。
+单篇新任务使用 `scripts/run-paper-stage.ps1`。首轮 preflight 确认 Zotero 条目后，在项目根的 `.z2o_work` 下创建 `<UTC 时间戳及随机后缀>-<年份>-<第一作者>`。年份或作者缺失时使用 `无年份` 或 `未知作者`。条目待确认时返回空 `work_dir` 和检索结果，确定条目后再传 `item_key`。已有工作目录通过 `-WorkDir` 复用。脚本校验 `-Runtime --version`，在工作目录的 `work/stage-runs` 为每次调用保存独立请求和结果，失败时返回诊断。
 
 ```powershell
 $skill = '<已安装主技能绝对目录>'
@@ -62,13 +62,13 @@ $work = $preflight.work_dir
 | Stage | 必需字段 | 说明 |
 |---|---|---|
 | finish | 合并下方 check、publish 输入，省略 acceptance_receipt | 自动传递本次规范化文件和回执；保留检查、发布两份结果 |
-| preflight | 无（可带 `query`/`item_key`） | 首次返回独立 `work_dir`；重跑传原 `-WorkDir`。检查模板、附件目录和 `supplementary_candidates` |
-| prepare | `pdf_path` 和/或 `tex_target` | 返回 `crop_batches`、`tex_structure`、`supplementary_sources` 和 `receipt` |
+| preflight | 无（可带 `query`/`item_key`） | 确认条目后返回 `work_dir`；重跑传原 `-WorkDir`。检查模板、附件目录和 `supplementary_candidates` |
+| prepare | `pdf_path` 和/或 `tex_target` | 返回 `crop_batches`、`tex_structure`、`supplementary_sources` 和 `receipt`。PDF 另返回 `engine_comparison` 和 `visual_review_regions` |
 | crop | `pdf_path`、`prepare_result` | 先在渲染前验证 prepare 证据回执自身 SHA-256，并按回执 `pdf_layout.source_file.sha256` 核对输入 PDF；再把全部批次文件中的区域逐项对回执 `crop_regions`，最后核对批次声明 SHA-256。任一不一致即停。多批各生成独立拼图 |
 | check | `candidate_path`、`prepare_result` | 本次 prepare 有 `tex_structure` 时核对 `path`/`sha256` 并构造 `contract.schema_version=1`；`tex_status` 表示有 TeX 但缺少绑定则停止，不降级为 PDF-only；固定 `compact`、`preflight_resources`、`resource_root`、`write_normalized_to`、`force_lf`、`convert_markdown_tables`、`strip_display_trailing_punctuation` |
 | publish | `vault_root`、`candidate_path`、`literature_relative`、`assets_relative`、`note_relative` | 需显式 `-Authorized`；可选 `acceptance_receipt`、`backup_root`、`asset_source_dir`、`report_output`、`expected_existing_sha256` |
 
-`prepare_result` 取 prepare 输出 JSON 顶层的 `result`（驱动会自动解包）；不可复用上一次调用的结果。check 返回的 `summary.failed_checks` 为本次待修项，`summary.candidate` 是实际规范化候选，`summary.receipt` 是完整结果回执。
+`prepare_result` 传本篇 prepare 的 `results` 所列文件，驱动自动解包。check 的 `summary.failed_checks` 给出机械检查代码和位置，`unresolved_items` 指向规范化阶段，`issues` 列出资源问题。候选路径和完整回执见 `summary.candidate` 与 `summary.receipt`。finish 的 `CHECK_BLOCKED`、`PUBLISH_BLOCKED` 在 `detail` 保留对应阶段结果。按诊断修复后再重跑。
 
 publish 要点：候选必须仍是 check 验收时的字节（check 后不得再改）；`acceptance_receipt` 取该次 check 的 `summary.receipt`，驱动会在发布前核对回执中的候选 SHA，不一致直接停止。嵌入链接按库根相对书写（如 `![[文献/attachments/fig1.png]]`），并在 `resource_root` 下放置同相对路径的镜像文件；只写文件名会被拒绝。目标笔记已存在时传 `expected_existing_sha256`；`backup_root` 默认在工作目录 `work/backups`（库外），相对路径统一用 `/`。驱动默认 `disambiguate_conflicts: false`，同名异内容资产会以 `ASSET_CONFLICT` 拒绝且不改候选；只有显式传 `true` 才按 Rust 默认策略自动改名，此时须对改写后的候选重新 check。
 
@@ -131,4 +131,4 @@ Windows 的 `runtime-state-path.ps1` 分别验证两种超时行为。1 秒用�
 
 Windows 上，Vault 边界以已存在祖先的卷序列号和文件索引判定。未创建的尾部逐分量去除末尾 ASCII 空格和点，使用 Windows 序数忽略大小写比较（CompareStringOrdinal），保留多码点拼写差异。
 
-`z2o stage clean-pages <project> <run-id> <visual-review-regions.json>` 列出经哈希核对的页面预览。复核和发布完成后可加 `--apply` 清理；保留草稿、回执及回滚资料。
+`z2o stage clean-pages <project> <工作目录名> <visual-review-regions.json>` 列出经哈希核对的页面预览。使用 `work_dir` 的最后一级名称。复核和发布完成后可加 `--apply` 清理。草稿、回执及回滚资料可继续使用。

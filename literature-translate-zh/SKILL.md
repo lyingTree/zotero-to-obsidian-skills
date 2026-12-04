@@ -1,6 +1,6 @@
 ---
 name: literature-translate-zh
-version: v2.1.14
+version: v2.1.15
 description: 根据已核实的文献语言和项目术语表，将原文 Markdown 完整译成中文；中文文献复用原稿，混合文献按内容块分流。用于全文翻译或已有译文的指定部分修订。
 ---
 
@@ -30,6 +30,7 @@ TRN-A17 与 TRN-A25 优先使用 [确定性阶段辅助](../literature-zotero2ob
 1. 核实语种，按源块 ID 列出本次应译范围。
 2. 绑定实际术语表指纹。
 3. 按来源块逐段翻译。
+   保留源公式占位符及其逻辑块，普通量值（如 `10 000 km`）保持正文格式。公式校验失败时，按报告中的逻辑块和行号回查源块与译稿。
 4. 在清单与候选固定后生成默认待核的 `translation-review.json`。
 5. 用 `next_review_task()` 取得本轮实际待办。
 6. 按[逐段操作顺序](references/translation-review.md#逐段操作顺序)逐项回查当前完整来源段。

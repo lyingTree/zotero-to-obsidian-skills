@@ -272,6 +272,20 @@ fn renderer_blocks_invalid_contracts_without_partial_output(){
     }
 }
 #[test]
+fn renderer_preserves_numeric_title_in_heading_and_fragment() {
+    let (mut plan, mut content) = render_fixture();
+    plan["units"][2]["links"]["first"] = json!({"target":"section","label":"campaign"});
+    content["section"]["text"] = json!("2024 field campaign");
+    let report = z2o_native::render::render_note(&plan, &content);
+    let text = report["text"].as_str().unwrap();
+    assert!(text.contains("## 1 2024 field campaign\n"));
+    assert!(text.contains("[campaign](<#1 2024 field campaign>)"));
+    let normalized = z2o_native::normalize::normalize(text).unwrap();
+    let text = normalized["text"].as_str().unwrap();
+    assert!(text.contains("## 1 2024 field campaign\n"));
+    assert!(text.contains("[campaign](<#1 2024 field campaign>)"));
+}
+#[test]
 fn renderer_supports_inline_links_and_math_across_units(){
     let plan=json!({"schema_version":1,"properties":{"类型":"预印本","年份":2026},"units":[
         {"unit_id":"h","kind":"header","scope":"main","source":{"source_id":"main","locator":"p1"},
@@ -377,7 +391,7 @@ fn native_normalizer_crlf_and_exclusive_destination(){
     use z2o_native::normalize;
     let source=("# Original title\n\n中文标题\n作者：甲\n## 2 实验\n\n正文\n".to_owned()+
         "![源](path/abc123.png)\n\n**图1：** 描述\n\n^fig-1\n$$\nx=1\n$$\n\n^eq-1\n下一段").replace('\n',"\r\n");
-    let expected=("# Original title\n中文标题\n\n作者：甲\n\n## 2 实验\n正文\n\n".to_owned()+
+    let expected=("# Original title\n中文标题\n\n作者：甲\n\n## 1 实验\n正文\n\n".to_owned()+
         "![源](path/abc123.png)  \n**图1：** 描述\n^fig-1\n\n$$\nx=1\n$$\n^eq-1\n\n下一段").replace('\n',"\r\n");
     assert_eq!(normalize::normalize(&source).unwrap()["text"],expected);
     let directory=tempdir().unwrap();let input=directory.path().join("原稿.md");let output=directory.path().join("规范化.md");
@@ -410,7 +424,7 @@ fn validator_uses_actual_yaml_source_style_and_anchor_positions(){
 #[test]
 fn validator_protects_code_comments_and_tracks_bibliography(){
     use z2o_native::validate;
-    let text="[\u{7532}](#^ref-1)\n\n## 2 参考文献\n1. Author\n    journal. ^ref-1\n";
+    let text="[\u{7532}](#^ref-1)\n\n## 1 参考文献\n1. Author\n    journal. ^ref-1\n";
     assert!(validate::validate_note(text).is_empty());
     let text="\x60literal\n%%\nend\x60\n\n[x](#^absent)\n";
     let findings=validate::validate_note(text);

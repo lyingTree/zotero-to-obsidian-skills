@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.14
+version: v2.1.15
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -45,7 +45,9 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 4. 写完整原文候选。综合 preflight 的 `supplementary_candidates`、prepare 的 `supplementary_sources` 和出版者附件清单，核对主文附录、独立补材、补充视频及数据可用性声明。补材按[补充材料技能](../literature-supplement-materials/SKILL.md)整理，置于主文书目后，双稿共享实物并各自嵌入。资源统一使用库根相对链接，如 `![[文献/attachments/…]]`。按来源保留标题层级，小节块 ID 用 `^sec-4-1`，显示编号仍为 `4.1`。
 5. 对原文执行 `finish -Authorized`，传 `publication_role=source_note` 和原文目标。保存 `source_publication`。翻译时调用 `start-translation`，以 `protected_translation_input` 起稿，保留公式占位符和逻辑块。原式见 `translation_input`。执行 `finish` 时传 `publication_role=translated_note`、同一凭证及译文目标，由 Rust 还原公式。恢复只续缺失阶段。既有目标按此前回执的 SHA 校验，遇人工改动保留并告知用户。
 
-启动时传入调用项目根。preflight 创建本任务专属 `.z2o_work` 子目录，后续阶段及重跑预检都传同一个 `-WorkDir`。
+启动时传调用项目根。preflight 确认条目后创建 `.z2o_work/<时间戳>-<年份>-<第一作者>`。若 `work_dir` 为空，先按 `summary.search` 或 `item_inspection_error` 确定条目。取得工作目录后，全程复用同一 `-WorkDir`。
+
+`finish` 失败时按 `detail` 中的检查代码、位置或发布错误定位。修正候选、资源、来源绑定或阻断环境后再重跑。条件未变时沿用已有回执。
 
 每份书目（主文和 SI 分开）在 check 前调用 `link-bibliography`，使用返回的候选稿。
 

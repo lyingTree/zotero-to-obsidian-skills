@@ -276,7 +276,7 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
         let candidate_hash=files::digest(&raw);
         fingerprints["candidate_sha256"]=json!(candidate_hash);
         let raw=std::str::from_utf8(&raw)?;
-        let settings=json!([options.preserve_source_language,options.strip_display_trailing_punctuation,options.normalize_line_endings,options.translated_footer]);
+        let settings=json!([options.preserve_source_language,options.strip_display_trailing_punctuation,options.normalize_line_endings,options.translated_footer,options.preserve_math]);
         fingerprints["normalization_options"]=settings.clone();
         let cache_key=hash(&json!([candidate_hash,settings,source_title]));
         let hit=cache.0.as_ref().is_some_and(|entry|entry.digest==cache_key);
@@ -425,7 +425,7 @@ fn verify_source_presentation(text: &str, source_title: Option<&str>) -> Result<
     }
     for (index, line) in lines.iter().enumerate() {
         if let Some((_, label)) = validate::heading(line) {
-            let label = label.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim();
+            let label = label[validate::heading_number_prefix(label).len()..].trim();
             anyhow::ensure!(!matches!(label, "摘要" | "参考文献"),
                 "Use the source heading on line {}", index + 1);
         }
@@ -439,7 +439,7 @@ fn verify_source_presentation(text: &str, source_title: Option<&str>) -> Result<
 
 #[test]
 fn source_presentation_rejects_chinese_delivery_defaults() {
-    let note = "---\ntype: Journal Article\nyear: 2026\nkeywords: [mountain waves]\njournal: Example\n---\n\n# Article\n\n## Abstract\n\n## 2 References\n\n**Figure 1:** Description\n";
+    let note = "---\ntype: Journal Article\nyear: 2026\nkeywords: [mountain waves]\njournal: Example\n---\n\n# Article\n\n## 1 Abstract\n\n## 2 References\n\n**Figure 1:** Description\n";
     assert!(verify_source_presentation(note, Some("Article")).is_ok());
     for (old, new) in [
         ("# Article\n", "# Article\n中文译名\n"),

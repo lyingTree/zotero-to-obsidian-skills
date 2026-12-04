@@ -5,7 +5,7 @@
 ## 项目特色
 
 - **覆盖全文处理全流程。** 从 Zotero 条目和附件开始，完成全文提取、按需翻译、图表与公式整理、引文链接、Obsidian 写入和回读验收。
-- **专用库解析文档。** PDF 使用 `pdf-inspector`、`lopdf` 和 PdfCraft 处理文本、字体映射、版面和页面渲染。DOCX、EPUB、ODT 使用 `zip` 读取文档容器，按格式处理内部 XML 或 HTML。扫描页和文本异常区域按需使用 OCR。
+- **专用库解析文档。** PDF 使用 `pdf-inspector`、`lopdf` 检查字体映射，对照 PdfCraft、MuPDF 和 Poppler 的逐页提取结果，并用 PdfCraft 渲染和裁剪。准备回执记录引擎选用情况及待复核页。DOCX、EPUB、ODT 使用 `zip` 读取文档容器，按格式处理内部 XML 或 HTML。扫描页和文本异常区域按需使用 OCR。
 - **Rust 原生批处理。** `z2o` 在本地批量处理文档、裁剪图件、规范化格式、匹配链接和校验文件，减少逐项调用和中间数据传递。
 - **支持自定义术语表。** 筛选本篇文献涉及的词条，供翻译和审校统一专业译名。
 - **严格验收。** 对照来源复核译义、图表、公式与引文身份，写入前检查笔记和引用资源，写入后回读并核对 SHA-256。
@@ -17,7 +17,7 @@
 
 | 环节 | 技术与职责 |
 |---|---|
-| 任务编排 | Agent Skills（`SKILL.md`）定义处理顺序和验收要求。Agent 按用户要求选择是否翻译，核对需要语义判断的内容，并调用 `z2o` 执行本地操作。 |
+| 任务编排 | Agent Skills（`SKILL.md`）定义处理顺序和验收要求。单篇预检确认 Zotero 条目后创建 `.z2o_work/<时间戳>-<年份>-<第一作者>`，后续阶段沿用同一目录。 |
 | 文档解析 | Rust 使用 `pdf-inspector` 和 `lopdf` 提取与检查 PDF 文本及字体映射，使用 PdfCraft 渲染及裁剪页面。DOCX、EPUB、ODT 使用 `zip` 读取容器，DOCX 等 XML 内容使用 `roxmltree` 解析。文本编码处理使用 `encoding_rs` 和 `chardetng`。支持 HTML、TXT、Markdown，符合条件的 arXiv 文献可使用 TeX 源码辅助。 |
 | OCR 与视觉复核 | `ppocr-rs` 通过 CPU ONNX Runtime 运行 PP-OCRv6 及方向、版面、表格模型，可生成拼图供 Agent 核实疑难区域。 |
 | 格式与验收 | Rust 批量处理 Markdown、图表公式编号和链接，执行发布前检查、文件写入以及 SHA-256 回读校验。 |
@@ -37,7 +37,7 @@ Rust 库随预编译运行器提供，ONNX Runtime 和模型由包含 OCR 的发
 
 ## 安装
 
-v2.1.14 的 CI 和预编译发布包仅覆盖 Windows x64。Windows ARM64、Linux x86-64 / ARM64（GNU）和 macOS Apple Silicon 的预编译包可在旧版 Release 获取。将示例路径换成 Agent 实际读取的 Skills 根目录。
+当前 CI 和预编译发布包覆盖 Windows x64。Windows ARM64、Linux x86-64 / ARM64（GNU）和 macOS Apple Silicon 的预编译包可在旧版 Release 获取。将示例路径换成 Agent 实际读取的 Skills 根目录。
 
 **Windows**
 

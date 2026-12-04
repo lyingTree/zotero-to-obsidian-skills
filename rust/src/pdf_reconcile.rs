@@ -39,6 +39,21 @@ mod tests {
         assert_eq!(repaired["blocks"][0]["id"], "p1");
         assert_eq!(repaired["blocks"][0]["text"], "correct");
     }
+
+    #[test]
+    fn summary_distinguishes_failures_from_engines_that_could_not_start() {
+        let pages = [json!({"extraction_comparison":{
+            "selected":"pdfcraft", "candidates":[{"engine":"pdfcraft"}],
+            "failures":[{"engine":"mupdf"},{"engine":"poppler","attempted":false}],
+            "region_decisions":[]
+        }})];
+        let summary = summarize(&pages, &[json!({"page":1,"id":"p1"})]);
+        assert_eq!(summary["engines"]["pdfcraft"]["selected_pages"], 1);
+        assert_eq!(summary["engines"]["mupdf"]["failed_pages"], 1);
+        assert_eq!(summary["engines"]["poppler"]["unavailable_pages"], 1);
+        assert_eq!(summary["engines"]["poppler"]["attempted_pages"], 0);
+        assert_eq!(summary["review_pages"][0]["visual_region_count"], 1);
+    }
 }
 
 fn words(page: &Value) -> Vec<String> {
@@ -168,4 +183,62 @@ pub(crate) fn select(candidates: Vec<(&'static str, Value, bool)>, failures: Val
         "requires_review":disagreement && best.1 == 0,
     });
     (page, *references)
+}
+
+pub(crate) fn summarize(pages: &[Value], visual_items: &[Value]) -> Value {
+    let mut engines = serde_json::Map::new();
+    for name in ["pdfcraft", "mupdf", "poppler"] {
+        let mut succeeded = 0;
+        let mut failed = 0;
+        let mut unavailable = 0;
+        let mut selected = 0;
+        for page in pages {
+            let comparison = &page["extraction_comparison"];
+            let page_failed = comparison["failures"].as_array().into_iter().flatten()
+                .find(|failure| failure["engine"] == name);
+            let page_succeeded = comparison["candidates"].as_array().into_iter().flatten()
+                .any(|candidate| candidate["engine"] == name);
+            match page_failed {
+                Some(failure) if failure["attempted"] == false => unavailable += 1,
+                Some(_) => failed += 1,
+                None if page_succeeded => succeeded += 1,
+                None => {}
+            }
+            selected += (comparison["selected"] == name) as usize;
+        }
+        engines.insert(name.into(), json!({
+            "attempted_pages":succeeded + failed,
+            "succeeded_pages":succeeded,
+            "failed_pages":failed,
+            "unavailable_pages":unavailable,
+            "selected_pages":selected,
+        }));
+    }
+    let mut review_pages = BTreeMap::<u64, Vec<&Value>>::new();
+    for item in visual_items {
+        if let Some(page) = item["page"].as_u64() {
+            review_pages.entry(page).or_default().push(item);
+        }
+    }
+    let mut remaining = Vec::new();
+    for (i, page) in pages.iter().enumerate() {
+        let number = (i + 1) as u64;
+        let comparison = &page["extraction_comparison"];
+        let failures = comparison["failures"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let regions = review_pages.get(&number).map(Vec::as_slice).unwrap_or_default();
+        if !failures.is_empty() || !regions.is_empty() {
+            remaining.push(json!({
+                "page":number,
+                "selected_engine":comparison["selected"],
+                "engine_failures":failures,
+                "visual_region_count":regions.len(),
+            }));
+        }
+    }
+    json!({
+        "engines":engines,
+        "review_pages":remaining,
+        "region_repairs":pages.iter().filter_map(|page| page["extraction_comparison"]["region_decisions"].as_array())
+            .map(Vec::len).sum::<usize>(),
+    })
 }

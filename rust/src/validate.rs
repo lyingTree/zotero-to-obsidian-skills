@@ -31,8 +31,23 @@ pub(crate) fn citation_preview_anchor(id:&str)->Option<regex::Captures<'_>>{
         .or_else(||rx!(r"\A(?i-u)((?:s?ref)(?:-[A-Za-z][A-Za-z0-9]*)+)-([1-9][0-9]{0,8})\z").captures(id))
 }
 pub(crate) fn heading(line:&str)->Option<(usize,&str)>{
-    let c=rx!(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$").captures(line)?;
+    let c=rx!(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$").captures(line)?;
     Some((c.get(1)?.as_str().len(),c.get(2)?.as_str()))
+}
+pub(crate) fn heading_number_prefix(title: &str) -> &str {
+    let prefix = rx!(r"^[0-9]+(?:\.[0-9]+)*(?:[.、:：])?[ \t]+")
+        .find(title).map_or("", |prefix| prefix.as_str());
+    // A bare four-digit year can begin the title itself.
+    if prefix.trim_end().parse::<u16>().is_ok_and(|n| (1000..=2999).contains(&n)) {
+        ""
+    } else {
+        prefix
+    }
+}
+pub(crate) fn bibliography_heading(title: &str) -> bool {
+    let name = title[heading_number_prefix(title).len()..].trim()
+        .trim_end_matches([':', '：']).trim_end();
+    name == "参考文献" || name.eq_ignore_ascii_case("references") || name.eq_ignore_ascii_case("bibliography")
 }
 pub(crate) fn direct_subheading(parent:&str,child:&str)->bool{
     match (heading(parent),heading(child)){
@@ -305,7 +320,7 @@ fn bibliography(lines:&[String],out:&mut Vec<Finding>){
             finish(current,&rows,out);current=None;rows.clear();
             if n<=2{supplement=rx!(r"(?i)^(?:[0-9]+[ \t]+)?(?:补充材料|supplement(?:ary)? materials?|supporting information)$").is_match(title);}
             if level.is_some_and(|v|n<=v){level=None;}
-            if rx!(r"(?i)^(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?(?:参考文献|references|bibliography)$").is_match(title){level=Some(n);}
+            if bibliography_heading(title){level=Some(n);}
             continue;
         }
         if level.is_none(){continue;}
@@ -490,6 +505,16 @@ pub fn inspect(text:&str)->Inspection{
             Err(e)=>finding(&mut findings,"error","OBJECT_LINK_SCAN",1,format!("篇内链接扫描失败：{e}")),
         }
     }
+    let mut sections = crate::normalize::SectionHeadings::default();
+    for (index, line) in visible.iter().enumerate() {
+        if let Some((level, title)) = heading(line) {
+            let title = heading(lines[index]).map_or(title, |(_, raw_title)| raw_title);
+            if let Some((expected_level, prefix_len, prefix)) = sections.correction(level, title) {
+                finding(&mut findings, "error", "HEADING_SECTION_NUMBER", index + 1,
+                    format!("章节标题应为 {} {prefix}{}", "#".repeat(expected_level), &title[prefix_len..]));
+            }
+        }
+    }
     bibliography(&visible,&mut findings);
     findings.sort_by(|a,b|(a.line,a.code,&a.message).cmp(&(b.line,b.code,&b.message)));
     Inspection{findings,table_records:tables}
@@ -523,7 +548,7 @@ mod tests{
     use super::*;
     #[test]
     fn rejects_duplicate_math_scripts_and_dotted_section_blocks() {
-        let bad=r"## Heading
+        let bad=r"## 1 Heading
 ### 1.1 Example
 ^sec-1.1
 

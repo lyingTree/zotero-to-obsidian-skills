@@ -1,6 +1,6 @@
 ---
 name: literature-write2obsidian
-version: v2.1.14
+version: v2.1.15
 description: 按 Zotero 集合层级规划 Obsidian 文献路径，并提交已完成的候选稿、资源和命名变更，备份后直接读取文件验证。支持仅规划或只提交，不负责提取、翻译和内容重写。
 ---
 
@@ -31,6 +31,7 @@ WRITE-A04 与 WRITE-A05 直接运行 [确定性阶段辅助](../literature-zoter
 4. commit 将已有 MD、受影响文件及操作计划备份到库外。
 5. 持有条目及目标路径独占写入权时，先写必要资源，再写引用它们的笔记。资源归属与字节哈希均一致才复用，不同哈希改用已规划的新路径，不覆盖旧资源。
 6. 机械提交使用 `vault_publish.commit_markdown`，仅在实际授权、范围及所有写前条件满足时执行；需要撤销已核定的事务使用 `vault_publish.rollback`。直接读取实际写入的 Markdown 和资源文件，按候选验收范围核对内容，记录实际状态。完整文献交付不得以 standalone_markdown 范围绕过门禁。
+7. 发布后从实际回读笔记提取嵌入，逐条核对事务附件路径和 SHA-256，报告路径及行号。双版核对嵌入顺序、次数、路径和哈希。Obsidian 客户端渲染由用户确认。
 
 ## 约束
 

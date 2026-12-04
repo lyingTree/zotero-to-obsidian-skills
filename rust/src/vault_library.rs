@@ -379,6 +379,25 @@ fn close_title(first: &str, second: &str) -> bool {
     short_len >= 20 && long.contains(short) && short_len * 100 >= long.chars().count() * 96
 }
 
+fn citation_year(reference: &Value) -> Option<String> {
+    if let Some(structured) = reference.get("year").filter(|value| !value.is_null()) {
+        return text(structured).and_then(year)
+            .or_else(|| structured.as_u64().filter(|n| (1000..=2999).contains(n)).map(|n| n.to_string()));
+    }
+    let source = text(&reference["source_line"]).or_else(|| text(&reference["text"]))?;
+    let source = crate::validate::anchor(source).map_or(source, |id| {
+        source.trim_end().strip_suffix(id).unwrap_or(source).trim_end_matches('^').trim_end()
+    });
+    // Only trust a complete terminal publication year. Years in titles,
+    // article numbers, DOI tokens and page ranges must not supply this field.
+    static TERMINAL_YEAR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TERMINAL_YEAR.get_or_init(|| regex::Regex::new(
+        r"(?:[,，][ \t]+([12][0-9]{3})|[ \t]+\(([12][0-9]{3})\))[.。]?$"
+    ).expect("static regex")).captures(source.trim_end())
+        .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
+        .map(|value| value.as_str().to_owned())
+}
+
 /// Match every reference against all retrieved Zotero items, including items
 /// with no corresponding Vault note. Weak evidence is reported separately.
 pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<Value> {
@@ -410,8 +429,7 @@ pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<V
         let title = text(&reference["title"]).map(norm);
         let doi_key = text(&reference["doi"]).map(doi);
         let arxiv = citation_arxiv(reference);
-        let source_year = text(&reference["year"]).and_then(year)
-            .or_else(|| reference["year"].as_u64().filter(|n| (1000..=2999).contains(n)).map(|n| n.to_string()));
+        let source_year = citation_year(reference);
         let source_kind = text(&reference["item_type"]);
         let source_authors = reference["authors"].as_array().and_then(|list|
             list.iter().map(|author| text(author).map(norm)).collect::<Option<Vec<_>>>()
@@ -474,8 +492,9 @@ pub fn match_zotero_catalogs(catalogs: &[Value], references: &Value) -> Result<V
             }));
         }
         let strong = candidates.values().filter(|candidate| candidate["strong"] == true).collect::<Vec<_>>();
+        let exact_doi_count = candidates.values().filter(|candidate| candidate["doi_match"] == true).count();
         let (status, uri) = match strong.as_slice() {
-            [one] => ("matched", one["uri"].clone()),
+            [one] if exact_doi_count <= 1 => ("matched", one["uri"].clone()),
             [] if candidates.is_empty() => ("unmatched", Value::Null),
             _ => ("needs_review", Value::Null),
         };
@@ -669,7 +688,7 @@ pub(crate) fn add_vault_reference_matches(
                     }
                 }
             }
-            if let Some((relative, (path, binding))) = selected.filter(|_| complete) {
+            if let Some((relative, (path, binding))) = selected.filter(|_| complete && decision["status"] != "needs_review") {
                 let current = inspect_note(path, &root)?;
                 let declared_dois = ["DOI", "doi"].into_iter()
                     .filter_map(|key| text(&current["metadata"][key])).map(doi).collect::<BTreeSet<_>>();
@@ -1042,6 +1061,68 @@ mod full_catalog_tests {
         let report = match_zotero_catalogs(&[catalog], &entries).unwrap();
         assert_eq!(report["references"][0]["status"], "needs_review");
         assert_eq!(report["references"][3]["status"], "needs_review");
+    }
+
+    #[test]
+    fn rhode_reference_six_links_both_editions_and_blocks_conflicts() {
+        let source_line = concat!(
+            "6. Ern, M., Preusse, P., Alexander, M. J., and Warner, C. D.: ",
+            "Absolute values of gravity wave momentum flux derived from satellite data, ",
+            "J. Geophys. Res.-Atmos., 109, ",
+            "[https://doi.org/10.1029/2004JD004752](https://doi.org/10.1029/2004JD004752), 2004. ^ref-6"
+        );
+        let references = json!([{"anchor":"^ref-6", "doi":"10.1029/2004JD004752",
+            "text":source_line.trim_start_matches("6. ").trim_end_matches(" ^ref-6"),
+            "source_line":source_line}]);
+        let item = json!({"key":"EH4ZJX4A","library":{"type":"user","id":9},"data":{
+            "key":"EH4ZJX4A","itemType":"journalArticle","date":"2004","DOI":"10.1029/2004JD004752",
+            "title":"Absolute values of gravity wave momentum flux derived from satellite data"
+        }});
+        let catalog = json!({"items":[item.clone()]});
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = tempfile::Builder::new().prefix(".tmp-rhode-links-").tempdir_in(project).unwrap();
+        fs::create_dir(root.path().join(".obsidian")).unwrap();
+        let filename = "2004-Ern et al-Absolute values of gravity wave momentum flux derived from satellite data.md";
+        let uri = "zotero://select/library/items/EH4ZJX4A";
+        let vault_note = format!("---\nDOI: 10.1029/2004JD004752\n---\n# Wave momentum flux\n\n## [Zotero Item]({uri})\n");
+        fs::write(root.path().join(filename), &vault_note).unwrap();
+        let mut report = match_zotero_catalogs(std::slice::from_ref(&catalog), &references).unwrap();
+        add_vault_reference_matches(root.path(), &mut report, None).unwrap();
+        assert_eq!(report["references"][0]["uri"], uri);
+        assert_eq!(report["references"][0]["vault_relative"], filename);
+        for heading in ["## 18 References", "## 18 参考文献"] {
+            let note = format!("# Paper\n\n{heading}\n{source_line}\n");
+            let linked = link_zotero_references(&note, &report).unwrap();
+            let expected_line = source_line.replace(" ^ref-6",
+                &format!(" [Zotero]({uri}) [[{filename}|Obsidian]] ^ref-6"));
+            assert_eq!(linked, format!("# Paper\n\n{heading}\n{expected_line}\n"));
+            assert_eq!(link_zotero_references(&linked, &report).unwrap(), linked);
+        }
+        for (field, value) in [("year", json!(2024)), ("item_type", json!("preprint")), ("title", json!("Different title"))] {
+            let mut conflicting = references.clone();
+            conflicting[0][field] = value;
+            let mut report = match_zotero_catalogs(std::slice::from_ref(&catalog), &conflicting).unwrap();
+            add_vault_reference_matches(root.path(), &mut report, None).unwrap();
+            assert_eq!(report["references"][0]["status"], "needs_review");
+            assert!(report["references"][0]["vault_relative"].is_null());
+        }
+        let mut duplicate = item;
+        duplicate["library"] = json!({"type":"group","id":37});
+        duplicate["data"]["date"] = json!("2003");
+        let mut report = match_zotero_catalogs(&[catalog, json!({"items":[duplicate]})], &references).unwrap();
+        add_vault_reference_matches(root.path(), &mut report, None).unwrap();
+        assert_eq!(report["references"][0]["status"], "needs_review");
+        assert!(report["references"][0]["vault_relative"].is_null());
+        let note = format!("# Paper\n\n## 18 References\n{source_line}\n");
+        assert_eq!(link_zotero_references(&note, &report).unwrap(), note);
+        fs::write(root.path().join("duplicate.md"), vault_note).unwrap();
+        let one = json!({"items":[{"key":"EH4ZJX4A","library":{"type":"user","id":9},"data":{
+            "key":"EH4ZJX4A","itemType":"journalArticle","date":"2004","DOI":"10.1029/2004JD004752"
+        }}]});
+        let mut report = match_zotero_catalogs(&[one], &references).unwrap();
+        add_vault_reference_matches(root.path(), &mut report, None).unwrap();
+        assert_eq!(report["references"][0]["vault_status"], "needs_review");
+        assert!(report["references"][0]["vault_relative"].is_null());
     }
 
     #[test]

@@ -93,10 +93,19 @@ fn run()->Result<serde_json::Value>{
             if stage == "workspace" {
                 let project = PathBuf::from(args.next().ok_or_else(|| anyhow!("Project root required"))?);
                 let run = args.next().ok_or_else(|| anyhow!("Run identifier required"))?;
-                let existing = args.next().map(PathBuf::from);
+                let run = run.to_str().ok_or_else(|| anyhow!("Run identifier must be UTF-8"))?;
+                let next = args.next();
+                if next.as_deref().is_some_and(|arg| arg == "--paper") {
+                    let year = args.next().and_then(|arg| arg.into_string().ok())
+                        .ok_or_else(|| anyhow!("Paper year required"))?;
+                    let author = args.next().and_then(|arg| arg.into_string().ok())
+                        .ok_or_else(|| anyhow!("Paper first author required"))?;
+                    ensure!(args.next().is_none(), "Unexpected workspace argument");
+                    return z2o_native::user_profile::create_paper_stage_workspace(&project, run, &year, &author);
+                }
+                let existing = next.map(PathBuf::from);
                 ensure!(args.next().is_none(), "Unexpected workspace argument");
-                return z2o_native::user_profile::stage_workspace(&project,
-                    run.to_str().ok_or_else(|| anyhow!("Run identifier must be UTF-8"))?, existing.as_deref());
+                return z2o_native::user_profile::stage_workspace(&project, run, existing.as_deref());
             }
             let operation = match stage {
                 "preflight" => "user_profile.preflight",

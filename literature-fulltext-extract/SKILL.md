@@ -1,6 +1,6 @@
 ---
 name: literature-fulltext-extract
-version: v2.1.14
+version: v2.1.15
 description: 将已确定的文献全文提取为原语言 Markdown，支持 PDF 按页 OCR 及 DOCX、HTML、EPUB、文本等格式，修复版面断行并保留来源定位。不负责翻译或写入 Obsidian。
 ---
 
@@ -28,6 +28,8 @@ description: 将已确定的文献全文提取为原语言 Markdown，支持 PDF
 4. 对照 `figure_candidates` 调用 `pdf_image_objects.render_page_regions_batch` 批量裁剪多个图件（支持 `auto_trim` 与 `contact_sheet_destination` 拼图）；仅在异常区域或边界有疑问时再单独调用 `render_page_region` / `inspect_crop_boundaries` 微调。
 5. 对照页图或 TeX 源码复核需要精确转录的字段与公式。
 6. 回查清单中尚无提取结果的对象。
+
+在 `engine_comparison` 查看 PDFCraft、MuPDF、Poppler 的尝试、成功、失败、未启动与选用页数，按 `review_pages` 定位遗留页。在 `layout-blocks.json` 查看逐页取舍和区域修复，根据 `visual_review_regions` 及页图核对未决区域。引擎结论用于定位，来源内容仍逐项核对。
 
 ## DOCX 与多格式结构入口
 

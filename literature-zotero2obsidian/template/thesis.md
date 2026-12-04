@@ -2,7 +2,7 @@
 /* 用法：Templater 新建笔记或在空白笔记插入本模板。书目从 Zotero Desktop 本地 API 读取，需已启用本地 API。
 单位、邮箱、通讯身份与中文译名由提示框中的原文核对资料提供；这些不是 Templater 内置变量。参考文献区域保留原文标题、不加中文译名（脚本会自动移除参考文献小节内全角括号（）中的中文翻译片段，英文半角括号原样保留）。
 不得把参考文献中的邮箱或来源不明的邮箱填写为作者邮箱。没有证据时保留空邮箱，不加通讯星号。
-完整正文由最后一个多行提示框输入。有摘要时，只写一个独立的「## 摘要」，下一行紧接摘要首段，移除段首摘要标签；原文无摘要时省略。正文从首个 H2 起编号。学位论文摘要后直接进入第一章；如有引言，先进入引言再进入第一章，不插入目录等前置内容；不加引文行、页码映射、处理说明和书目备存。图像内文字保持原样，不追加无来源的图内转录或解释。图内真正数据表另转为中文可编辑 Rich Table 副本，并保留完整原图。保留图与题注、表格和公式。仅删除经原文确认的段落编号。标题与数字引文按模板输入提示预排。参考文献区一律为逐条编号列表「1. 2. 3. …」，每条一行编号条目，紧接参考文献标题；禁止使用 [^脚注] 形式罗列参考文献（若原文/旧稿用 [^obsref-N] 之类脚注定义整批参考文献，须改为编号列表）。作者—年份引文只链接原显示文字，如 [Hines (1960)](<#^ref-22>)、（[Hines, 1960](<#^ref-22>)）。同作者多年份分别链接，如（[Emanuel, 2005](<#^ref-1>), [2013](<#^ref-2>)）。作者—年份引文及原刊脚注保留原形式。参考文献可靠匹配时用完整条目信息作为库内链接显示文字，不能只写“库内全文”。引文须链接对应参考条目锚点；citationLinks 只处理待链接的作者—年份引文。
+完整正文由最后一个多行提示框输入。有摘要时，只写一个独立的「## 1 摘要」，下一行紧接摘要首段，移除段首摘要标签；原文无摘要时省略。所有章节从首个 H2 起连续编号，保留附录原标识。学位论文摘要后直接进入第一章；如有引言，先进入引言再进入第一章，不插入目录等前置内容；不加引文行、页码映射、处理说明和书目备存。图像内文字保持原样，不追加无来源的图内转录或解释。图内真正数据表另转为中文可编辑 Rich Table 副本，并保留完整原图。保留图与题注、表格和公式。仅删除经原文确认的段落编号。标题与数字引文按模板输入提示预排。参考文献区一律为逐条编号列表「1. 2. 3. …」，每条一行编号条目，紧接参考文献标题；禁止使用 [^脚注] 形式罗列参考文献（若原文/旧稿用 [^obsref-N] 之类脚注定义整批参考文献，须改为编号列表）。作者—年份引文只链接原显示文字，如 [Hines (1960)](<#^ref-22>)、（[Hines, 1960](<#^ref-22>)）。同作者多年份分别链接，如（[Emanuel, 2005](<#^ref-1>), [2013](<#^ref-2>)）。作者—年份引文及原刊脚注保留原形式。参考文献可靠匹配时用完整条目信息作为库内链接显示文字，不能只写“库内全文”。引文须链接对应参考条目锚点；citationLinks 只处理待链接的作者—年份引文。
 编号引用写「公式3b」，「控制方程」「状态方程」「方程组」按数学含义使用。删除中文与数字、拉丁字母、行内数学之间的多余空格，保留英文词间、数值与拉丁字母单位之间及语法所需空格。含希腊字母的行内数学整体用 $…$，保留上下标、重音和运算关系。
 库内出链以完整书目作显示文字。所有Rich Table默认locked:true（禁用图形化编辑），包括已有表及多sheet；主题grid。正文图号、表号保留完整编号，中文标签按排版规范，分别链接对应图片块或完整 Rich Table 的稳定锚点；图块依次为图片、下方题注、图锚，相邻行之间无空行；子图指向包含该面板的完整图，组合编号须逐项核实，跨图/跨表范围不能可靠拆分则保留并报告。排除题注自身、图题注、表内容和参考书目。表题注放入 Rich Table 的 title。表锚顶格独占闭合围栏的下一行，围栏与表锚之间零空行，表锚与后文之间一空行。正文公式引用统一写「公式＋原编号」并链接准确公式块；原编号用数学块内的 \tag{n} 显示在公式右侧，保留原(数字)格式，不在公式下方另写式(n)；数学表达式及既有tag保持原样，锚点仍放在数学环境之外；不把公式本身编号、数学环境、题注或参考文献误当正文引用，组合/范围须逐项核对。人工来源页码的括号形式均核查，原文有意义的页码保留。*/
 function richTables(text,parseYaml,stringifyYaml){
@@ -236,7 +236,7 @@ function stripReferenceTranslations(body){
  return head+cleaned;
 }
 function validateAbstract(body,isThesis,sourceMode){
- const lines=body.split(/\r?\n/),headings=[];
+ const lines=body.split(/\r?\n/),headings=[],sections=[];
  const abstractName=/(?:[中英]文)?摘要|Abstract/i;
  const abstractTitle=new RegExp('^(?:'+abstractName.source+')(?:[ \\t]*[:：].*|[ \\t]*)$','i');
  const inlineLabel=new RegExp('^ {0,3}(?:\\*\\*|__)?(?:'+abstractName.source+')[ \\t]*(?:\\*\\*|__)?[ \\t]*(?:[:：]|$)','i');
@@ -250,8 +250,16 @@ function validateAbstract(body,isThesis,sourceMode){
   if(marker){fence=marker[1];return '';}
   const heading=line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
   if(heading){
-   const title=heading[2].replace(/[ \t]+#+$/,'').replace(/^\d+(?:\.\d+)*[.、]?[ \t]+/,'');
-   headings.push({line:i,level:heading[1].length,title,isAbstract:abstractTitle.test(title.replace(/\*\*|__/g,''))});
+   const level=heading[1].length;
+   if(level===1)throw Error('正文从 H2 开始，题名由模板生成');
+   const depth=level-2;
+   if(depth>sections.length)throw Error('第 '+(i+1)+' 行章节缺少直接上级');
+   sections[depth]=(sections[depth]||0)+1;
+   sections.length=depth+1;
+   const prefix=sections.join('.')+' ';
+   if(!heading[2].startsWith(prefix))throw Error('第 '+(i+1)+' 行章节应使用编号 '+prefix.trim());
+   const title=heading[2].slice(prefix.length).replace(/[ \t]+#+$/,'');
+   headings.push({line:i,level,title,isAbstract:abstractTitle.test(title.replace(/\*\*|__/g,''))});
   }
   return line;
  });
@@ -259,11 +267,11 @@ function validateAbstract(body,isThesis,sourceMode){
  if(abstracts.length>1)throw Error('仅保留一份摘要；核对独有内容后再输入');
  const abstract=abstracts[0],next=headings[abstract?1:0];
  const abstractArea=visible.slice(0,(next?.line??visible.length));
- if(abstractArea.some(line=>inlineLabel.test(line)))throw Error('请移除段首摘要标签，并用独立的 ## 摘要 作标题');
+ if(abstractArea.some(line=>inlineLabel.test(line)))throw Error('请移除段首摘要标签，并用独立的 ## 1 摘要 作标题');
  if(!abstract)return;
- if((!sourceMode&&lines[abstract.line]!=='## 摘要')||abstract!==headings[0]||lines.slice(0,abstract.line).some(line=>line.trim()&&!/^ {0,3}>/.test(line)))throw Error('请在题头和正文之间单独一行写 ## 摘要，标题不编号');
+ if((!sourceMode&&abstract.title!=='摘要')||!/^ {0,3}##[ \t]+1[ \t]+/.test(lines[abstract.line])||abstract!==headings[0]||lines.slice(0,abstract.line).some(line=>line.trim()&&!/^ {0,3}>/.test(line)))throw Error('请在题头和正文之间用编号为 1 的 H2 写摘要标题');
  if(!visible[abstract.line+1]?.trim()||next?.line===abstract.line+1)throw Error('摘要首段须紧接标题下一行');
- if(next?.level!==2||!/^## 1[ \t]+\S/.test(lines[next.line]))throw Error('摘要后须直接进入以 1 编号的正文 H2');
+ if(next?.level!==2||!/^ {0,3}##[ \t]+2[ \t]+\S/.test(lines[next.line]))throw Error('摘要后须直接进入以 2 编号的正文 H2');
  if(isThesis){
   const mainHeadings=headings.filter(h=>h.level===2);
   const hasIntroduction=/^引言(?:$|[\s：:])/.test(next.title);
@@ -337,7 +345,7 @@ const json=await tp.system.prompt('按原 PDF 核对作者、单位编号、邮�
 const profile=JSON.parse(json);
 if(profile.authors.length!==authorRows.length||profile.authors.some(a=>!a.name)||profile.affiliations.some(a=>!a.name))throw new Error('作者人数或单位未完成核对');
 if(profile.authors.some(a=>a.email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a.email)))throw new Error('邮箱格式错误');
-const body=await tp.system.prompt('粘贴唯一版本完整正文：有摘要时，开头单独一行写「## 摘要」，首段紧接下一行，移除段首摘要标签；原文无摘要时省略。学位论文摘要后直接进入第一章；如有引言，先进入引言再进入第一章，不插入目录等前置内容；保留图、题注和公式；不追加无来源的图内转录或解释，不加页码映射及备存；图内真正数据表另转为中文可编辑 Rich Table 副本，原图保持完整；参考文献保留原文标题、不加中文译名；参考文献区须为逐条编号列表（1. 2. 3. …），每条一行，紧接标题，不用 [^脚注] 罗列；正文从首个 H2 起连续分级编号（1、1.1、1.1.1），含主文「## N 参考文献」和补充材料内「### M.K 参考文献」，N、M.K 用实际节序号。每组数字引文统一用一对可见的 ASCII 方括号 []，方括号和引文一起置于 <sup> 内。原刊无括号时补齐，已有括号时统一为一对方括号。连续范围用 ASCII -，保留编号和其他分隔符，各显式编号链接对应书目。作者—年份引文和原刊脚注保留原形式。编号引用写「公式3b」，「控制方程」「状态方程」「方程组」按数学含义使用。删除中文与数字、拉丁字母、行内数学之间的多余空格，保留英文词间、数值与拉丁字母单位之间及语法所需空格。含希腊字母的行内数学整体用 $…$，保留上下标、重音和运算关系。正文图号、表号、公式编号须分别链接对应图片块/表题注/公式块锚点，正文引文（作者—年份或数字）须链接对应参考条目锚点；同一作者的多篇年份（如 Emanuel, 2005, 2013）须为每个年份分别链接各自条目，不得只链接一个年份；参考文献条目在有可靠对应时给出库内笔记 [[链接]]，有 DOI/URL 等外部来源时保留外部链接，无则不强造。仅删除经原文确认的段落编号。库内链接显示完整参考条目。表格转 Rich Table grid','',true,true);
+const body=await tp.system.prompt('粘贴唯一版本完整正文：有摘要时，开头单独一行写「## 1 摘要」，首段紧接下一行，移除段首摘要标签；原文无摘要时省略。学位论文摘要后直接进入第一章；如有引言，先进入引言再进入第一章，不插入目录等前置内容；保留图、题注和公式；不追加无来源的图内转录或解释，不加页码映射及备存；图内真正数据表另转为中文可编辑 Rich Table 副本，原图保持完整；参考文献保留原文标题、不加中文译名；参考文献区须为逐条编号列表（1. 2. 3. …），每条一行，紧接标题，不用 [^脚注] 罗列；所有章节从首个 H2 起连续分级编号，包含摘要、附录、声明和补材（1、1.1、1.1.1），含主文「## N 参考文献」和补充材料内「### M.K 参考文献」，N、M.K 用实际节序号。每组数字引文统一用一对可见的 ASCII 方括号 []，方括号和引文一起置于 <sup> 内。原刊无括号时补齐，已有括号时统一为一对方括号。连续范围用 ASCII -，保留编号和其他分隔符，各显式编号链接对应书目。作者—年份引文和原刊脚注保留原形式。编号引用写「公式3b」，「控制方程」「状态方程」「方程组」按数学含义使用。删除中文与数字、拉丁字母、行内数学之间的多余空格，保留英文词间、数值与拉丁字母单位之间及语法所需空格。含希腊字母的行内数学整体用 $…$，保留上下标、重音和运算关系。正文图号、表号、公式编号须分别链接对应图片块/表题注/公式块锚点，正文引文（作者—年份或数字）须链接对应参考条目锚点；同一作者的多篇年份（如 Emanuel, 2005, 2013）须为每个年份分别链接各自条目，不得只链接一个年份；参考文献条目在有可靠对应时给出库内笔记 [[链接]]，有 DOI/URL 等外部来源时保留外部链接，无则不强造。仅删除经原文确认的段落编号。库内链接显示完整参考条目。表格转 Rich Table grid','',true,true);
 if(!body.trim())throw new Error('完整正文为空，停止生成');
 const result=render(d,profile,body,key);
 if(target&&target.basename!==outputFilename)await tp.file.rename(outputFilename);

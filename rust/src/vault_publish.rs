@@ -19,6 +19,59 @@ fn segment(s:&str)->Result<()>{
     Ok(())
 }
 fn relative(s:&str)->Result<PathBuf>{let mut p=PathBuf::new();for v in s.split('/'){segment(v)?;p.push(v);}Ok(p)}
+
+fn embed_occurrences(text: &str, require_wiki: bool) -> Result<Vec<(String, usize)>> {
+    let inventory = inventory::inspect(text)?;
+    ensure!(inventory.unparsed_embeds.is_empty(),
+        "Unsupported or malformed embeds at (line, column) {:?}; use explicit vault-relative embed paths", inventory.unparsed_embeds);
+    inventory.resources.into_iter().map(|(href, line, syntax)| {
+        ensure!(!require_wiki || syntax == "wiki",
+            "Line {line}: paired notes require vault-root-relative wiki media embeds: {href}");
+        let decoded = if syntax == "wiki" {
+            ensure!(!href.contains(['^', '[', ']']) && !href.contains("%%"),
+                "Unsupported wiki embed path at line {line}: {href}");
+            href
+        } else {
+            ensure!(!href.contains(['#', '?']), "Embed contains fragment or query at line {line}: {href}");
+            percent_encoding::percent_decode_str(&href).decode_utf8()
+                .with_context(|| format!("Invalid embed encoding at line {line}: {href}"))?.into_owned()
+        };
+        relative(&decoded).with_context(|| format!("Invalid vault-relative embed at line {line}: {decoded}"))?;
+        ensure!(!decoded.contains('#'), "Embed contains fragment at line {line}: {decoded}");
+        Ok((decoded, line))
+    }).collect()
+}
+
+fn group_embed_lines(occurrences: &[(String, usize)]) -> BTreeMap<String, Vec<usize>> {
+    let mut embeds = BTreeMap::<String, Vec<usize>>::new();
+    for (relative_path, line) in occurrences {
+        embeds.entry(relative_path.clone()).or_default().push(*line);
+    }
+    embeds
+}
+
+fn verify_readback_embeds(root: &Path, assets: &Path, note: &Path, note_sha: &str,
+    resources: &[Value], require_wiki: bool) -> Result<(Vec<Value>, Vec<String>)> {
+    let (bytes, _) = bounded(note, note_sha)?;
+    let occurrences = embed_occurrences(std::str::from_utf8(&bytes)?, require_wiki)?;
+    let mut embeds = group_embed_lines(&occurrences);
+    let mut verified = Vec::with_capacity(resources.len());
+    for row in resources {
+        let rel = row["relative_path"].as_str().context("Transaction resource path")?;
+        let lines = embeds.remove(rel).with_context(|| format!("Transaction asset has no embed in {}: {rel}", note.display()))?;
+        let dest = target(root, rel, false).with_context(|| format!("Resolve embed {rel} at lines {lines:?}"))?;
+        ensure!(within(&dest, assets)?, "Embed {rel} at lines {lines:?} is outside the asset root");
+        let sha = hash(&row["expected_sha256"])?;
+        let record = verify_prior(&dest, Some(sha))
+            .with_context(|| format!("Verify embed {rel} at lines {lines:?} in {}", note.display()))?
+            .context("Published asset missing")?;
+        ensure!(fs::metadata(&dest)?.len() > 0, "Empty embed {rel} at lines {lines:?}");
+        verified.push(json!({"relative_path":rel, "path":record["path"], "lines":lines, "sha256":record["sha256"]}));
+    }
+    ensure!(embeds.is_empty(), "Actual embeds missing from transaction in {}: {embeds:?}", note.display());
+    Ok((verified, occurrences.into_iter().map(|(path, _)| path).collect()))
+}
+
 fn resolved_entry(path:&Path)->Result<PathBuf>{
     ensure!(path.is_absolute()&&!path.components().any(|c|matches!(c,std::path::Component::ParentDir)),"Expected an absolute path without traversal");
     for ancestor in path.ancestors(){
@@ -148,14 +201,7 @@ pub fn plan(opt:Options<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<V
         ensure!(b["sha256"]==s["sha256"],"Workflow source changed");
         inputs.push(b.clone());sources.push(json!({"id":id,"file":b}));
     }
-    let inv=inventory::inspect(text)?;
-    let mut embeds=BTreeMap::<String,Vec<usize>>::new();
-    for (href,line,_) in inv.resources{
-        let decoded=percent_encoding::percent_decode_str(&href).decode_utf8()?.into_owned();
-        ensure!(!decoded.contains(['#','?']),"Use actual vault-relative embed resource paths, not fragments or query parameters");
-        relative(&decoded)?;
-        embeds.entry(decoded).or_default().push(line);
-    }
+    let embeds=group_embed_lines(&embed_occurrences(text, false)?);
     let mut resource_rows=Vec::with_capacity(embeds.len());let n=embeds.len();
     for (i,(href,lines)) in embeds.into_iter().enumerate(){
         let dst=target(&root,&href,false)?;
@@ -317,18 +363,13 @@ fn commit_with_source(opt:CommitOptions<'_>,source:Option<&Value>,mut progress:i
             note_relative:opt.note_relative,expected_existing_sha:opt.expected_existing_sha,inspect_workflow:true},&mut progress)?;
         ensure!(r["preconditions_ready"]==true&&r["candidate"]==cb,"Complete workflow is not ready");Some(r)
     }else{ensure!(opt.workflow_run.is_none(),"Standalone scope cannot claim full workflow");None};
-    let mut embeds=BTreeSet::new();
-    for(href,_,syntax)in inventory::inspect(text)?.resources{
-        if matches!(opt.scope,"source_note"|"translated_note"){
-            ensure!(syntax=="wiki","Paired notes require vault-root-relative wiki media embeds");
-        }
-        let decoded=percent_encoding::percent_decode_str(&href).decode_utf8()?.into_owned();
-        ensure!(!decoded.contains(['#','?']),"Actual relative resource path required");relative(&decoded)?;embeds.insert(decoded);
-    }
+    let require_wiki = matches!(opt.scope, "source_note" | "translated_note");
+    let occurrences = embed_occurrences(text, require_wiki)?;
+    let embeds = group_embed_lines(&occurrences);
     let mut rows=BTreeMap::<String,Value>::new();
     for r in opt.resources.as_array().filter(|a|a.len()<=4096).context("Explicit resource list required")?{
         let rel=r["relative_path"].as_str().context("Resource relative path")?;
-        ensure!(embeds.contains(rel)&&!rows.contains_key(rel),"Resource must match one actual embed");
+        ensure!(embeds.contains_key(rel)&&!rows.contains_key(rel),"Resource must match one actual embed: {rel}");
         let dest=target(&root,rel,false)?;ensure!(within(&dest,&assets)?,"Resource outside asset root");
         let h=hash(&r["expected_source_sha256"])?;
         let expected=prior(r.get("expected_existing_sha256").context("Explicit prior hash or null")?)?;
@@ -343,9 +384,13 @@ fn commit_with_source(opt:CommitOptions<'_>,source:Option<&Value>,mut progress:i
         ensure!(fs::metadata(path(&source["path"])?)?.len()>0,"Empty resource");
         rows.insert(rel.into(),json!({"relative_path":rel,"source":source,"expected_sha256":h,"before":current,"action":if expected.is_some(){"reuse"}else{"create"}}));
     }
-    ensure!(rows.keys().eq(embeds.iter()),"Every actual embed needs explicit resource disposition");
+    let missing: Vec<_> = embeds.iter().filter(|(rel, _)| !rows.contains_key(*rel)).collect();
+    ensure!(missing.is_empty(),"Every actual embed needs explicit resource disposition: {missing:?}");
     if let Some(binding)=source{
         let published=verify_source_publication(&root,binding)?;
+        let sequence = occurrences.iter().map(|(path, _)| path).collect::<Vec<_>>();
+        ensure!(published["embed_sequence"] == json!(sequence),
+            "Translated note media order or occurrence count differs from the published source");
         let resources=published["resources"].as_array().context("Source resource list")?;
         ensure!(resources.len()==rows.len(),"Translated note media differ from the published source");
         for asset in resources{
@@ -384,6 +429,7 @@ fn commit_with_source(opt:CommitOptions<'_>,source:Option<&Value>,mut progress:i
             }
             progress(i+1,rows.len()+1,"publish actual resource");
         }
+        let resources = plan["resources"].as_array().context("Transaction resource list")?;
         for(rel,r)in &rows{verify_prior(&target(&root,rel,false)?,Some(hash(&r["expected_sha256"])?))?;}
         ensure!(check_ledger::bind_file(&cp)?==cb,"Candidate changed before note publication");
         verify_source()?;
@@ -393,11 +439,12 @@ fn commit_with_source(opt:CommitOptions<'_>,source:Option<&Value>,mut progress:i
         journal(&tx.join("note-applied.json"),&after)?;
         let readback=properties::audit_write(&cp,&dest)?;
         ensure!(readback["checks"]["WRITE-A04"]["status"]=="passed"&&readback["checks"]["WRITE-A05"]["status"]=="passed","Actual readback audit failed");
-        for(rel,r)in &rows{verify_prior(&target(&root,rel,false)?,Some(hash(&r["expected_sha256"])?))?;}
+        let (verified_embeds, embed_sequence) = verify_readback_embeds(&root, &assets, &dest, opt.candidate_sha, resources, require_wiki)?;
         verify_source()?;
         progress(rows.len()+1,rows.len()+1,"read back actual note and assets");
         Ok(json!({"schema_version":1,"status":"verified_file_write","transaction":pb,"backup_directory":path_text(&tx)?,"note":after,
-            "created_resources":created,"reused_resources":reused,"readback":readback,"scope":opt.scope,
+            "created_resources":created,"reused_resources":reused,"readback":readback,"verified_embeds":verified_embeds,"embed_sequence":embed_sequence,
+            "obsidian_rendering":"not_assessed","scope":opt.scope,
             "full_workflow_accepted":false,"source_fidelity":"not_assessed","zotero_note_status":"not_requested","boundary":TX_BOUNDARY}))
     })();
     let(mut receipt,name)=match result{
@@ -572,7 +619,8 @@ fn rewrite_embed_links(text:&str,rewrites:&BTreeMap<String,String>)->Result<Stri
                 if let Some((ds,de,angle))=crate::syntax::image_destination_span(&vis,&link){
                     let oa=orig_off.remap(&vis_off,ds);
                     let ob=orig_off.remap(&vis_off,de);
-                    let encoded=if !angle&&new_rel.contains(char::is_whitespace){new_rel.replace(' ',"%20")}else{new_rel.clone()};
+                    let encoded=new_rel.replace('%', "%25");
+                    let encoded=if !angle{encoded.replace(' ',"%20")}else{encoded};
                     edits.push((oa,ob,encoded));
                 }
             }
@@ -580,8 +628,7 @@ fn rewrite_embed_links(text:&str,rewrites:&BTreeMap<String,String>)->Result<Stri
         for cap in wiki_img.captures_iter(&vis){
             if crate::syntax::escaped(&vis,cap.get(0).unwrap().start()){continue;}
             let m=cap.get(1).unwrap();
-            let decoded=percent_encoding::percent_decode_str(m.as_str()).decode_utf8()?.into_owned();
-            if let Some(new_rel)=rewrites.get(&decoded){
+            if let Some(new_rel)=rewrites.get(m.as_str()){
                 let oa=orig_off.remap(&vis_off,m.start());
                 let ob=orig_off.remap(&vis_off,m.end());
                 edits.push((oa,ob,new_rel.clone()));
@@ -670,14 +717,7 @@ fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,mut progress
             actual.as_ref().and_then(|v|v["sha256"].as_str()).unwrap_or("absent")
         ))),
     }
-    let inv=inventory::inspect(&text)?;
-    let mut embeds=BTreeMap::<String,Vec<usize>>::new();
-    for(href,line,_)in inv.resources{
-        let decoded=percent_encoding::percent_decode_str(&href).decode_utf8()?.into_owned();
-        ensure!(!decoded.contains(['#','?']),"Use actual vault-relative embed resource paths, not fragments or query parameters");
-        relative(&decoded)?;
-        embeds.entry(decoded).or_default().push(line);
-    }
+    let embeds=group_embed_lines(&embed_occurrences(&text,source.is_some())?);
     let can_rewrite=source.is_none()&&!has_crlf&&findings.is_empty();
     let mut used_rels:BTreeSet<String>=embeds.keys().cloned().collect();
     let mut rewrites=BTreeMap::<String,String>::new();
@@ -776,10 +816,8 @@ fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,mut progress
     }
     if findings.is_empty() && !rewrites.is_empty(){
         let rewritten_text=rewrite_embed_links(&text,&rewrites)?;
-        let post_inv=inventory::inspect(&rewritten_text)?;
-        for(rem_href,_,_)in &post_inv.resources{
-            let decoded=percent_encoding::percent_decode_str(rem_href).decode_utf8()?.into_owned();
-            ensure!(!rewrites.contains_key(&decoded),"Failed to rewrite all instances of conflicting asset {decoded}");
+        for(path,_)in embed_occurrences(&rewritten_text, false)?{
+            ensure!(!rewrites.contains_key(&path),"Failed to rewrite all instances of conflicting asset {path}");
         }
         // An immutable pipeline output may also be supplied directly as the candidate.
         let staged=rr.join(format!("z2o-rewritten-{}.md",files::digest(rewritten_text.as_bytes())));
@@ -893,15 +931,11 @@ fn verify_edition_publication(vault: &Path, binding: &Value, role: &str, source:
     let literature=target(&root,plan["literature_relative"].as_str().context("Source note root")?,true)?;
     ensure!(within(&note,&literature)?&&!within(&note,&assets)?&&!directory_identity(&literature)?.starts_with(directory_identity(&assets)?),"Original source note outside its publication scope");
     let resources=plan["resources"].as_array().context("Source resource list")?;
-    for row in resources{
-        let dst=target(&root,row["relative_path"].as_str().context("Source media path")?,false)?;
-        ensure!(within(&dst,&assets)?,"Source publication media scope changed");
-        verify_prior(&dst,Some(hash(&row["expected_sha256"]) ?))?;
-    }
+    let (verified_embeds, embed_sequence) = verify_readback_embeds(&root, &assets, &note, hash(&result["note"]["sha256"])?, resources, true)?;
     let snapshot=&plan["candidate_copy"];
     ensure!(snapshot["sha256"]==result["note"]["sha256"],"Published source snapshot differs from the note");
     bounded(&path(&snapshot["path"])?,hash(&snapshot["sha256"])?)?;
-    Ok(json!({"status":"source_published","note":result["note"],"literature_relative":plan["literature_relative"],"translation_input":snapshot,"receipt":binding,"resources":resources}))
+    Ok(json!({"status":"source_published","note":result["note"],"literature_relative":plan["literature_relative"],"translation_input":snapshot,"receipt":binding,"resources":resources,"verified_embeds":verified_embeds,"embed_sequence":embed_sequence}))
 }
 pub(crate) fn start_translation(vault: &Path, binding: &Value) -> Result<Value> {
     let mut verified = verify_source_publication(vault, binding)?;
@@ -931,11 +965,50 @@ pub(crate) fn bound_translation_source(binding: &Value) -> Result<String> {
 }
 
 pub(crate) fn verify_translation_math(original: &str, translated: &str) -> Result<()> {
-    let original = bilingual_structure(original)?;
-    let translated = bilingual_structure(translated)?;
-    ensure!(original["inline_formulas"] == translated["inline_formulas"]
-        && original["display_formulas"] == translated["display_formulas"],
-        "Translated candidate changes math content or moves it between logical blocks");
+    let mut original_locations = MathLocations::default();
+    let mut translated_locations = MathLocations::default();
+    let original = bilingual_structure(original, &mut original_locations)?;
+    let translated = bilingual_structure(translated, &mut translated_locations)?;
+    let blocks: BTreeSet<_> = original_locations.inline.keys()
+        .chain(translated_locations.inline.keys()).copied().collect();
+    for block in blocks {
+        let before = original_locations.inline.get(&block).map_or(&[][..], Vec::as_slice);
+        let after = translated_locations.inline.get(&block).map_or(&[][..], Vec::as_slice);
+        for index in 0..before.len().max(after.len()) {
+            let expected = before.get(index);
+            let actual = after.get(index);
+            if expected.map(|row| &row.0) != actual.map(|row| &row.0) {
+                let location = |row: Option<&(String, usize)>| row.map_or_else(|| "absent".into(),
+                    |(formula, line)| format!("line {line} {formula:?}"));
+                let kind = original["structure"].get(block - 1).or_else(|| translated["structure"].get(block - 1))
+                    .and_then(Value::as_str).unwrap_or("unknown");
+                anyhow::bail!("Inline formula difference in logical block {block} ({kind}), comparison position {}: source {}, translation {}",
+                    index + 1, location(expected), location(actual));
+            }
+        }
+    }
+    let before = original["display_formulas"].as_array().context("Source display formulas")?;
+    let after = translated["display_formulas"].as_array().context("Translation display formulas")?;
+    for index in 0..before.len().max(after.len()) {
+        let expected = original_locations.display.get(index);
+        let actual = translated_locations.display.get(index);
+        if before.get(index) != after.get(index) || expected.map(|position| position.0) != actual.map(|position| position.0) {
+            let location = |position: Option<&(usize, usize, usize)>| position.map_or_else(|| "absent".into(),
+                |(block, start, end)| format!("after logical block {block}, lines {start}–{end}"));
+            anyhow::bail!("Display formula difference at position {}: source {}, translation {}",
+                index + 1, location(expected), location(actual));
+        }
+    }
+    let cells: BTreeSet<_> = original_locations.table_cells.keys()
+        .chain(translated_locations.table_cells.keys()).collect();
+    for &(table, sheet, row, column) in cells {
+        let key = (table, sheet, row, column);
+        let before = original_locations.table_cells.get(&key);
+        let after = translated_locations.table_cells.get(&key);
+        ensure!(before == after,
+            "Rich Table formula or value difference at table {table}, sheet {sheet}, row {row}, column {column}: source table line {:?} {before:?}, translation table line {:?} {after:?}",
+            original_locations.table_lines.get(table - 1), translated_locations.table_lines.get(table - 1));
+    }
     Ok(())
 }
 
@@ -983,7 +1056,7 @@ pub(crate) fn verify_translation_affiliations(original: &str, translated: &str) 
 #[test]
 fn translated_affiliations_keep_source_wording() {
     let marker = concat!("$", "{}^{1}$");
-    let original = format!("# Article\n\nAn Author\n\n{marker} Research Institute, Jülich\n\n## Abstract\n");
+    let original = format!("# Article\n\nAn Author\n\n{marker} Research Institute, Jülich\n\n## 1 Abstract\n");
     assert!(verify_translation_affiliations(&original,
         &original.replace("Research Institute", "Research  Institute")).is_ok());
     assert!(verify_translation_affiliations(&original,
@@ -997,8 +1070,95 @@ fn translated_affiliations_keep_source_wording() {
         &supplement.replace("Example Institute", "示例研究所")).is_err());
 }
 
-fn bilingual_structure(text: &str) -> Result<Value> {
+#[derive(Default)]
+struct MathLocations {
+    inline: BTreeMap<usize, Vec<(String, usize)>>,
+    display: Vec<(usize, usize, usize)>,
+    table_cells: BTreeMap<(usize, usize, usize, usize), Vec<String>>,
+    table_lines: Vec<usize>,
+}
+
+fn collect_table_math(tables: &[(usize, Value)], locations: &mut MathLocations) -> Result<()> {
+    let inline = crate::translation_math::inline_regex()?;
+    let display = regex::Regex::new(r"(?s)\$\$[^$]*[\r\n][^$]*\$\$")?;
+    let number = r"[+−-]?(?:[0-9]{1,3}(?:[ \u{a0}\u{202f}][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)*(?:[eE][+−-]?[0-9]+)?[%％]?";
+    let variable = r"[A-Za-z\p{Greek}]";
+    let operand = format!(r"(?:{number}|{variable}\p{{No}}*)");
+    let operators = r"(?:<=|>=|!=|[+−–*/×÷±=≠≈≤≥<>∝≡^\-])";
+    let plain_math = fancy_regex::Regex::new(&format!(
+        r"(?<![A-Za-z\p{{Greek}}\p{{N}}])(?:{operand}(?:\s*{operators}\s*{operand})+|{variable}\p{{No}}+)(?![A-Za-z\p{{Greek}}\p{{N}}])|{number}|\p{{No}}+"
+    ))?;
+    let signature = |value: &Value| -> Result<Vec<String>> {
+        let mut math = Vec::new();
+        if let Some(text) = value.as_str() {
+            let record_plain = |fragment: &str, math: &mut Vec<String>| -> Result<()> {
+                for found in plain_math.find_iter(fragment) {
+                    math.push(found?.as_str().chars().filter(|ch| !ch.is_whitespace()).collect());
+                }
+                Ok(())
+            };
+            let mut spans = Vec::new();
+            for formula in display.find_iter(text) {
+                spans.push(formula.range());
+            }
+            for formula in inline.find_iter(text) {
+                let formula = formula?;
+                if !spans.iter().any(|span| formula.start() < span.end && formula.end() > span.start) {
+                    spans.push(formula.range());
+                }
+            }
+            spans.sort_unstable_by_key(|span| span.start);
+            let mut cursor = 0;
+            for span in spans {
+                record_plain(&text[cursor..span.start], &mut math)?;
+                cursor = span.end;
+                math.push(text[span].to_owned());
+            }
+            record_plain(&text[cursor..], &mut math)?;
+        } else if value.is_number() || value.is_boolean() {
+            math.push(value.to_string());
+        }
+        Ok(math)
+    };
+    for (table, (line, data)) in tables.iter().enumerate() {
+        locations.table_lines.push(*line);
+        let sheets = if data["version"] == 3 {
+            data["sheets"].as_array().context("Rich Table sheets")?.iter().collect::<Vec<_>>()
+        } else {
+            vec![data]
+        };
+        for (sheet, data) in sheets.into_iter().enumerate() {
+            let columns = data["columns"].as_array().context("Rich Table columns")?;
+            let rows = data["rows"].as_array().context("Rich Table rows")?;
+            let mut column_numbers = BTreeMap::new();
+            let mut record = |row: usize, column: usize, value: &Value| -> Result<()> {
+                let math = signature(value)?;
+                if !math.is_empty() {
+                    locations.table_cells.insert((table + 1, sheet + 1, row, column), math);
+                }
+                Ok(())
+            };
+            for (column, value) in columns.iter().enumerate() {
+                let id = value["id"].as_str().context("Rich Table column ID")?;
+                ensure!(column_numbers.insert(id, column + 1).is_none(), "Duplicate Rich Table column ID {id}");
+                record(0, column + 1, &value["name"])?;
+            }
+            for (row, value) in rows.iter().enumerate() {
+                if let Some(cells) = value["cells"].as_object() {
+                    for (column, value) in cells {
+                        let column = *column_numbers.get(column.as_str()).context("Rich Table cell column ID")?;
+                        record(row + 1, column, value)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Value> {
     let inventory = crate::inventory::inspect(text)?;
+    collect_table_math(&inventory.rich_tables, locations)?;
     let counts = ["figures", "images", "equations", "tables", "bibliography"]
         .map(|key| (key, inventory.counts.get(key).copied().unwrap_or_default()))
         .into_iter().collect::<BTreeMap<_, _>>();
@@ -1011,7 +1171,6 @@ fn bilingual_structure(text: &str) -> Result<Value> {
     let mut prose = false;
     let mut structure = Vec::new();
     let mut footers = Vec::new();
-    let mut inline_formulas = BTreeMap::<usize, Vec<String>>::new();
     let inline_math = crate::translation_math::inline_regex()?;
     let display_ranges: BTreeMap<_, _> = inventory.events.iter().flat_map(|(end, events)| {
         events.iter().filter_map(move |(kind, start)| (*kind == "formula").then_some((*start, *end)))
@@ -1044,8 +1203,8 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             heading_ids.insert(title, outline.len());
             structure.push(format!("h{level}"));
             for formula in inline_math.find_iter(raw) {
-                inline_formulas.entry(structure.len()).or_default()
-                    .push(formula?.as_str().to_owned());
+                locations.inline.entry(structure.len()).or_default()
+                    .push((formula?.as_str().to_owned(), number));
             }
             // The renderer emits an optional translation on the next line,
             // followed by the blank line separating the author block.
@@ -1075,6 +1234,7 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             if let Some(formula_lines) = source_lines.get(index..display_end) {
                 display_formulas.push(formula_lines.iter().map(|line| line.trim_end())
                     .collect::<Vec<_>>().join("\n"));
+                locations.display.push((structure.len(), number, display_end));
             }
             prose = false;
             continue;
@@ -1095,13 +1255,14 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             prose = true;
         }
         for formula in inline_math.find_iter(raw) {
-            inline_formulas.entry(structure.len()).or_default()
-                .push(formula?.as_str().to_owned());
+            locations.inline.entry(structure.len()).or_default()
+                .push((formula?.as_str().to_owned(), number));
         }
     }
-    for formulas in inline_formulas.values_mut() {
+    let inline_formulas: BTreeMap<_, _> = locations.inline.iter_mut().map(|(block, formulas)| {
         formulas.sort_unstable();
-    }
+        (*block, formulas.iter().map(|(formula, _)| formula.as_str()).collect::<Vec<_>>())
+    }).collect();
     let targets = inventory.targets.iter().filter(|(_, _, line)| !omitted.contains(line))
         .map(|(kind, target, _)| {
             if *kind == "heading" {
@@ -1111,14 +1272,16 @@ fn bilingual_structure(text: &str) -> Result<Value> {
             }
         }).collect::<Vec<_>>();
     let videos = inventory.resources.iter().filter_map(|(href, _, _)| {
-        let href = percent_encoding::percent_decode_str(href).decode_utf8_lossy();
         let extension = href.rsplit_once('.')?.1.to_ascii_lowercase();
         matches!(extension.as_str(), "mp4" | "webm" | "mov" | "m4v" | "avi" | "mkv")
             .then(|| href.replace('\\', "/"))
     }).collect::<std::collections::BTreeSet<_>>();
     Ok(json!({"anchors":inventory.anchors.keys().collect::<Vec<_>>(), "counts":counts,
         "dimensions":inventory.dimensions, "structure":structure, "targets":targets, "footers":footers,
-        "inline_formulas":inline_formulas, "display_formulas":display_formulas,"video_resources":videos}))
+        "inline_formulas":inline_formulas, "display_formulas":display_formulas,
+        "display_formula_blocks":locations.display.iter().map(|position| position.0).collect::<Vec<_>>(),
+        "table_math":locations.table_cells.iter().collect::<Vec<_>>(),
+        "video_resources":videos}))
 }
 
 fn verify_zotero_footer(note: &str, translated: bool, legacy_readback: bool) -> Result<&str> {
@@ -1142,23 +1305,34 @@ fn verify_zotero_footer(note: &str, translated: bool, legacy_readback: bool) -> 
 pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -> Result<Value> {
     let original = verify_source_publication(vault, source)?;
     let translation = verify_edition_publication(vault, translated, "translated_note", Some(source))?;
+    fn media(verified: &Value) -> Result<BTreeMap<&str, &str>> {
+        verified["verified_embeds"].as_array().context("Verified edition embeds")?.iter().map(|row| {
+            Ok((row["relative_path"].as_str().context("Verified media path")?, hash(&row["sha256"])?))
+        }).collect()
+    }
     fn structure(verified: &Value, translated: bool) -> Result<Value> {
         let note = &verified["note"];
         let (bytes, _) = bounded(&path(&note["path"])?, hash(&note["sha256"])?)?;
         let note = std::str::from_utf8(&bytes)?;
         let errors = crate::validate::validate_note(note).into_iter()
-            .filter(|f| matches!(f.code, "MATH_DOUBLE_SUPERSCRIPT" | "INVALID_SECTION_ANCHOR" | "INVALID_SECTION_LINK"))
+            .filter(|f| matches!(f.code, "MATH_DOUBLE_SUPERSCRIPT" | "INVALID_SECTION_ANCHOR" | "INVALID_SECTION_LINK" | "HEADING_SECTION_NUMBER"))
             .collect::<Vec<_>>();
         ensure!(errors.is_empty(), "Invalid published formula or section link: {errors:?}");
         verify_zotero_footer(note, translated, true)?;
-        bilingual_structure(note)
+        bilingual_structure(note, &mut MathLocations::default())
     }
     let original_structure = structure(&original, false)?;
     let translation_structure = structure(&translation, true)?;
+    let same_media = media(&original)? == media(&translation)?;
+    let same_sequence = original["embed_sequence"] == translation["embed_sequence"];
     Ok(json!({
-        "status": if original_structure == translation_structure { "verified" } else { "structure_mismatch" },
+        "status": if original_structure == translation_structure && same_media && same_sequence { "verified" } else { "structure_mismatch" },
         "source_note":original["note"], "translated_note":translation["note"],
         "source_structure":original_structure, "translation_structure":translation_structure,
+        "source_embeds":original["verified_embeds"], "translation_embeds":translation["verified_embeds"],
+        "source_embed_sequence":original["embed_sequence"], "translation_embed_sequence":translation["embed_sequence"],
+        "matching_embed_sequence":same_sequence,
+        "matching_media_paths_and_hashes":same_media, "obsidian_rendering":"not_assessed",
         "source_fidelity":"not_assessed"
     }))
 }
@@ -1265,6 +1439,14 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
         md.push_str(&format!("- 目标笔记：`{target_path}`\n"));
         md.push_str(&format!("- 笔记 SHA-256：`{note_sha256}`\n"));
         md.push_str(&format!("- 新建附件数：{created_count}，复用附件数：{reused_count}\n"));
+        if let Some(embeds) = commit_res["verified_embeds"].as_array() {
+            for embed in embeds {
+                md.push_str(&format!("- 附件 `{}`（笔记行 {}）SHA-256 `{}`\n",
+                    embed["relative_path"].as_str().context("Verified embed path")?, embed["lines"],
+                    hash(&embed["sha256"])?));
+            }
+        }
+        md.push_str("- Obsidian 客户端渲染：待人工确认。\n");
         if let Some(bk_dir)=commit_res["backup_directory"].as_str(){
             md.push_str(&format!("- 事务备份目录：`{bk_dir}`\n"));
         }
@@ -1286,6 +1468,9 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
         "target_path":target_path,
         "note_sha256":note_sha256,
         "resource_counts":{"created":created_count,"reused":reused_count},
+        "verified_embeds":commit_res["verified_embeds"],
+        "embed_sequence":commit_res["embed_sequence"],
+        "obsidian_rendering":"not_assessed",
         "candidate_rewritten":plan["candidate_rewritten"],
         "rewritten_assets":plan["rewritten_assets"],
         "commit":commit_res,
@@ -1298,6 +1483,28 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
 #[cfg(test)]
 mod tests{
     #[test]
+    fn wiki_embeds_preserve_literal_path_order_and_repeats() {
+        let note = "![[media/a%20b.png|200]] ![[media/b.png]] ![[media/a%20b.png]]\n![other](media/a%20b.png)\n";
+        let occurrences = super::embed_occurrences(note, false).unwrap();
+        assert_eq!(occurrences, [
+            ("media/a%20b.png".to_owned(), 1), ("media/b.png".to_owned(), 1),
+            ("media/a%20b.png".to_owned(), 1), ("media/a b.png".to_owned(), 2),
+        ]);
+        assert_eq!(super::group_embed_lines(&occurrences)["media/a%20b.png"], [1, 1]);
+        assert!(super::embed_occurrences(note, true).is_err());
+    }
+
+    #[test]
+    fn publication_fails_for_unparsed_embeds_and_ignores_quoted_syntax() {
+        for note in ["![Figure][asset]\n\n[asset]: media/a.png\n", "<img src=\"media/a.png\">\n"] {
+            let error = super::embed_occurrences(note, false).unwrap_err().to_string();
+            assert!(error.contains("(1, 1)"), "{error}");
+        }
+        let literal = "`![Figure][asset]`\n```text\n<img src=\"media/a.png\">\n```\n<!-- ![[media/missing.png]] -->\n";
+        assert!(super::embed_occurrences(literal, true).unwrap().is_empty());
+    }
+
+    #[test]
     fn math_checks_heading_reordering_and_block_boundaries() {
         let original = "# Paper\n\n## Heading $h$\n\nOne $a$ and $$b$$ and $a$.\n\nTwo $c$.\n";
         let reordered = "# Paper\n\n## Heading $h$\n\nOne $$b$$ and $a$ and $a$.\n\nTwo $c$.\n";
@@ -1305,6 +1512,45 @@ mod tests{
         assert!(super::verify_translation_math(original, &reordered.replace("$h$", "$q$")).is_err());
         let moved = reordered.replace("and $a$.", ".").replace("Two $c$.", "Two $c$ and $a$.");
         assert!(super::verify_translation_math(original, &moved).is_err());
+    }
+
+    #[test]
+    fn display_math_interprets_paragraph_boundaries_independently_of_line_numbers() {
+        let original = "# Paper\n\n## Abstract\n\nParagraph A.\n\n$$\nx=1\n$$\n\nParagraph B.\n";
+        let unchanged = "# Paper\n\n## 摘要\n\n第一段正文\n换行继续。\n\n$$\nx=1\n$$\n\n第二段正文。\n";
+        super::verify_translation_math(original, unchanged).unwrap();
+        let moved = "# Paper\n\n## 摘要\n\n第一段正文\n换行继续。\n\n第二段正文。\n\n$$\nx=1\n$$\n";
+        let error = super::verify_translation_math(original, moved).unwrap_err().to_string();
+        assert!(error.contains("source after logical block 3, lines 7–9")
+            && error.contains("translation after logical block 4, lines 10–12"), "{error}");
+    }
+
+    #[test]
+    fn translation_math_checks_rich_table_cell_positions_and_values() {
+        fn note(header: &str, first: &str, second: &str, third: &str) -> String {
+            let data = serde_json::json!({
+                "version": 2, "locked": true, "theme": "grid",
+                "columns": [{"id":"a", "name":header}, {"id":"b", "name":"$y$"}, {"id":"c", "name":"Value"}],
+                "rows": [{"id":"r1", "cells":{"a":first, "b":second, "c":third}}]
+            });
+            format!("# Paper\n\n## Results\n\n{}", crate::yaml_emit::rich_table(&data, "tbl-1", true, "\n").unwrap())
+        }
+        let original = note("Source formula", "Result $x^2$", "Fit: x² = 12.5; estimated.", "Mean: 12 ± 3");
+        let translated = note("公式", "结果 $x^2$", "拟合（x²=12.5），估算值。", "均值：12±3");
+        super::verify_translation_math(&original, &translated).unwrap();
+        for (candidate, column) in [
+            (note("公式", "结果 $x^3$", "x² = 12.5", "12 ± 3"), 1),
+            (note("公式", "结果 $x^2$", "x³ = 12.5", "12 ± 3"), 2),
+            (note("公式", "结果 $x^2$", "y² = 12.5", "12 ± 3"), 2),
+            (note("公式", "结果 $x^2$", "x² ≠ 12.5", "12 ± 3"), 2),
+            (note("公式", "结果 $x^2$", "x² = 12.6", "12 ± 3"), 2),
+            (note("公式", "结果 $x^2$", "x² = 12.5", "3 ± 12"), 3),
+            (note("公式", "标签", "x² = 12.5", "12 ± 3；结果 $x^2$"), 1),
+        ] {
+            let error = super::verify_translation_math(&original, &candidate).unwrap_err().to_string();
+            assert!(error.contains(&format!("table 1, sheet 1, row 1, column {column}"))
+                && error.contains("table line Some(5)"), "{error}");
+        }
     }
 
     #[test]
@@ -1319,15 +1565,16 @@ mod tests{
     fn bilingual_structure_ignores_translation_extras_but_checks_dropped_sections() {
         let source = "# Original\n\nAuthor\n\n## First\n\n[Next](#Second) here.\n\n- Item\n\n## Second\n\nParagraph. ^p2\n\n---\n\n## [Zotero Item](zotero://select/library/items/ABC12345)\n";
         let translated = "# Original\n中文译名\n\nAuthor\n\n## 第一\n\n[下一节](#第二) 正文。\n\n> 译注：补充说明\n> 续行\n\n- 列表项\n\n## 第二\n\n第二节。 ^p2\n\n---\n\n## [Zotero原条目](zotero://select/library/items/ABC12345)\n";
-        let expected = super::bilingual_structure(source).unwrap();
-        assert_eq!(super::bilingual_structure(translated).unwrap(), expected);
+        let structure = |text: &str| super::bilingual_structure(text, &mut super::MathLocations::default()).unwrap();
+        let expected = structure(source);
+        assert_eq!(structure(translated), expected);
         for changed in [
             translated.replace("## 第二", "### 第二"),
             translated.replace("- 列表项\n\n", ""),
             translated.replace("## 第二\n\n第二节。 ^p2\n\n", ""),
             translated.replace("[下一节](#第二)", "下一节"),
         ] {
-            assert_ne!(super::bilingual_structure(&changed).unwrap(), expected);
+            assert_ne!(structure(&changed), expected);
         }
     }
 
@@ -1370,8 +1617,14 @@ mod tests{
         let receipt=journal(&tmp.path().join("write-receipt.json"),&json!({"status":"verified_file_write",
             "scope":"source_note","transaction":transaction,"note":note})).unwrap();
         assert_eq!(verify_source_publication(&vault,&receipt).unwrap()["translation_input"],copy);
+        let verified = verify_source_publication(&vault, &receipt).unwrap();
+        assert_eq!(verified["verified_embeds"][0]["lines"], json!([1]));
+        let error = verify_readback_embeds(&vault, &vault.join("media"), &vault.join("source/paper.md"),
+            hash(&note["sha256"]).unwrap(), &resources[..1], true).unwrap_err().to_string();
+        assert!(error.contains("media/videoS1.mp4") && error.contains("[2]"), "{error}");
         fs::write(vault.join("media/videoS1.mp4"),b"edited").unwrap();
-        assert!(verify_source_publication(&vault,&receipt).is_err());
+        let error = verify_source_publication(&vault,&receipt).unwrap_err().to_string();
+        assert!(error.contains("media/videoS1.mp4") && error.contains("[2]"), "{error}");
         fs::write(vault.join("media/videoS1.mp4"),b"media/videoS1.mp4").unwrap();
         fs::write(vault.join("source/paper.md"),b"manual edit").unwrap();
         assert!(verify_source_publication(&vault,&receipt).is_err());

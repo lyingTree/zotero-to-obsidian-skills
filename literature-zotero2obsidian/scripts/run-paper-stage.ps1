@@ -7,7 +7,8 @@
   Wraps the registered operations used by one paper workflow:
     preflight -> prepare -> crop -> check -> publish
 
-  Preflight allocates a paper workspace under <ProjectRoot>/.z2o_work. Each
+  Preflight allocates a paper workspace under <ProjectRoot>/.z2o_work
+  after identifying the Zotero item. Each
   invocation records its receipts in a unique subdirectory of that workspace,
   writes the exact request JSON, runs `z2o invoke --output result.json`, and
   never reads an earlier stage result implicitly. A failing request stops the
@@ -97,12 +98,16 @@ function Get-RegionSignature($Region) {
 
 function Stop-Stage([string]$Message) {
     $payload = [ordered]@{ stage = $Stage; status = 'error'; error = $Message }
+    if ($script:StageFailure) {
+        $payload.code = $script:StageFailure.code
+        $payload.detail = $script:StageFailure.detail
+    }
     if ($script:RunMeta) {
         $payload.run_id = $script:RunMeta.run_id
         $payload.requests = @($script:RunMeta.requests | ForEach-Object { $_.request_path })
         $payload.results = @($script:RunMeta.requests | ForEach-Object { $_.result_path })
     }
-    $payload | ConvertTo-Json -Depth 10
+    $payload | ConvertTo-Json -Depth 16
     exit 1
 }
 
@@ -131,24 +136,71 @@ try {
     }
     $workRoot = if ($WorkDir) { (Resolve-Path -LiteralPath $WorkDir).Path } else { $null }
 
-    $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+    $runId = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssfff', [Globalization.CultureInfo]::InvariantCulture) +
+        '-' + ([guid]::NewGuid().ToString('N').Substring(0, 12))
     $project = (Resolve-Path -LiteralPath $ProjectRoot).ProviderPath
-    $workspaceArgs = @('stage', 'workspace', $project, "$runId-$Stage")
-    if ($workRoot) { $workspaceArgs += $workRoot }
-    $workspace = & $runtimePath @workspaceArgs
-    if ($LASTEXITCODE -ne 0) { throw "Cannot allocate stage workspace under $project" }
-    $workspace = $workspace | ConvertFrom-Json -AsHashtable
-    $workRoot = [string](Get-Field $workspace 'work_dir')
-    $runRoot = [string](Get-Field $workspace 'stage_dir')
-    if (-not $workRoot -or -not $runRoot) { throw 'Runtime returned incomplete workspace paths' }
-    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($runRoot)) | Out-Null
-    New-Item -ItemType Directory -Path $runRoot | Out-Null
+    $preflightRequest = $null
+    $preflightResponse = $null
+    $preflightElapsed = 0
+    $workspaceArgs = $null
+    if ($Stage -eq 'preflight') {
+        $kwargs = [ordered]@{ create_work_dirs = $false }
+        foreach ($key in 'skill_root','query','item_key','zotero_storage_dir') {
+            $value = Get-Field $input $key
+            if ($null -ne $value) { $kwargs[$key] = $value }
+        }
+        $preflightRequest = [ordered]@{
+            schema_version = 1; operation = 'user_profile.preflight'; args = @(); kwargs = $kwargs
+        }
+    }
+    if ($Stage -eq 'preflight' -and -not $workRoot) {
+        $started = [DateTime]::UtcNow
+        $requestJson = $preflightRequest | ConvertTo-Json -Depth 40
+        $diagnostics = [IO.Path]::GetTempFileName()
+        try {
+            $response = if ($longWindowsPath) {
+                Invoke-Z2oExecutable $runtimePath @('invoke', '-') -InputText $requestJson -StderrFile $diagnostics
+            } else {
+                $requestJson | & $runtimePath invoke - 2> $diagnostics
+            }
+            if ($LASTEXITCODE -ne 0) {
+                $tail = (Get-Content -LiteralPath $diagnostics -Tail 14) -join "`n"
+                throw "z2o preflight failed with exit $LASTEXITCODE`n$tail"
+            }
+            $preflightDiagnostics = [IO.File]::ReadAllBytes($diagnostics)
+        } finally {
+            Remove-Item -LiteralPath $diagnostics
+        }
+        $preflightResponse = ($response | Out-String) | ConvertFrom-Json -AsHashtable
+        $preflightElapsed = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        $inspection = Get-Field (Get-Field $preflightResponse 'result') 'item_inspection'
+        $naming = Get-Field (Get-Field $preflightResponse 'result') 'naming_plan'
+        if (Get-Field $inspection 'item_key') {
+            $workspaceArgs = @('stage', 'workspace', $project, $runId, '--paper',
+                [string](Get-Field $naming 'year_token'), [string](Get-Field $naming 'first_author'))
+        }
+    } else {
+        $workspaceArgs = @('stage', 'workspace', $project, "$runId-$Stage", $workRoot)
+    }
+    $runRoot = $null
+    if ($workspaceArgs) {
+        $workspace = if ($longWindowsPath) { Invoke-Z2oExecutable $runtimePath $workspaceArgs } else { & $runtimePath @workspaceArgs }
+        if ($LASTEXITCODE -ne 0) { throw "Cannot allocate stage workspace under $project" }
+        $workspace = $workspace | ConvertFrom-Json -AsHashtable
+        $workRoot = [string](Get-Field $workspace 'work_dir')
+        $runRoot = [string](Get-Field $workspace 'stage_dir')
+        if (-not $workRoot -or -not $runRoot) { throw 'Runtime returned incomplete workspace paths' }
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($runRoot)) | Out-Null
+        New-Item -ItemType Directory -Path $runRoot | Out-Null
+    }
 
     if ($Stage -eq 'finish') {
         if (-not $Authorized) { throw 'finish requires explicit -Authorized' }
         $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
-        if ($LASTEXITCODE -ne 0 -or $checked.summary.mechanical_status -ne 'pass') {
-            throw ("Correct the candidate and retry finish: " + ($checked | ConvertTo-Json -Depth 12 -Compress))
+        if ($LASTEXITCODE -ne 0 -or $checked.summary.mechanical_status -ne 'pass' -or
+            -not $checked.summary.candidate_written) {
+            $script:StageFailure = @{ code='CHECK_BLOCKED'; detail=$checked }
+            throw 'Use the check result to locate and repair the blocker before retrying finish.'
         }
         $input['candidate_path'] = $checked.summary.candidate
         $input['acceptance_receipt'] = $checked.summary.receipt
@@ -157,7 +209,8 @@ try {
         Write-JsonFile $publishInput $input
         $published = (& $PSCommandPath -Stage publish -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $publishInput -Authorized | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $published.summary.status -ne 'verified_file_write') {
-            throw ("Publication incomplete: " + ($published | ConvertTo-Json -Depth 12 -Compress))
+            $script:StageFailure = @{ code='PUBLISH_BLOCKED'; detail=$published }
+            throw 'Review the publish result and verify the target state before retrying finish.'
         }
         [ordered]@{ stage='finish'; status='ok'; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary } | ConvertTo-Json -Depth 24
         exit 0
@@ -173,12 +226,17 @@ try {
 
     switch ($Stage) {
         'preflight' {
-            $kwargs = [ordered]@{ create_work_dirs = $false }
-            foreach ($key in 'skill_root','query','item_key','zotero_storage_dir') {
-                $value = Get-Field $input $key
-                if ($null -ne $value) { $kwargs[$key] = $value }
+            if ($preflightResponse) {
+                if ($runRoot) {
+                    $reqPath = Join-Path $runRoot 'request-preflight.json'
+                    $resPath = Join-Path $runRoot 'result-preflight.json'
+                    Write-JsonFile $reqPath $preflightRequest
+                    Write-JsonFile $resPath $preflightResponse
+                    [IO.File]::WriteAllBytes((Join-Path $runRoot 'stderr-preflight.log'), $preflightDiagnostics)
+                }
+            } else {
+                New-Request 'preflight' $preflightRequest.operation @() $preflightRequest.kwargs
             }
-            New-Request 'preflight' 'user_profile.preflight' @() $kwargs
         }
         'verify-pair' {
             foreach ($required in 'vault_root','source_publication','translation_publication') {
@@ -431,7 +489,13 @@ try {
 
     $script:RunMeta = [pscustomobject]@{ run_id = $runId; requests = @() }
     $results = [ordered]@{}
-    $totalMs = 0
+    $totalMs = $preflightElapsed
+    if ($preflightResponse) {
+        $results['preflight'] = Get-Field $preflightResponse 'result'
+        if ($runRoot) {
+            $script:RunMeta.requests += [pscustomobject]@{ request_path = $reqPath; result_path = $resPath }
+        }
+    }
     foreach ($entry in $requests) {
         $reqPath = Join-Path $runRoot "request-$($entry.suffix).json"
         $resPath = Join-Path $runRoot "result-$($entry.suffix).json"
@@ -482,16 +546,21 @@ try {
             $summary['asset_selection'] = Get-Field $r 'asset_selection'
             $summary['note_root_selection'] = Get-Field $r 'note_root_selection'
             $summary['naming_plan'] = Get-Field $r 'naming_plan'
+            $summary['item_key'] = Get-Field (Get-Field $r 'item_inspection') 'item_key'
+            $summary['search'] = Get-Field $r 'search'
+            $summary['item_inspection_error'] = Get-Field $r 'item_inspection_error'
+            $summary['zotero_probe'] = Get-Field $r 'zotero_probe'
+            $summary['workspace_status'] = if ($workRoot) { 'ready' } else { 'item_selection_required' }
             $summary['supplementary_candidates'] = Get-Field (Get-Field $r 'item_inspection') 'supplementary_candidates'
-            $summary['requires_user_confirmation'] = (Get-Field $sel 'requires_user_confirmation') -or (Get-Field $summary['asset_selection'] 'requires_user_confirmation') -or (Get-Field $summary['note_root_selection'] 'requires_user_confirmation')
+            $summary['requires_user_confirmation'] = (-not $workRoot) -or (Get-Field $sel 'requires_user_confirmation') -or (Get-Field $summary['asset_selection'] 'requires_user_confirmation') -or (Get-Field $summary['note_root_selection'] 'requires_user_confirmation')
             $summary['selection_status'] = Get-Field $sel 'status'
             $summary['selection_reason'] = Get-Field $sel 'reason'
             $summary['template_root'] = Get-Field $sel 'template_root'
             $summary['template'] = Get-Field (Get-Field $sel 'template') 'file'
-    $summary['template_source'] = Get-Field (Get-Field $sel 'template') 'source'
-    $mappedTemplates = @((Get-Field $sel 'templates') | Where-Object { $_.exists -eq $true })
-    $availableTemplates = @(Get-Field (Get-Field $sel 'template') 'available_templates')
-    $summary['usable_templates'] = if ($mappedTemplates.Count -gt 0) { $mappedTemplates.Count } else { $availableTemplates.Count }
+            $summary['template_source'] = Get-Field (Get-Field $sel 'template') 'source'
+            $mappedTemplates = @((Get-Field $sel 'templates') | Where-Object { $_.exists -eq $true })
+            $availableTemplates = @(Get-Field (Get-Field $sel 'template') 'available_templates')
+            $summary['usable_templates'] = if ($mappedTemplates.Count -gt 0) { $mappedTemplates.Count } else { $availableTemplates.Count }
             $summary['glossary'] = Get-Field (Get-Field $sel 'glossary') 'path'
             $summary['matched_templates'] = Get-Field $r 'matched_templates'
             $summary['config_selection'] = $sel
@@ -506,6 +575,7 @@ try {
             $summary['tex_markdown'] = Get-Field (Get-Field $r 'tex_clean_markdown') 'path'
             $summary['tex_structure'] = Get-Field (Get-Field $r 'tex_structure') 'path'
             $summary['visual_review_regions'] = Get-Field (Get-Field $r 'visual_review_regions') 'path'
+            $summary['engine_comparison'] = Get-Field $r 'engine_comparison'
             $summary['ocr_verify_sheet'] = Get-Field (Get-Field $r 'ocr_verify_sheet') 'path'
             $summary['crop_count'] = Get-Field $r 'crop_count'
             $summary['crop_batches'] = @(@(Get-Field $r 'crop_batches') | ForEach-Object { [string](Get-Field $_ 'path') })
@@ -547,7 +617,11 @@ try {
             $summary['review_prompts_total'] = Get-Field $s 'review_prompts_total'
             $summary['normalization_changes'] = Get-Field $s 'normalization_changes'
             $summary['normalization_unresolved'] = Get-Field $s 'normalization_unresolved'
+            $summary['unresolved_items'] = Get-Field $s 'unresolved_items'
+            $summary['unresolved_items_basis'] = Get-Field $s 'unresolved_items_basis'
+            $summary['issues'] = Get-Field $r 'issues'
             $summary['candidate'] = Get-Field (Get-Field $r 'published_candidate') 'path'
+            $summary['candidate_written'] = Get-Field (Get-Field $r 'published_candidate') 'written'
             $summary['receipt'] = Get-Field $r 'receipt'
             $summary['timings_ms'] = Get-Field $r 'timings_ms'
         }
@@ -562,6 +636,8 @@ try {
             $summary['reused_resources'] = @(Get-Field $commit 'reused_resources')
             $summary['backup_directory'] = Get-Field $commit 'backup_directory'
             $summary['readback'] = Get-Field $commit 'readback'
+            $summary['verified_embeds'] = Get-Field $commit 'verified_embeds'
+            $summary['obsidian_rendering'] = Get-Field $commit 'obsidian_rendering'
             $summary['scope'] = Get-Field $commit 'scope'
             $summary['publication_state'] = Get-Field $r 'publication_state'
             $summary['source_publication'] = Get-Field $r 'source_publication'
