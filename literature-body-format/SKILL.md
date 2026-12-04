@@ -1,6 +1,6 @@
 ---
 name: literature-body-format
-version: v2.1.12
+version: v2.1.13
 description: 规范 Obsidian 文献正文的标题层级、间距、加粗、段落、图表公式及参考文献编号。保留内容语义和既有锚点，不承担翻译或引用目标匹配。
 ---
 
@@ -47,7 +47,7 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 
 - [BODY-C01] 沿用第 7 步生成的题头。
 - [BODY-C02] 保留唯一的原题 H1。
-- [BODY-C03] 原文有摘要时使用独立一行的 `## 摘要` 标题。
+- [BODY-C03] 有摘要时使用独立标题。原文版照录源语言，如 `## Abstract`；译文版用 `## 摘要`。
 - [BODY-C04] 摘要节位于题头之后。
 - [BODY-C256] 摘要节位于正文之前。
 - [BODY-C05] 摘要首段紧接摘要标题下一行。
@@ -140,9 +140,9 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 - [BODY-C92] 图片行尾使用两个空格硬换行。
 - [BODY-C93] 图片题注紧接图片的下一行。
 - [BODY-C94] 图片 alt 只使用简短图号或留空。
-- [BODY-C95] 正文图片题注使用 `**图N：** 题注正文` 格式。
-- [BODY-C96] 补充图片题注使用 `**图SN：** 题注正文` 格式。
-- [BODY-C97] 题注只作直译。
+- [BODY-C95] 正文图题注保留源图号。原文版照录标签和题注，如 `**Figure N:** Caption`；译文版用 `**图N：** 题注正文`。
+- [BODY-C96] 补充图题注使用本版语言，如 `**Figure SN:**` 或 `**图SN：**`。
+- [BODY-C97] 译文版题注只作直译。
 - [BODY-C98] 原文面板问题的说明放在锚点之后。
 - [BODY-C99] 原文面板问题的说明使用独立一句事实性译注。
 - [BODY-C100] 行内图表调用保留正文形式。

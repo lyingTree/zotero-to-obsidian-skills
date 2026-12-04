@@ -939,6 +939,64 @@ pub(crate) fn verify_translation_math(original: &str, translated: &str) -> Resul
     Ok(())
 }
 
+pub(crate) fn verify_translation_affiliations(original: &str, translated: &str) -> Result<()> {
+    fn affiliations(text: &str) -> Vec<String> {
+        let lines = crate::inventory::visible(text.trim_start_matches('\u{feff}'), false);
+        let marker = concat!("$", "{}^{");
+        let mut entries = Vec::new();
+        let mut starts: Vec<_> = lines.iter().enumerate()
+            .filter_map(|(index, line)| crate::validate::heading(line).map(|_| index)).collect();
+        starts.push(lines.len());
+        for pair in starts.windows(2) {
+            let [start, end] = [pair[0], pair[1]];
+            let section = &lines[start + 1..end];
+            let numbered: Vec<_> = section.iter().filter_map(|line| {
+                let line = line.trim();
+                let line = line.strip_prefix('>').map(str::trim_start).unwrap_or(line);
+                let (number, name) = line.strip_prefix(marker)?.split_once("}$")?;
+                (!number.is_empty() && number.chars().all(|c| c.is_ascii_alphanumeric() || c == ',')
+                    && !name.trim().is_empty()).then(|| {
+                    format!("{number} {}", name.split_whitespace().collect::<Vec<_>>().join(" "))
+                })
+            }).collect();
+            if !numbered.is_empty() {
+                entries.extend(numbered);
+                continue;
+            }
+            if crate::validate::heading(&lines[start]).is_some_and(|(level, _)| level == 1) {
+                // In the rendered main header, the first blank separates the
+                // optional translated title from the author paragraph.
+                let paragraphs = section.split(|line| line.trim().is_empty());
+                if let Some(affiliation) = paragraphs.skip(1).filter(|p| !p.is_empty()).nth(1) {
+                    entries.extend(affiliation.iter().filter(|line| !line.trim_start().starts_with('>'))
+                        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ")));
+                }
+            }
+        }
+        entries
+    }
+    ensure!(affiliations(original) == affiliations(translated),
+        "Translated author affiliations must retain the source numbering and wording");
+    Ok(())
+}
+
+#[test]
+fn translated_affiliations_keep_source_wording() {
+    let marker = concat!("$", "{}^{1}$");
+    let original = format!("# Article\n\nAn Author\n\n{marker} Research Institute, Jülich\n\n## Abstract\n");
+    assert!(verify_translation_affiliations(&original,
+        &original.replace("Research Institute", "Research  Institute")).is_ok());
+    assert!(verify_translation_affiliations(&original,
+        &original.replace("Research Institute, Jülich", "于利希研究中心")).is_err());
+    let unnumbered = original.replace(&format!("{marker} "), "");
+    assert!(verify_translation_affiliations(&unnumbered,
+        &unnumbered.replace("Research Institute, Jülich", "于利希研究中心")).is_err());
+    let letter_marker = concat!("$", "{}^{a}$");
+    let supplement = format!("{original}\n## Supporting information\n\n{letter_marker} Example Institute\n");
+    assert!(verify_translation_affiliations(&supplement,
+        &supplement.replace("Example Institute", "示例研究所")).is_err());
+}
+
 fn bilingual_structure(text: &str) -> Result<Value> {
     let inventory = crate::inventory::inspect(text)?;
     let counts = ["figures", "images", "equations", "tables", "bibliography"]
@@ -1153,6 +1211,7 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
             ensure!(verify_zotero_footer(original, false, false)? == candidate_uri,
                 "Translated Zotero footer does not match the source item");
             verify_translation_math(original, candidate)?;
+            verify_translation_affiliations(original, candidate)?;
         }
         let receipt=receipt.context("Edition acceptance receipt")?;
         let result=crate::pipeline::read_json(receipt)?;

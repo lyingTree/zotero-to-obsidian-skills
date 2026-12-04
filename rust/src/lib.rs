@@ -581,7 +581,9 @@ pub fn invoke(request: Value) -> Result<Value> {
             let caption = string(&c.positional("caption")?,"caption")?;
             let display = c.option("display_number",Value::Null);
             let reason = c.option("original_number_reason",Value::Null);
-            c.finish()?; figures::supplement(&original,&caption,&display,&reason)?
+            let language = c.option("label_language",json!("zh"));
+            ensure!(matches!(language.as_str(), Some("en" | "zh")), "label_language must be en or zh");
+            c.finish()?; figures::supplement_in_language(&original,&caption,&display,&reason,language == "en")?
         }
         "source_url_inventory.scan_source_url_occurrences" | "source_url_inventory.source_url_coverage" => {
             let inventory = c.positional("inventory")?;
@@ -707,6 +709,11 @@ pub fn invoke(request: Value) -> Result<Value> {
             let strip_punct=c.option("strip_display_trailing_punctuation",json!(false)).as_bool().context("strip_display_trailing_punctuation must be boolean")?;
             let preserve_source_language=c.option("preserve_source_language",json!(false)).as_bool().context("preserve_source_language must be boolean")?;
             let source_publication=c.option("source_publication",Value::Null);
+            let source_title=c.option("source_title",Value::Null);
+            let source_title=if source_title.is_null(){None}else{
+                Some(source_title.as_str().filter(|title| !title.trim().is_empty())
+                    .context("source_title must be a nonempty string")?)
+            };
             let force_lf=c.option("force_lf",json!(write_to.is_some())).as_bool().context("force_lf must be boolean")?;
             let convert_tables=c.option("convert_markdown_tables",json!(false)).as_bool().context("convert_markdown_tables must be boolean")?;
             let compact=c.option("compact",json!(false)).as_bool().context("compact must be boolean")?;
@@ -714,7 +721,7 @@ pub fn invoke(request: Value) -> Result<Value> {
             c.finish()?;
             let (result,timings)=pipeline::process_with_timings(source.as_deref(),&plan,&content,&output,&contract,root.as_deref(),
                 pipeline::ProcessOptions{write_normalized_to:write_to.as_deref(),strip_display_trailing_punctuation:strip_punct,
-                    force_lf,convert_markdown_tables:convert_tables,preserve_source_language,
+                    force_lf,convert_markdown_tables:convert_tables,preserve_source_language,source_title,
                     source_publication:(!source_publication.is_null()).then_some(&source_publication)},preflight,
                 runtime_reports::throttled_progress)?;
             if compact && result["status"]!="needs_resources" {
@@ -750,7 +757,7 @@ pub fn invoke(request: Value) -> Result<Value> {
             c.finish()?;
             acceptance::accept_cached(&candidate,&contract,root.as_deref(),&rendering,
                 normalize::Options{preserve_source_language,strip_display_trailing_punctuation,normalize_line_endings,..Default::default()},
-                &mut acceptance::TextCache::default(),&mut serde_json::Map::new())?
+                None,&mut acceptance::TextCache::default(),&mut serde_json::Map::new())?
         }
         "docx_source_inventory.read_docx" | "docx_source_inventory.prepare_docx_source" => {
             let p=path(&c.positional("path")?)?;let id=string(&c.positional("source_id")?,"source_id")?;
@@ -1448,7 +1455,17 @@ pub fn invoke(request: Value) -> Result<Value> {
                 ensure!(std::fs::metadata(&candidate)?.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
                 let (bytes, _) = files::read_bound(&candidate)?;
                 ensure!(bytes.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
-                let linked = vault_library::link_zotero_references(std::str::from_utf8(&bytes)?, &report)?;
+                let linked = match vault_library::link_zotero_references(std::str::from_utf8(&bytes)?, &report) {
+                    Ok(linked) => linked,
+                    Err(error) => {
+                        if !output.is_null() {
+                            report["link_error"] = json!(error.to_string());
+                            runtime_reports::save_new_report(&path(&output)?, &report)
+                                .with_context(|| format!("Link insertion failed: {error}"))?;
+                        }
+                        return Err(error);
+                    }
+                };
                 let destination = path(&linked_output)?;
                 pipeline::ensure_outside_vault(&destination)?;
                 pipeline::publish(&destination, linked.as_bytes())?;

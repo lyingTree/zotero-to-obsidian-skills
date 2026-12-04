@@ -55,22 +55,30 @@ fn escape(s:&str)->String{
     result
 }
 pub fn supplement(original:&Value,caption:&str,display:&Value,reason:&Value)->Result<Value>{
+    supplement_in_language(original,caption,display,reason,false)
+}
+pub fn supplement_in_language(original:&Value,caption:&str,display:&Value,reason:&Value,english:bool)->Result<Value>{
     ensure!(!caption.is_empty()&&caption==caption.trim(),"caption must not have outer whitespace");
+    let label = |number: &str| if english { format!("**Figure {}:**", escape(number)) }
+        else { format!("**图{}：**", escape(number)) };
     if original.is_null(){
         let reason=string(reason,"original_number_reason")?;
         let display=number(display,"display_number")?;
         ensure!(display.to_lowercase().starts_with('s'),"generated SI navigation number requires S prefix");
         return Ok(json!({"original_number":null,"original_number_reason":reason,
             "display_number":display,"display_number_origin":"generated_navigation",
-            "caption":format!("**图{}：** {caption}（来源无图号）",escape(&display))}));
+            "caption":format!("{} {caption}{}", label(&display),
+                if english { " (unnumbered in source)" } else { "（来源无图号）" })}));
     }
     let original=number(original,"original_number")?;
     ensure!(reason.is_null(),"absence reason requires unnumbered source figure");
     let expected=if original.to_lowercase().starts_with('s'){original.clone()}else{format!("S{original}")};
     let display=if display.is_null(){expected.clone()}else{number(display,"display_number")?};
     ensure!(display==expected,"preserve the original number; only add one S prefix when absent");
-    let note=if display==original{String::new()}else{format!("（来源原号：{}）",escape(&original))};
+    let note=if display==original{String::new()}else if english {
+        format!(" (source number: {})",escape(&original))
+    }else{format!("（来源原号：{}）",escape(&original))};
     Ok(json!({"original_number":original,"display_number":display,
         "display_number_origin":if display==original{"source_literal"}else{"normalized_source"},
-        "caption":format!("**图{}：** {caption}{note}",escape(&display))}))
+        "caption":format!("{} {caption}{note}",label(&display))}))
 }

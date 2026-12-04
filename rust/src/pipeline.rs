@@ -408,6 +408,7 @@ pub(crate) fn ensure_outside_vault(dest:&Path)->Result<()>{
 #[derive(Clone,Copy,Debug,Default)]
 pub struct ProcessOptions<'a>{
     pub source_publication:Option<&'a Value>,
+    pub source_title:Option<&'a str>,
     pub preserve_source_language:bool,
     pub write_normalized_to:Option<&'a Path>,
     pub strip_display_trailing_punctuation:bool,
@@ -450,6 +451,9 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     if options.strip_display_trailing_punctuation{request["strip_display_trailing_punctuation"]=json!(true);}
     if options.force_lf{request["force_lf"]=json!(true);}
     if options.preserve_source_language{request["preserve_source_language"]=json!(true);}
+    let source_title = options.source_title.or_else(|| plan["units"].as_array()?.iter()
+        .find(|unit| unit["kind"] == "header")?["original_title"].as_str());
+    if let Some(title) = source_title { request["source_title"] = json!(title); }
     if let Some(binding)=options.source_publication{request["source_publication"]=binding.clone();}
     if options.convert_markdown_tables{request["convert_markdown_tables"]=json!(true);}
     let request_bytes=pretty(&request)?;let id=files::digest(&request_bytes);
@@ -513,6 +517,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
         let t=n["text"].as_str().context("normalized text")?;
         if let Some(original) = translation_source.as_deref() {
             crate::vault_publish::verify_translation_math(original, t)?;
+            crate::vault_publish::verify_translation_affiliations(original, t)?;
         }
         ensure!(fixed_point&&replay(s,&n["changes"])?==t,
             "Normalization failed replay or idempotence verification");
@@ -539,7 +544,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     let mut accept_detail=Map::new();
     let mut recheck_detail=Map::new();
     let audit=if normalized.is_some(){
-        let a=acceptance::accept_cached(&note,&contract,Some(&resource_root),&rendering,norm_opts,&mut text_cache,&mut accept_detail)?;
+        let a=acceptance::accept_cached(&note,&contract,Some(&resource_root),&rendering,norm_opts,source_title,&mut text_cache,&mut accept_detail)?;
         publish_record(&directory,&mut receipts,"acceptance.json",&pretty(&a)?)?;
         stage(&mut events,4,a["mechanical_status"].as_str().context("mechanical status")?,&mut progress);Some(a)
     }else{stage(&mut events,4,"blocked",&mut progress);None};
@@ -548,7 +553,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
     let readback_started=std::time::Instant::now();
     stage(&mut events,5,"committing",&mut progress);
     if let Some(a)=&audit{
-        ensure!(acceptance::accept_cached(&note,&contract,Some(&resource_root),&rendering,norm_opts,&mut text_cache,&mut recheck_detail)?==*a,
+        ensure!(acceptance::accept_cached(&note,&contract,Some(&resource_root),&rendering,norm_opts,source_title,&mut text_cache,&mut recheck_detail)?==*a,
             "Source, resource, candidate or evidence changed after acceptance; no final receipt was published");
     }
     if let Some(p)=&source_path{ensure!(files::snapshot(p)?["sha256"]==request["input"]["sha256"],"Original changed during processing");}

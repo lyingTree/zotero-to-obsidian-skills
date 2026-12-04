@@ -263,9 +263,9 @@ struct TextAnalysis {
     inventory: inventory::Inventory,
 }
 pub fn accept(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value)->Result<Value>{
-    accept_cached(path,contract,resource_root,rendering,normalize::Options::default(),&mut TextCache::default(),&mut Map::new())
+    accept_cached(path,contract,resource_root,rendering,normalize::Options::default(),None,&mut TextCache::default(),&mut Map::new())
 }
-pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value,options:normalize::Options,cache:&mut TextCache,timings:&mut Map<String,Value>)->Result<Value>{
+pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Path>,rendering:&Value,options:normalize::Options,source_title:Option<&str>,cache:&mut TextCache,timings:&mut Map<String,Value>)->Result<Value>{
     let mut audit=Audit{path:path.to_path_buf(),root:resource_root.unwrap_or_else(||path.parent().unwrap_or(Path::new("."))).to_path_buf(),
         checks:vec![],prompts:vec![],hashes:HashMap::new()};
     let mut fingerprints=json!({"candidate_sha256":null,"contract_sha256":if contract.is_null(){Value::Null}else{json!(hash(contract))},
@@ -278,7 +278,7 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
         let raw=std::str::from_utf8(&raw)?;
         let settings=json!([options.preserve_source_language,options.strip_display_trailing_punctuation,options.normalize_line_endings,options.translated_footer]);
         fingerprints["normalization_options"]=settings.clone();
-        let cache_key=hash(&json!([candidate_hash,settings]));
+        let cache_key=hash(&json!([candidate_hash,settings,source_title]));
         let hit=cache.0.as_ref().is_some_and(|entry|entry.digest==cache_key);
         timings.insert("text_cache_hit".into(),json!(hit));
         if !hit {
@@ -297,6 +297,12 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
             let first=text.split('\n').next().unwrap_or("").trim();
             audit.check("FRONTMATTER_PRESENT","line 1",json!("---"),json!(first),None);
             let findings=validate::validate_note(&text);
+            if options.preserve_source_language && first == "---" {
+                if let Err(error) = verify_source_presentation(&text, source_title) {
+                    audit.check("SOURCE_EDITION_PRESENTATION", "candidate",
+                        json!("source edition presentation"), json!(error.to_string()), Some(false));
+                }
+            }
             if first=="---"&&!findings.iter().any(|f|f.code.starts_with("FRONTMATTER")){
                 let lines:Vec<_>=text.split('\n').collect();
                 if let Some(end)=lines.iter().enumerate().skip(1).find_map(|(i,l)|matches!(l.trim(),"---"|"...").then_some(i)){
@@ -374,6 +380,82 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
         "counts":counts,"checks":audit.checks,"review_prompts":audit.prompts}))
 }
 
+fn verify_source_presentation(text: &str, source_title: Option<&str>) -> Result<()> {
+    let parts = properties::split(text.as_bytes())?;
+    let lines = inventory::visible(text, false);
+    let Some((index, title)) = lines.iter().enumerate().find_map(|(index, line)|
+        validate::heading(line).filter(|(level, _)| *level == 1).map(|(_, title)| (index, title))
+    ) else {
+        ensure!(source_title.is_none(), "Source edition requires an original H1 title");
+        return Ok(());
+    };
+    let is_han = |c: char| ('\u{3400}'..='\u{9fff}').contains(&c);
+    let has_han = |value: &str| value.chars().any(is_han);
+    if let Some(expected) = source_title {
+        let unescaped = rx!(r"\\([[:punct:]])").replace_all(title, "$1");
+        ensure!(unescaped.split_whitespace().eq(expected.split_whitespace()),
+            "Source H1 differs from the confirmed original title");
+    }
+    let source_title = source_title.unwrap_or(title);
+    if source_title.chars().filter(|c| c.is_ascii_alphabetic()).count()
+        <= source_title.chars().filter(|&c| is_han(c)).count() {
+        return Ok(());
+    }
+    let values = properties::parse_yaml(parts.payload.context("Missing source edition properties")?)?;
+    let map = values.as_object().context("Source edition properties must be a mapping")?;
+    let kind = values["type"].as_str().context("Source edition requires an English type")?;
+    anyhow::ensure!(matches!(kind, "Journal Article" | "Conference Paper" | "Thesis" | "Preprint")
+        && (values["year"].is_u64() || map.get("year").is_some_and(Value::is_null))
+        && values["keywords"].as_array().is_some_and(|words|
+            words.iter().all(|word| word.as_str().is_some_and(|word| !has_han(word))))
+        && (kind != "Journal Article" || values["journal"].as_str().is_some_and(|name| !has_han(name)))
+        && map.keys().all(|key| !has_han(key)),
+        "Source edition requires English properties and keyword values");
+    let has_author_mark = |line: &str| line.contains("mailto:") || line.contains(concat!("$", "{}^{"));
+    let mut header = lines.iter().enumerate().skip(index + 1)
+        .take_while(|(_, line)| validate::heading(line).is_none())
+        .filter(|(_, line)| !line.trim().is_empty());
+    if let Some((line_index, line)) = header.next() {
+        let followed_by_author = header.next().is_some_and(|(_, next)| {
+            has_author_mark(next) && !next.trim_start().starts_with(concat!("$", "{}^{"))
+        });
+        ensure!(!has_han(line) || has_author_mark(line) || line.trim_start().starts_with('>')
+            || (line_index != index + 1 && !followed_by_author),
+            "Source has an added Chinese title on line {}", line_index + 1);
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((_, label)) = validate::heading(line) {
+            let label = label.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim();
+            anyhow::ensure!(!matches!(label, "摘要" | "参考文献"),
+                "Use the source heading on line {}", index + 1);
+        }
+        let line = line.trim_start();
+        if rx!(r"^\*\*图[ \t]*[A-Za-z]*[0-9][A-Za-z0-9.\-]*[：:]\*\*").is_match(line) {
+            anyhow::bail!("Use the source figure label on line {}", index + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn source_presentation_rejects_chinese_delivery_defaults() {
+    let note = "---\ntype: Journal Article\nyear: 2026\nkeywords: [mountain waves]\njournal: Example\n---\n\n# Article\n\n## Abstract\n\n## 2 References\n\n**Figure 1:** Description\n";
+    assert!(verify_source_presentation(note, Some("Article")).is_ok());
+    for (old, new) in [
+        ("# Article\n", "# Article\n中文译名\n"),
+        ("# Article\n", "# Article\n\n中文译名\n\n[Author](mailto:a@example.org)\n"),
+        ("# Article\n", "# Article 中文译名\n"),
+        ("mountain waves", "山岳波"),
+        ("type: Journal Article", "类型: 期刊论文"),
+        ("## 2 References", "## 2 参考文献"),
+        ("**Figure 1:**", "**图1：**"),
+    ] {
+        assert!(verify_source_presentation(&note.replace(old, new), Some("Article")).is_err(), "{new}");
+    }
+    assert!(verify_source_presentation(&note.replace("# Article\n", "# Article\n\n王明\n\nInstitute\n"),
+        Some("Article")).is_ok());
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -393,7 +475,7 @@ mod cache_tests {
         let mut cache=TextCache::default();
         let mut run=|| {
             let mut timings=Map::new();
-            let result=accept_cached(&note,&contract,Some(root),&Value::Null,normalize::Options::default(),&mut cache,&mut timings).unwrap();
+            let result=accept_cached(&note,&contract,Some(root),&Value::Null,normalize::Options::default(),None,&mut cache,&mut timings).unwrap();
             (result,timings["text_cache_hit"].as_bool().unwrap())
         };
         let (first,hit)=run();

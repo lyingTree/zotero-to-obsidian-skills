@@ -717,8 +717,19 @@ pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> 
     let mut entries = BTreeMap::new();
     for decision in report["references"].as_array().context("Expected Zotero match decisions")? {
         let reference = &decision["reference"];
-        let anchor = reference["anchor"].as_str().and_then(|value| value.strip_prefix('^'))
-            .context("Reference anchor required for link insertion")?;
+        let reference_anchor = |field: &str| -> Result<Option<&str>> {
+            match reference.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => {
+                    let value = value.as_str().context("Reference anchor must be a string")?;
+                    Ok(Some(value.strip_prefix('^').unwrap_or(value)))
+                }
+            }
+        };
+        let primary = reference_anchor("anchor")?;
+        let alias = reference_anchor("source_anchor")?;
+        ensure!(primary.zip(alias).is_none_or(|(a, b)| a == b), "Conflicting reference anchors");
+        let anchor = primary.or(alias).context("Reference anchor required for link insertion")?;
         ensure!(crate::validate::citation_preview_anchor(anchor).is_some(), "Invalid reference anchor");
         let number = *inventory.bibliography_anchors.get(anchor).context("Reference anchor is outside the bibliography")?;
         let line = lines[number - 1].trim_end_matches(['\r', '\n']);
@@ -773,6 +784,22 @@ pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> 
         }
     }
     Ok(linked)
+}
+
+#[test]
+fn reference_anchor_alias_still_requires_a_matching_source_line() {
+    let line = "1. Author. Research article. ^ref-1";
+    let note = format!("## References\n{line}\n");
+    let mut report = json!({"references":[{"reference":{"anchor":"ref-1","source_line":line}}]});
+    assert_eq!(link_zotero_references(&note, &report).unwrap(), note);
+    let reference = &mut report["references"][0]["reference"];
+    reference["anchor"] = Value::Null;
+    reference["source_anchor"] = json!("^ref-1");
+    assert_eq!(link_zotero_references(&note, &report).unwrap(), note);
+    report["references"][0]["reference"]["anchor"] = json!("^ref-2");
+    assert!(link_zotero_references(&note, &report).is_err());
+    report["references"][0]["reference"]["anchor"] = Value::Null;
+    assert!(link_zotero_references(&note.replace("Research article", "Other article"), &report).is_err());
 }
 
 /// Recheck the actual note and the actual bound raw Zotero data. Bibliographic

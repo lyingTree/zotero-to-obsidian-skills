@@ -1,6 +1,6 @@
 ---
 name: literature-supplement-materials
-version: v2.1.12
+version: v2.1.13
 description: 提取并翻译 Zotero 条目的补充材料（SI 文本、图、表、视频），合并为正文后的补充材料章节；在第 8 步排版与第 9 步链接之前执行。
 ---
 
@@ -154,6 +154,8 @@ DOCX 补充材料直接进入[DOCX 结构证据入口](../literature-zotero2obsi
 补充图有原号但没有 S 前缀时，仅在原号前加 S；已有 S 前缀时逐字保留，不再追加 S。题注中按 SI-C100 保留原号说明。新建的正文补充图调用采用同一显示号；显示文字的调整不重命名已核实锚点，也不改变既有链接目标。
 
 新建补充图题注时可调用 `format_helpers.plan_supplement_figure_caption(original_number, translated_caption)`。输入原号来自实际源页。函数返回独立的原号、显示号、显示号来源及 `caption`。显示号改变时，可见题注内带出原号说明。函数只返回题注计划。原号本来含 S 时保留原样。来源无编号时，原号明确传入 JSON `null`。无原号时，另传入已规划的显示号。无原号时，另提供实际无号理由。不从图件顺序猜原号。
+
+英语原文版传原文题注及 `label_language: "en"`。其他原文版按源语言写标签及题注。
 
 以下为虚构接口示例；实际调用改用已读源页事实。
 

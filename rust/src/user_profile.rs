@@ -833,9 +833,28 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
         if item_type=="journalArticle"&&(raw.contains("'期刊名: ")||raw.contains("\"期刊名: ")||raw.contains("期刊名")){
             fm_keys.push("期刊名".to_owned());
         }
+        let source_type = match item_type {
+            "journalArticle" => "Journal Article",
+            "thesis" => "Thesis",
+            "conferencePaper" => "Conference Paper",
+            "preprint" => "Preprint",
+            _ => "",
+        };
+        let mut source_keys = vec!["type", "year", "keywords"];
+        if item_type == "journalArticle" { source_keys.push("journal"); }
         return json!({
             "template_file":name,
             "template_kind":"templater_js",
+            "source_note":{
+                "type_label":source_type,
+                "frontmatter_keys":source_keys,
+                "format_cues":[
+                    "属性键和值用英文；关键词来自原刊或核实的英文元数据。",
+                    "只写原文 H1；作者和所属机构照录。",
+                    "标题、图表标签及完整题注保留源语言。英文示例：## Abstract、## N References、**Figure N:**"
+                ]
+            },
+            "translated_note":{"type_label":type_label,"frontmatter_keys":fm_keys},
             "type_label":type_label,
             "frontmatter_keys":fm_keys,
             "headings":[

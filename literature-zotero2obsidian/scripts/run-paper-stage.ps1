@@ -355,6 +355,9 @@ try {
                 strip_display_trailing_punctuation = if ($null -ne $strip) { [bool]$strip } else { $true }
                 preserve_source_language = (Get-Field $input 'publication_role') -ne 'translated_note'
             }
+            if ($kwargs.preserve_source_language -and (Get-Field $input 'source_title')) {
+                $kwargs['source_title'] = [string](Get-Field $input 'source_title')
+            }
             if ($null -ne $texStructure) {
                 $kwargs['contract'] = [ordered]@{ schema_version = 1; tex_structure = $texStructure }
                 $delivery = Get-Field $input 'section_delivery'

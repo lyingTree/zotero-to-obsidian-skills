@@ -1,6 +1,6 @@
 ---
 name: literature-note-properties
-version: v2.1.12
+version: v2.1.13
 description: 按文献类型及既有模板构建或修复 Obsidian 文献 YAML 属性，保留人工自定义字段。只处理属性，不重写题头、正文或参考文献。
 ---
 
@@ -28,7 +28,7 @@ description: 按文献类型及既有模板构建或修复 Obsidian 文献 YAML 
 
 ## 约束
 
-- [PROP-C01] 新建管理键限 `类型`、`年份`、`关键词`；期刊论文额外允许 `期刊名`。
+- [PROP-C01] 外文原文版用 `type`、`year`、`keywords`，期刊论文加 `journal`，文本值使用英文。译文和中文原文用 `类型`、`年份`、`关键词`，期刊论文加 `期刊名`。
 - [PROP-C02] 新建笔记禁用 `库内参考文献` 键。
 - [PROP-C03] 修复笔记时删除整个 `库内参考文献` 键及其值，空值或人工值同样删除。
 - [PROP-C04] 库内出链保存在参考文献条目中。
@@ -61,5 +61,3 @@ description: 按文献类型及既有模板构建或修复 Obsidian 文献 YAML 
 - [ ] [PROP-A06] 属性值类型符合对应模板。 <!-- check-type: offline_outcome -->
 - [ ] [PROP-A07] 属性值来源符合本次新建或修复场景。 <!-- check-type: offline_outcome -->
 - [ ] [PROP-A08] 属性区外内容与输入候选一致。 <!-- check-type: offline_outcome -->
-
-非中文原文笔记使用 `type`、`year`、`keywords` 和期刊专用键 `journal`。类型值用英文，关键词使用原文语种。中文笔记沿用中文键。
