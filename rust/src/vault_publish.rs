@@ -1110,9 +1110,15 @@ fn bilingual_structure(text: &str) -> Result<Value> {
                 json!([kind, target])
             }
         }).collect::<Vec<_>>();
+    let videos = inventory.resources.iter().filter_map(|(href, _, _)| {
+        let href = percent_encoding::percent_decode_str(href).decode_utf8_lossy();
+        let extension = href.rsplit_once('.')?.1.to_ascii_lowercase();
+        matches!(extension.as_str(), "mp4" | "webm" | "mov" | "m4v" | "avi" | "mkv")
+            .then(|| href.replace('\\', "/"))
+    }).collect::<std::collections::BTreeSet<_>>();
     Ok(json!({"anchors":inventory.anchors.keys().collect::<Vec<_>>(), "counts":counts,
         "dimensions":inventory.dimensions, "structure":structure, "targets":targets, "footers":footers,
-        "inline_formulas":inline_formulas, "display_formulas":display_formulas}))
+        "inline_formulas":inline_formulas, "display_formulas":display_formulas,"video_resources":videos}))
 }
 
 fn verify_zotero_footer(note: &str, translated: bool, legacy_readback: bool) -> Result<&str> {
@@ -1140,6 +1146,10 @@ pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -
         let note = &verified["note"];
         let (bytes, _) = bounded(&path(&note["path"])?, hash(&note["sha256"])?)?;
         let note = std::str::from_utf8(&bytes)?;
+        let errors = crate::validate::validate_note(note).into_iter()
+            .filter(|f| matches!(f.code, "MATH_DOUBLE_SUPERSCRIPT" | "INVALID_SECTION_ANCHOR" | "INVALID_SECTION_LINK"))
+            .collect::<Vec<_>>();
+        ensure!(errors.is_empty(), "Invalid published formula or section link: {errors:?}");
         verify_zotero_footer(note, translated, true)?;
         bilingual_structure(note)
     }

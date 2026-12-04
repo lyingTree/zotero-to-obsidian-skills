@@ -1149,6 +1149,42 @@ fn load_cached_layout(layout_dir:&Path,pdf_sha:&str)->Result<Option<Value>>{
 }
 
 pub fn prepare_paper(opt:PreparePaperOptions<'_>)->Result<Value>{prepare_paper_with_output(opt,false)}
+fn supplementary_declarations(layout: &str) -> Vec<Value> {
+    let heading = Regex::new(r"(?i)^(?:[0-9]+\s+)?(?P<label>video supplement|supplement(?:ary|al)? (?:materials?|information)|supporting information|(?:code and )?data availability|code availability)(?:[.:：]\s*|$)").expect("declaration heading");
+    let url = Regex::new(r#"https?://[^\s<>\]"),]+"#).expect("declaration URL");
+    let mut declarations = Vec::new();
+    let mut current: Option<(&str, &str, String)> = None;
+    let finish = |row: Option<(&str, &str, String)>, declarations: &mut Vec<Value>| {
+        if let Some((locator, label, body)) = row {
+            let label_key = label.to_ascii_lowercase();
+            let kind = if label_key == "video supplement" {"video"}
+                else if label_key.ends_with("availability") {"availability"}
+                else {"supplement"};
+            let urls = url.find_iter(&body).map(|m| m.as_str().trim_end_matches(['.', ';'])).collect::<std::collections::BTreeSet<_>>();
+            declarations.push(json!({"label":label,"kind":kind,"source_block":locator,"statement":body.trim(),"urls":urls}));
+        }
+    };
+    for raw in layout.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (locator, body) = raw.strip_prefix("<!-- ").and_then(|line| line.split_once(" -->"))
+            .map_or(("",raw),|(id, line)|(id,line.trim()));
+        let body = body.trim_start_matches('#').trim_start();
+        let (body, locator) = body.split_once(" <!-- ").map_or((body,locator),|(body, marker)|
+            (body,if locator.is_empty(){marker.split(" -->").next().unwrap_or(marker)}else{locator}));
+        if let Some(hit) = heading.captures(body) {
+            finish(current.take(),&mut declarations);
+            let label = hit.name("label").unwrap().as_str();
+            current = Some((locator,label,body[hit.get(0).unwrap().end()..].to_owned()));
+        } else if let Some((id,label,mut preceding)) = current.take() {
+            if preceding.is_empty() && !body.is_empty() && !raw.starts_with(['#','-','*']) {
+                preceding.push_str(body);
+            }
+            if !body.is_empty() { finish(Some((id,label,preceding)),&mut declarations); }
+            else { current = Some((id,label,preceding)); }
+        }
+    }
+    finish(current,&mut declarations);
+    declarations
+}
 pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Result<Value>{
     let started=std::time::Instant::now();
     ensure!(opt.pdf_path.is_some()||opt.tex_target.is_some(),"Provide at least one of pdf_path or tex_target");
@@ -1240,6 +1276,11 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         pdf_summary=r;
     }
 
+    let supplementary_sources = match pdf_summary["clean_markdown"]["path"].as_str()
+        .or_else(|| tex_summary["clean_markdown"]["path"].as_str()) {
+        Some(path) => supplementary_declarations(&fs::read_to_string(path)?),
+        None => Vec::new(),
+    };
     let pdf_ms=pdf_started.elapsed().as_millis();
     let glossary_started=std::time::Instant::now();
     let mut matched_glossary=Value::Null;
@@ -1359,6 +1400,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         "tex_succeeded":tex_ok,
         "tex":tex_summary,
         "pdf_layout":pdf_summary,
+        "supplementary_sources":supplementary_sources,
         "figure_candidates":figure_candidates,
         "crop_regions":crop_regions,
         "crop_contact_sheet_destination":path_text(&work.join("crop-contact-sheet.png"))?,
@@ -1379,6 +1421,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         "tex_status":tex_summary["status"],"tex_reason":tex_summary["reason"],"tex_clean_markdown":tex_summary["clean_markdown"],
         "tex_structure":tex_summary.get("tex_structure").or_else(||tex_summary.get("structure_json")),
         "pdf_clean_markdown":pdf_summary["clean_markdown"],"visual_review_regions":pdf_summary["visual_review_regions"],
+        "supplementary_sources":report["supplementary_sources"],
         "ocr_verify_sheet":pdf_summary["ocr_verify_sheet"]["contact_sheet"]["asset"],"matched_glossary":matched_glossary,
         "crop_count":crop_regions.len(),"crop_batches":batches,"crop_contact_sheet_destination":report["crop_contact_sheet_destination"],
         "receipt":save("prepare-paper",&report)?}))
@@ -1386,6 +1429,16 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn finds_distinct_availability_and_video_declarations() {
+        let layout="<!-- main-p12-b3 --> Data availability. Observations at https://doi.org/10.5281/zenodo.17251039.\n\n<!-- main-p12-b4 --> Video supplement. Video S1 at https://doi.org/10.5281/zenodo.17275660.\n\n- <!-- main-p14-b10 --> Video Supplement in the bibliography.\n";
+        let rows=super::supplementary_declarations(layout);
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0]["kind"],"availability");
+        assert_eq!(rows[1]["kind"],"video");
+        assert_eq!(rows[1]["source_block"],"main-p12-b4");
+        assert_eq!(rows[1]["urls"][0],"https://doi.org/10.5281/zenodo.17275660");
+    }
     #[test]
     fn comma_continuation_stitches_columns_and_pages() {
         let block = |id, text, col| json!({"id":id,"kind":"paragraph","text":text,"column":col});

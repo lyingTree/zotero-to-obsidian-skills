@@ -320,6 +320,16 @@ pub(crate) fn indentation(line:&str)->usize{
     let mut n=0;
     for c in line.chars(){match c{' '=>n+=1,'\t'=>n+=4-n%4,_=>break,}}n
 }
+fn validate_math_scripts(math: &str, line: usize, findings: &mut Vec<Finding>) {
+    let uncommented = math.match_indices('%').find(|(at,_)| !syntax::escaped(math,*at))
+        .map_or(math,|(at,_)| &math[..at]);
+    if rx!(r"\^(?:\{[^{}/\\]*\}|\{\\[A-Za-z]+\}|\\[A-Za-z]+|[^\s{}\\^_])\s*(?:_\s*(?:\{[^{}]*\}|\\[A-Za-z]+|[^\s{}\\^_])\s*)?\^")
+        .find_iter(uncommented).any(|hit| !syntax::escaped(uncommented,hit.start()))
+    {
+        finding(findings,"error","MATH_DOUBLE_SUPERSCRIPT",line,
+            "同一公式原子有重复上标。请按来源核对表达式，并分组后再添加上标。");
+    }
+}
 pub fn inspect(text:&str)->Inspection{
     let text=text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n","\n").replace('\r',"\n");
     let lines:Vec<_>=text.split('\n').collect();let mut findings=vec![];let mut tables=vec![];
@@ -327,6 +337,7 @@ pub fn inspect(text:&str)->Inspection{
         finding(&mut findings,"error",hit.code,hit.line,hit.message);
     }
     let first=frontmatter(&lines,&mut findings);
+    let inline_math=crate::translation_math::inline_regex().ok();
     let mut visible=vec![String::new();lines.len()];let mut local_links:Vec<LocalLink>=vec![];
     let mut active_fence:Option<(u8,usize,&str,usize)>=None;let mut fence_content=vec![];
     let mut equation=None;let mut comment=None;let mut eq_closings=HashSet::new();let mut table_closings=HashSet::new();
@@ -358,6 +369,7 @@ pub fn inspect(text:&str)->Inspection{
             fence_content.push(raw.to_owned());continue;
         }
         if equation.is_some(){
+            validate_math_scripts(raw,index+1,&mut findings);
             let code=raw.match_indices('%').find(|(i,_)|!syntax::escaped(raw,*i))
                 .map_or(raw,|(i,_)|&raw[..i]);
             let row=code.trim_end();
@@ -386,6 +398,12 @@ pub fn inspect(text:&str)->Inspection{
             for (i,line) in masked.split('\n').enumerate(){code_lines[index+i]=Some(line.to_owned());}
         }
         let code_safe=code_lines[index].as_deref().unwrap_or(raw);
+        let (math_safe,_)=mask_comments(code_safe,comment);
+        if let Some(inline)=&inline_math{
+            for hit in inline.find_iter(&math_safe).flatten(){
+                validate_math_scripts(hit.as_str(),index+1,&mut findings);
+            }
+        }
         if comment.is_none()&&rx!(r"^ {0,3}\$\$.+\$\$[ \t]*$").is_match(code_safe){
             eq_closings.insert(index);object_anchor(&lines,index,"eq-",&mut findings,false);continue;
         }
@@ -425,6 +443,9 @@ pub fn inspect(text:&str)->Inspection{
     if comment.is_some(){finding(&mut findings,"warning","COMMENT_UNCLOSED",lines.len(),"注释未闭合；后续内容可能不可见。");}
     let mut anchors=HashMap::new();
     for(index,line)in visible.iter().enumerate(){
+        if rx!(r"(?:^|\s)\^sec-[0-9]+(?:\.[0-9]+)+[ \t]*$").is_match(line){
+            finding(&mut findings,"error","INVALID_SECTION_ANCHOR",index+1,"Obsidian 块 ID 只接受 ASCII 字母、数字和连字符。");
+        }
         if let Some(id)=anchor(line){
             if let Some(first)=anchors.get(id){
                 finding(&mut findings,"error","DUPLICATE_ANCHOR",index+1,format!("块 ID ^{id} 重复，首次定义在第 {first} 行。"));
@@ -447,6 +468,15 @@ pub fn inspect(text:&str)->Inspection{
             }
         }
         local_links.extend(links(line,index+1).into_iter().map(|(target,line)|(target,line,String::new())));
+        let invalid=|href:&str| {
+            let decoded=percent_encoding::percent_decode_str(href).decode_utf8_lossy();
+            rx!(r"^#\^sec-[0-9]+(?:\.[0-9]+)+$").is_match(&decoded)
+        };
+        if syntax::scan_links(line).iter().any(|link| !link.image&&invalid(&link.href)) ||
+            rx!(r"\[\[(#\^[^\]|]+)(?:\|[^\]]*)?\]\]").captures_iter(line)
+                .any(|capture| !syntax::escaped(line,capture.get(0).unwrap().start())&&invalid(&capture[1])) {
+            finding(&mut findings,"error","INVALID_SECTION_LINK",index+1,"小节链接使用了含点号的块 ID。");
+        }
     }
     for(target,line,context)in local_links{
         if !anchors.contains_key(target.as_str()){
@@ -491,6 +521,26 @@ pub fn validate_file(path:&Path)->Vec<Finding>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn rejects_duplicate_math_scripts_and_dotted_section_blocks() {
+        let bad=r"## Heading
+### 1.1 Example
+^sec-1.1
+
+[Subsection](<#^sec-1%2E1>) $\%\,{}^\circ^{-1}$.
+
+$$
+x^2^3
+$$";
+        let findings=validate_note(bad);
+        assert_eq!(findings.iter().filter(|item|item.code=="MATH_DOUBLE_SUPERSCRIPT").count(),2);
+        for code in ["INVALID_SECTION_ANCHOR","INVALID_SECTION_LINK"] {
+            assert!(findings.iter().any(|item|item.code==code));
+        }
+        let good=bad.replace("^sec-1.1","^sec-1-1").replace("^sec-1%2E1","^sec-1-1")
+            .replace(r"{}^\circ^{-1}",r"{{}^\circ}^{-1}").replace("x^2^3", "{x^2}^3");
+        assert!(validate_note(&good).iter().all(|item|item.level!="error"));
+    }
     #[test]
     fn hard_publish_gate_blocks_mojibake_and_unresolved_visual_required(){
         let note="---\n类型: 期刊论文\n年份: 2025\n---\n\n# 正常标题\n\n含乱码 \u{FFFD} 字符\n含私用区 \u{E001} 字形\n含编码错解 锟斤拷\n<!-- VISUAL_REQUIRED: main-p1-b2 | reason=garbled_glyphs | page=1 | bbox=[10,20,100,40] -->\n";

@@ -24,7 +24,7 @@ fn token()->&'static Fancy{fx!(concat!(
     r"[0-9]{4}/[0-9]{2}(?=年)|",
     r"(?P<path>(?:[A-Za-z]:[\\/]|(?:\.{0,2}/|~/)|(?<![\w.-])[\w.\-]+[/\\])(?:(?!!?\[\[)[^\s<>])*)|",
     r"(?i:(?<![\w.—-])[\w.—-]+\.(?:png|jpe?g|svg|gif|webp|pdf|md|csv|docx?|xlsx?|py|txt)\b)|",
-    r"\^[\w-]+|(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]+"
+    r"\^sec-[0-9]+(?:\.[0-9]+)+|\^[\w-]+|(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]+"
 ))}
 fn prefix(s:&str)->bool{rx!(r"(?i)(?:第|图|表|公式|方程|章节|文献|引理|定理|命题|推论|定义|例|Fig\.?|Figure|Table|Eq\.?|Section|Lemma|Theorem)\s*$").is_match(s)}
 enum QuantityCheck{Convert,Skip,Ambiguous}
@@ -134,6 +134,49 @@ pub(crate) fn zotero_footer_label(translated: bool) -> &'static str {
     if translated { "Zotero\u{539f}\u{6761}\u{76ee}" } else { "Zotero Item" }
 }
 
+#[derive(Default)]
+struct SectionHeadings {
+    last_number: Option<u32>,
+    continuous: bool,
+    appendix_seen: bool,
+}
+
+impl SectionHeadings {
+    fn correction(&mut self, level: usize, title: &str) -> Option<(usize, String)> {
+        let title = title.trim();
+        let label = title.to_ascii_lowercase();
+        if level == 2 && (rx!(r"^(?:appendix|appendices)(?:$|[\s[:punct:]：—–])").is_match(&label) || label.starts_with("附录")) {
+            self.appendix_seen = true;
+        }
+        if level == 2 {
+            if let Some(number) = title.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+                self.continuous = match self.last_number {
+                    None => number == 1,
+                    Some(previous) => self.continuous && previous.checked_add(1) == Some(number),
+                };
+                self.last_number = Some(number);
+                return None;
+            }
+        }
+        let statement = matches!(label.as_str(),
+            "code availability" | "data availability" | "code and data availability" |
+            "ai usage statement" | "video supplement" | "author contributions" |
+            "competing interests" | "disclaimer" | "financial support" | "review statement" |
+            "代码可用性" | "数据可用性" | "代码和数据可用性" | "ai使用声明" | "ai 使用声明" |
+            "视频补充材料" | "视频补充" | "补充视频" | "作者贡献" | "利益冲突" | "免责声明" |
+            "出版声明" | "经费支持" | "资金支持" | "资助" | "审稿声明" | "审稿说明" | "评审声明");
+        if self.appendix_seen && level == 3 && statement {
+            return Some((2, title.to_owned()));
+        }
+        if !self.appendix_seen && level == 2 && self.continuous && (statement || label == "references" || label == "参考文献") {
+            let number = self.last_number?.checked_add(1)?;
+            self.last_number = Some(number);
+            return Some((2, format!("{number} {title}")));
+        }
+        None
+    }
+}
+
 #[derive(Clone,Debug)]
 struct Span{a:usize,b:usize,kind:&'static str}
 #[derive(Clone,Debug)]
@@ -141,6 +184,49 @@ struct Edit{a:usize,b:usize,rule:&'static str,after:String}
 struct Pass<'a>{text:&'a str,rows:Vec<Line>,offsets:Offsets,options:Options,display_whole_rows:HashSet<usize>,display_end_rows:HashSet<usize>,heading_renames:HashMap<String,String>,spans:Vec<Span>,edits:Vec<Edit>,issues:Vec<Value>}
 impl<'a> Pass<'a>{
     fn new(text:&'a str,options:Options)->Self{Self{text,rows:syntax::lines(text),offsets:Offsets::new(text),options,display_whole_rows:HashSet::new(),display_end_rows:HashSet::new(),heading_renames:HashMap::new(),spans:vec![],edits:vec![],issues:vec![]}}
+    fn normalize_section_anchors(&mut self, spans:&[Span], links:&HashMap<usize,syntax::Link>){
+        let text=self.text;
+        let mut existing=HashSet::new();
+        let mut dotted=Vec::new();
+        for span in spans.iter().filter(|s|s.kind=="literal"&&text[s.a..s.b].starts_with('^')) {
+            let id=&text[span.a+1..span.b];
+            let row=self.rows[syntax::row_at(&self.rows,span.a)];
+            if !text[span.b..row.body_end].trim().is_empty() ||
+                (span.a!=row.start&&!text[row.start..span.a].ends_with(char::is_whitespace)){continue;}
+            if rx!(r"^sec-[0-9]+(?:\.[0-9]+)+$").is_match(id){dotted.push((span,id));}
+            else{existing.insert(id.to_owned());}
+        }
+        let mut targets=HashMap::new();
+        for (_,id) in &dotted {
+            *targets.entry(id.replace('.',"-")).or_insert(0)+=1;
+        }
+        let mut replacements=HashMap::new();
+        for (span,id) in dotted {
+            let replacement=id.replace('.',"-");
+            if existing.contains(&replacement) || targets[&replacement]>1 {
+                self.issue("SECTION_ANCHOR_COLLISION",span.a,"小节锚点与已有锚点冲突。","error");
+                continue;
+            }
+            self.edit(span.a+1,span.b,"section_anchor",replacement.clone());
+            replacements.insert(id,replacement);
+        }
+        for span in spans.iter().filter(|s|s.kind=="link") {
+            if let Some(link)=links.get(&span.a).filter(|l|!l.image) {
+                let decoded=percent_encoding::percent_decode_str(&link.href).decode_utf8_lossy();
+                if let Some(new)=decoded.strip_prefix("#^").and_then(|id|replacements.get(id)) {
+                    if let Some((start,end,_))=syntax::image_destination_span(text,link){
+                        self.edit(start,end,"section_anchor_link",format!("#^{new}"));
+                    }
+                }
+            }else if let Some(inner)=text[span.a..span.b].strip_prefix("[[#^").and_then(|s|s.strip_suffix("]]")) {
+                let id=inner.split_once('|').map_or(inner,|(id,_)|id);
+                let decoded=percent_encoding::percent_decode_str(id).decode_utf8_lossy();
+                if let Some(new)=replacements.get(decoded.as_ref()) {
+                    self.edit(span.a+4,span.a+4+id.len(),"section_anchor_link",new.clone());
+                }
+            }
+        }
+    }
     fn clean_cjk_scalar(s:&str)->Result<Option<String>>{
         let mut mask:Vec<(usize,usize)>=Vec::new();
         let mut i=0usize;
@@ -280,7 +366,7 @@ impl<'a> Pass<'a>{
     }
     fn heading_cjk_space(&mut self,a:usize,b:usize)->Result<()>{
         let line=&self.text[a..b];
-        let body_start=if let Some(m)=rx!(r"^ {0,3}#{1,6}[ \t]+(?:[0-9]+(?:\.[0-9]+)*[ \t]+)?").find(line){
+        let body_start=if let Some(m)=rx!(r"^ {0,3}#{1,6}[ \t]+(?:(?:[0-9]+(?:\.[0-9]+)*|[A-Z](?:\.[0-9]+)+)[ \t]+)?").find(line){
             a+m.end()
         }else{
             return Ok(());
@@ -415,7 +501,7 @@ impl<'a> Pass<'a>{
         while let Some(m)=spaces.find_from_pos(end,pos)?{
             let start=m.start();let finish=m.end();pos=finish;
             let line_start=self.rows[syntax::row_at(&self.rows,start)].start;
-            if rx!(r"^ {0,3}#{1,6}[ \t]+[0-9]+(?:\.[0-9]+)*$").is_match(&text[line_start..start]){continue;}
+            if rx!(r"^ {0,3}#{1,6}[ \t]+(?:[0-9]+(?:\.[0-9]+)*|[A-Z](?:\.[0-9]+)+)$").is_match(&text[line_start..start]){continue;}
             if a<=start&&finish<=b{self.edit(start,finish,"cjk_space","");}
         }Ok(())
     }
@@ -576,6 +662,8 @@ impl<'a> Pass<'a>{
         }
         if links_only{return Ok(());}
         let spans=self.spans.clone();let mut cursor=0;
+        self.normalize_section_anchors(&spans,&links);
+        let mut sections=SectionHeadings::default();
         let check_wrapper_spaces=|edits:&mut Vec<Edit>,ga:usize,gb:usize|{
             if ga>=gb{return;}
             for m in rx!(r" +").find_iter(&text[ga..gb]){
@@ -593,7 +681,21 @@ impl<'a> Pass<'a>{
                 check_wrapper_spaces(&mut self.edits,cursor,s.a);
             }
             if s.kind=="literal" && rx!(r"^ {0,3}#{1,6}[ \t]+\S").is_match(&self.text[s.a..s.b]){
-                self.heading_cjk_space(s.a,s.b)?;
+                if !self.options.preserve_source_language { self.heading_cjk_space(s.a,s.b)?; }
+                let line=&self.text[s.a..s.b];
+                let captures=rx!(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$").captures(line).unwrap();
+                let marks=captures.get(1).unwrap();
+                let title=captures.get(2).unwrap();
+                if let Some((level,new_title))=sections.correction(marks.as_str().len(),title.as_str()) {
+                    if level!=marks.as_str().len() {
+                        self.edit(s.a+marks.start(),s.a+marks.end(),"section_heading_level","#".repeat(level));
+                    }
+                    if let Some(prefix)=new_title.strip_suffix(title.as_str()).filter(|prefix|!prefix.is_empty()) {
+                        self.edit(s.a+title.start(),s.a+title.start(),"section_heading_number",prefix);
+                        let normalized=self.heading_renames.get(title.as_str()).map_or(title.as_str(),String::as_str);
+                        self.heading_renames.insert(title.as_str().to_owned(),format!("{prefix}{normalized}"));
+                    }
+                }
             }else if s.kind=="table"{
                 self.clean_rich_table_cjk_space(s.a,s.b)?;
             }
@@ -790,7 +892,7 @@ impl<'a> Pass<'a>{
     }
     fn finish(mut self)->(String,Vec<Value>,Vec<Value>){
         if self.options.preserve_source_language{
-            self.edits.retain(|e| !matches!(e.rule,"cjk_space"|"table_cjk_space"|"heading_link_sync"|"dash"|"quantity"|"split_quantity"|"split_percent"|"display_trailing_punctuation"|"display_closing_punctuation"));
+            self.edits.retain(|e| !matches!(e.rule,"cjk_space"|"table_cjk_space"|"dash"|"quantity"|"split_quantity"|"split_percent"|"display_trailing_punctuation"|"display_closing_punctuation"));
         }
         self.edits.sort_by(|a,b|a.a.cmp(&b.a).then(b.b.cmp(&a.b)));
         let mut output=String::with_capacity(self.text.len());let mut changes=Vec::new();let mut cursor=0;let mut shift=0isize;let mut line=1usize;let mut column=1usize;
@@ -802,7 +904,8 @@ impl<'a> Pass<'a>{
             let stage=if matches!(e.rule,"split_percent"|"split_quantity"|"quantity"|"display_closing_punctuation"|"display_trailing_punctuation"){"math_formatting"}
                 else if matches!(e.rule,"block_spacing"|"cjk_space"|"image_hard_break"|"table_cjk_space"|"line_ending"){"whitespace_formatting"}
                 else if e.rule=="table_yaml_wrapper"{"tables"}
-                else if matches!(e.rule,"heading_link_sync"|"object_link_tilde"){"internal_links"}else{"punctuation_formatting"};
+                else if matches!(e.rule,"heading_link_sync"|"section_anchor"|"section_anchor_link"|"object_link_tilde"){"internal_links"}
+                else if matches!(e.rule,"section_heading_level"|"section_heading_number"){"body_structure"}else{"punctuation_formatting"};
             changes.push(json!({"start":a as isize+shift,"end":b as isize+shift,"before":&self.text[e.a..e.b],"after":e.after,
                 "line":line,"column":column,"stage":stage,"rule":e.rule}));
             advance(&mut line,&mut column,&e.after);
@@ -921,6 +1024,43 @@ pub fn normalize_file(source:&Path,destination:&Path)->Result<Value>{
 mod tests{
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn numbers_source_tail_and_rewrites_heading_link() {
+        let mut note = (1..=7).map(|n| format!("## {n} Body\nParagraph.\n\n")).collect::<String>();
+        note.push_str("## Code Availability\nPublic.\n\n## AI Usage Statement\nNone.\n\n## References\n1. Item. ^ref-1\n\n[Code](<#Code Availability>)\n");
+        let report=normalize_with_options(&note,Options{preserve_source_language:true,..Options::default()}).unwrap();
+        let text=report["text"].as_str().unwrap();
+        for expected in ["## 8 Code Availability","## 9 AI Usage Statement","## 10 References","[Code](<#8 Code Availability>)"] {
+            assert!(text.contains(expected),"{text}");
+        }
+        assert_eq!(report["idempotent"],true);
+    }
+
+    #[test]
+    fn appendix_heading_variants_end_continuous_numbering() {
+        for title in ["Appendix", "Appendices", "Appendix: Proof", "Appendices — Proofs"] {
+            let mut sections = SectionHeadings::default();
+            assert_eq!(sections.correction(2, "1 Introduction"), None);
+            assert_eq!(sections.correction(2, title), None);
+            assert_eq!(sections.correction(3, "Data availability"), Some((2, "Data availability".into())));
+            assert_eq!(sections.correction(2, "References"), None);
+        }
+    }
+
+    #[test]
+    fn promotes_back_matter_and_fixes_section_anchors_without_collisions() {
+        let note="## 1 引言\n\n### 1.1 子节\n^sec-1.1\n\n[小节](<#^sec-1%2E1>)及[[#^sec-1.1|小节]]。\n\n## 附录A：附录正文\n\n### A.1 内部标题\n附录内容。\n\n### 数据可用性\n公开。\n\n### 补充视频\n![[supplement.mp4]]\n";
+        let report=normalize(note).unwrap();
+        let text=report["text"].as_str().unwrap();
+        for expected in ["### 1.1 子节","^sec-1-1","[小节](<#^sec-1-1>)","[[#^sec-1-1|小节]]","### A.1 内部标题","\n## 数据可用性","\n## 补充视频"] {
+            assert!(text.contains(expected),"{text}");
+        }
+        assert_eq!(report["idempotent"],true);
+        let duplicate=normalize(&format!("{note}\n^sec-1-1\n")).unwrap();
+        assert!(duplicate["unresolved"].as_array().unwrap().iter().any(|finding|finding["code"]=="SECTION_ANCHOR_COLLISION"));
+        assert!(duplicate["text"].as_str().unwrap().contains("^sec-1.1"));
+    }
 
     #[test]
     fn bold_metadata_and_legacy_footer_preserve_document_structure() {

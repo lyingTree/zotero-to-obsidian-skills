@@ -978,25 +978,28 @@ pub fn stage_workspace(project: &Path, run: &str, existing: Option<&Path>) -> Re
     reject_stage_links(project)?;
     let project = files::canonical(project)?;
     ensure!(project.is_dir(), "Project root must be a directory");
-    let work = project.join(".z2o_work").join(run);
+    let base = project.join(".z2o_work");
+    check_stage_directory(&base)?;
     let profile = load(None, false)?;
     let vault = profile["profile"]["paths"]["obsidian_vault_root"].as_str();
-    ensure_work_outside(&work, vault)?;
-    crate::pipeline::ensure_outside_vault(&work.join("work"))?;
-    let base = work.parent().context("Stage workspace parent")?;
-    for directory in [base, work.as_path()] {
-        check_stage_directory(directory)?;
-    }
-    if let Some(existing) = existing {
+    let work = if let Some(existing) = existing {
         reject_stage_links(existing)?;
         check_stage_directory(existing)?;
         let existing = files::canonical(existing)?;
-        let base = files::canonical(base)?;
+        let base = files::canonical(&base)?;
         ensure!(existing.is_dir() && existing.parent() == Some(base.as_path()),
             "WorkDir must be a run directory beneath the project .z2o_work");
-        ensure_work_outside(&existing, vault)?;
+        existing
+    } else {
+        base.join(run)
+    };
+    ensure_work_outside(&work, vault)?;
+    crate::pipeline::ensure_outside_vault(&work.join("work"))?;
+    let receipts = work.join("work").join("stage-runs").join(run);
+    for directory in [&work, &work.join("work"), &work.join("work").join("stage-runs"), &receipts] {
+        check_stage_directory(directory)?;
     }
-    Ok(json!({"work_dir":path_text(&work)?}))
+    Ok(json!({"work_dir":path_text(&work)?,"stage_dir":path_text(&receipts)?}))
 }
 
 fn reject_stage_links(path: &Path) -> Result<()> {
@@ -1706,13 +1709,23 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                         let tpl_skeleton=extract_template_skeleton(effective_tpl_root,effective_tpl_file,item_type);
                         let atts:Vec<Value>=rep["attachments"].as_array().into_iter().flatten().map(|a|json!({
                             "key":a["key"],"link_mode":a["link_mode"],"declared_mime":a["declared_mime"],
-                            "filename":a["raw"]["data"]["filename"],"local":a["local"],
+                            "filename":a["raw"]["data"]["filename"],"title":a["raw"]["data"]["title"],
+                            "url":a["raw"]["data"]["url"],"local":a["local"],
                         })).collect();
-                        let pdf_count=atts.iter().filter(|a|a["declared_mime"].as_str().is_some_and(|m|m.contains("pdf"))||a["filename"].as_str().is_some_and(|f|f.to_ascii_lowercase().ends_with(".pdf"))).count();
-                        let has_supplement=pdf_count>1||atts.iter().any(|a|a["filename"].as_str().is_some_and(|f|{
-                            let low=f.to_ascii_lowercase();
-                            low.contains("supp")||low.contains("appendix")||low.contains("-si")||low.contains("_si")
-                        }));
+                        let is_pdf=|a:&Value|a["declared_mime"].as_str().is_some_and(|m|m.contains("pdf"))||a["filename"].as_str().is_some_and(|f|f.to_ascii_lowercase().ends_with(".pdf"));
+                        let multiple_pdfs=atts.iter().filter(|a|is_pdf(a)).count()>1;
+                        let supplementary_candidates=atts.iter().filter_map(|a| {
+                            let hint=["filename","title"].into_iter().filter_map(|field|a[field].as_str()).any(|s|{
+                                let s=s.to_ascii_lowercase();
+                                ["supp","appendix","-si","_si","补充材料","附件"].iter().any(|hint|s.contains(*hint))
+                            });
+                            let video=a["declared_mime"].as_str().is_some_and(|m|m.starts_with("video/"))||a["filename"].as_str().is_some_and(|name|{
+                                matches!(name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(),"mp4"|"webm"|"mov"|"m4v"|"avi"|"mkv")
+                            });
+                            let reason=if video{"video_attachment"}else if hint{"supplement_label"}else if multiple_pdfs&&is_pdf(a){"multiple_pdfs"}else{return None;};
+                            Some(json!({"reason":reason,"attachment":a}))
+                        }).collect::<Vec<_>>();
+                        let has_supplement=!supplementary_candidates.is_empty();
                         let mut work_dirs=Value::Null;
                         if create_work_dirs{
                             if let Some(ref wd)=suggested_dir{
@@ -1752,6 +1765,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                                 "collection_ancestry":rep["collection_ancestry"],"arxiv_id":arxiv_id,
                                 "selected_template":effective_tpl_file.map(str::to_owned),"template_skeleton":tpl_skeleton,
                                 "attachments":atts,"has_supplement_attachments":has_supplement,
+                                "supplementary_candidates":supplementary_candidates,
                                 "local_version_consistent":rep["local_version_consistent"],"raw":rep["raw"],
                             },
                             "naming_plan":{
@@ -1802,7 +1816,10 @@ mod tests{
         fs::create_dir_all(&layout).unwrap();
         let nested = run.join("nested");
         fs::create_dir(&nested).unwrap();
-        assert!(stage_workspace(scratch.path(), "abc", Some(&run)).is_ok());
+        let staged=stage_workspace(scratch.path(), "prepare-1", Some(&run)).unwrap();
+        let run=files::canonical(&run).unwrap();
+        assert_eq!(crate::path(&staged["work_dir"]).unwrap(),run);
+        assert_eq!(crate::path(&staged["stage_dir"]).unwrap(),run.join("work/stage-runs/prepare-1"));
         assert!(stage_workspace(scratch.path(), "abc", Some(&nested)).is_err());
         fs::write(work.join("bad"), "not a directory").unwrap();
         assert!(stage_workspace(scratch.path(), "bad", None).is_err());

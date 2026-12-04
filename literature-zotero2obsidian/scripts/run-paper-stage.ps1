@@ -7,7 +7,8 @@
   Wraps the registered operations used by one paper workflow:
     preflight -> prepare -> crop -> check -> publish
 
-  Each invocation creates its stage receipts under <ProjectRoot>/.z2o_work,
+  Preflight allocates a paper workspace under <ProjectRoot>/.z2o_work. Each
+  invocation records its receipts in a unique subdirectory of that workspace,
   writes the exact request JSON, runs `z2o invoke --output result.json`, and
   never reads an earlier stage result implicitly. A failing request stops the
   stage and exits non-zero with the stderr tail.
@@ -136,11 +137,12 @@ try {
     if ($workRoot) { $workspaceArgs += $workRoot }
     $workspace = & $runtimePath @workspaceArgs
     if ($LASTEXITCODE -ne 0) { throw "Cannot allocate stage workspace under $project" }
-    $runWorkspace = [string](Get-Field ($workspace | ConvertFrom-Json -AsHashtable) 'work_dir')
-    if (-not $runWorkspace) { throw 'Runtime returned no workspace directory' }
-    if (-not $workRoot) { $workRoot = $runWorkspace }
-    $runRoot = Join-Path $runWorkspace "work/stage-runs"
-    New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
+    $workspace = $workspace | ConvertFrom-Json -AsHashtable
+    $workRoot = [string](Get-Field $workspace 'work_dir')
+    $runRoot = [string](Get-Field $workspace 'stage_dir')
+    if (-not $workRoot -or -not $runRoot) { throw 'Runtime returned incomplete workspace paths' }
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($runRoot)) | Out-Null
+    New-Item -ItemType Directory -Path $runRoot | Out-Null
 
     if ($Stage -eq 'finish') {
         if (-not $Authorized) { throw 'finish requires explicit -Authorized' }
@@ -157,7 +159,7 @@ try {
         if ($LASTEXITCODE -ne 0 -or $published.summary.status -ne 'verified_file_write') {
             throw ("Publication incomplete: " + ($published | ConvertTo-Json -Depth 12 -Compress))
         }
-        [ordered]@{ stage='finish'; status='ok'; run_id=$runId; check=$checked; publish=$published; summary=$published.summary } | ConvertTo-Json -Depth 24
+        [ordered]@{ stage='finish'; status='ok'; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary } | ConvertTo-Json -Depth 24
         exit 0
     }
 
@@ -171,8 +173,8 @@ try {
 
     switch ($Stage) {
         'preflight' {
-            $kwargs = [ordered]@{}
-            foreach ($key in 'skill_root','query','item_key','zotero_storage_dir','create_work_dirs') {
+            $kwargs = [ordered]@{ create_work_dirs = $false }
+            foreach ($key in 'skill_root','query','item_key','zotero_storage_dir') {
                 $value = Get-Field $input $key
                 if ($null -ne $value) { $kwargs[$key] = $value }
             }
@@ -198,7 +200,7 @@ try {
                 candidate_path = $candidate
                 vault_root = $vault
                 publication_role = (Get-Field $input 'publication_role')
-                cache_directory = (Join-Path $project '.z2o_work/cache/zotero')
+                cache_directory = (Join-Path $workRoot 'work/cache/zotero')
                 linked_output_path = (Join-Path $runRoot 'linked.md')
                 output_path = (Join-Path $runRoot 'bibliography-zotero-matches.json')
             }
@@ -341,7 +343,7 @@ try {
             }
 
             $resourceRoot = if (Get-Field $input 'resource_root') { [string](Get-Field $input 'resource_root') } else { Join-Path $workRoot 'output/assets' }
-            $normalized = if (Get-Field $input 'write_normalized_to') { [string](Get-Field $input 'write_normalized_to') } else { Join-Path $workRoot 'work/normalized.md' }
+            $normalized = if (Get-Field $input 'write_normalized_to') { [string](Get-Field $input 'write_normalized_to') } else { Join-Path $runRoot 'normalized.md' }
             $convert = Get-Field $input 'convert_markdown_tables'
             $strip = Get-Field $input 'strip_display_trailing_punctuation'
             $kwargs = [ordered]@{
@@ -480,6 +482,7 @@ try {
             $summary['asset_selection'] = Get-Field $r 'asset_selection'
             $summary['note_root_selection'] = Get-Field $r 'note_root_selection'
             $summary['naming_plan'] = Get-Field $r 'naming_plan'
+            $summary['supplementary_candidates'] = Get-Field (Get-Field $r 'item_inspection') 'supplementary_candidates'
             $summary['requires_user_confirmation'] = (Get-Field $sel 'requires_user_confirmation') -or (Get-Field $summary['asset_selection'] 'requires_user_confirmation') -or (Get-Field $summary['note_root_selection'] 'requires_user_confirmation')
             $summary['selection_status'] = Get-Field $sel 'status'
             $summary['selection_reason'] = Get-Field $sel 'reason'
@@ -508,6 +511,7 @@ try {
             $summary['crop_batches'] = @(@(Get-Field $r 'crop_batches') | ForEach-Object { [string](Get-Field $_ 'path') })
             $summary['crop_contact_sheet_destination'] = Get-Field $r 'crop_contact_sheet_destination'
             $summary['matched_glossary'] = Get-Field (Get-Field (Get-Field $r 'matched_glossary') 'file') 'path'
+            $summary['supplementary_sources'] = Get-Field $r 'supplementary_sources'
             $summary['metrics'] = Get-Field $r 'metrics'
             $summary['timings_ms'] = Get-Field $r 'timings_ms'
             $summary['receipt'] = Get-Field (Get-Field $r 'receipt') 'path'
@@ -573,6 +577,8 @@ try {
         stage = $Stage
         status = 'ok'
         run_id = $runId
+        work_dir = $workRoot
+        stage_dir = $runRoot
         elapsed_ms = $totalMs
         runtime = $runtimePath
         runtime_version = $version.version

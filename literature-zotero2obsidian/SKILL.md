@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.13
+version: v2.1.14
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -12,7 +12,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 首次同时询问同一 Vault 的原文根与译文根，保存为 `paths.source_note_root`、`paths.translation_note_root`；旧 `literature_root` 仅作候选，旧笔记留在原位。以 `note_root_selection` 回读为准，分别采用 `naming_plan.source_note_relative`、`translation_note_relative`；已确认的媒体目录继续共用。库内书目优先检索本版语言的笔记根。
 
-一次用户调用覆盖建档至发布回读。支持持续目标的宿主（如 DeepSeek Harness）在首次工具调用时创建本篇目标，以实际笔记路径、发布回执和所有引用附件哈希匹配为完成条件。阶段之间保持目标活动；遇到普通文本形式的工具调用、检查失败或提前返回，由同一目标继续调用真实工具，修复后接着执行。首次配置确认在当前任务内等待用户回答。只有外部依赖确实阻塞且无可执行步骤时才报告阻塞。
+一次用户调用覆盖建档至发布回读。沿用当前任务目标和 `WorkDir`，以双稿实际路径、发布回执和引用附件哈希完成交付。配置待确认时在当前任务内等待回答。
 
 单篇用[驱动脚本](references/rust-entrypoints.md#五阶段驱动脚本)完成 preflight → prepare → crop → 原文候选 → finish。需翻译时继续 start-translation → 译文候选 → finish。两版共用 prepare 和 crop。
 
@@ -30,7 +30,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 目标是在一次冷启动内完成整篇建档，避免把时间花在可省略的探测和重复校验上：
 
-- 每个驱动阶段调用一次；正常路径不调用 `describe`/`list`/`help`，不逐个尝试其他入口。
+- 按本阶段回执决定下一步。输入与 SHA 未变时复用成功回执；失败时一次修齐缺项，再重跑受影响阶段。正常路径无需 `describe`/`list`/`help`。
 - 源码、术语和图表候选都从 prepare 回执取；`clean-layout.md` 一次读入或按大文件分段，不逐段 grep 往返。
 - 只看 crop 拼图（`crop-contact-sheet.png`）确认裁框。只有拼图无法辨认编号、方向或标签时，才单独查看对应裁图；不逐页查看 PDF 页，不额外调用 `pdftoppm`/ImageMagick 补渲染（`render_pages=auto` 未渲染的页不代表正文缺失）。
 - 候选**一次写完整文件**，不在写完后为纯格式微调反复编辑；check 后只修机械失败或明确事实错误，改过才重验。
@@ -39,13 +39,13 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 ## 完整任务的完成入口
 
-1. `preflight`：一次驱动调用，传 `skill_root` 与 `create_work_dirs=false`。`config_selection.status = "selected"` 时直接采用 `template_root`、`templates` 证据与 `glossary.path`，不再提问；`requires_user_confirmation = true` 时才合并一次提问。同时检查 `asset_selection`。首次或旧配置未经确认时，询问附件目录并提示「这是固定配置，后续一直沿用；需要更改时请在提示词中明确说明」。确认后用一次 `user_profile.patch` 保存绝对路径 `paths.assets_resource_dir` 和 `preferences.confirmed_asset_location={vault: 当前库绝对路径, directory: 同一附件绝对路径}`，重跑预检。模板正文用 `read` 取一次，不 grep 模板找占位符。
+1. `preflight`：传 `skill_root` 和 `item_key` 或 `query`。`config_selection.status = "selected"` 时采用回执中的模板与术语表。仅在选择待确认时一起询问缺项；首次确认附件目录时说明后续沿用，按 `asset_selection` 保存目录后在同一 `WorkDir` 重跑预检。模板正文只读一次。
 2. `prepare`：一次驱动调用，固定 `pdf_path`、`dpi:150`、`render_pages:"auto"`。从结果读 `pdf_clean_markdown.path`、`matched_glossary`、`crop_batches`、`crop_contact_sheet_destination`；`ocr_calls=0` 且 PDF 有扫描页时先检查 `~/.z2o/runtime` 下同版本 `ocr`，不要继续生成残缺候选。Zotero 条目信息用一次本地查询或 PDF 路径/DOI 推断，不反复查库。
 3. `crop`：一次驱动调用，传 `pdf_path` 与本次 `prepare_result`；驱动已在渲染前核对回执、源 PDF、批次区域和批次 SHA。裁图落库外 `crops`，随后用**一条** PowerShell 将 `crops\*.png` 镜像到 `<WorkDir>\output\assets\<已确认的库相对附件目录>\<年份>\<第一作者>\<资源桶>`（check 的 `resource_root`）。只看拼图。
-4. 写完整原文候选，包括正文、书目、附录图与视频，资源统一写库根相对链接，如 `![[文献/attachments/…]]`。按来源登记章节调用、表题与合并跨度，保留待人工核对项。
+4. 写完整原文候选。综合 preflight 的 `supplementary_candidates`、prepare 的 `supplementary_sources` 和出版者附件清单，核对主文附录、独立补材、补充视频及数据可用性声明。补材按[补充材料技能](../literature-supplement-materials/SKILL.md)整理，置于主文书目后，双稿共享实物并各自嵌入。资源统一使用库根相对链接，如 `![[文献/attachments/…]]`。按来源保留标题层级，小节块 ID 用 `^sec-4-1`，显示编号仍为 `4.1`。
 5. 对原文执行 `finish -Authorized`，传 `publication_role=source_note` 和原文目标。保存 `source_publication`。翻译时调用 `start-translation`，以 `protected_translation_input` 起稿，保留公式占位符和逻辑块。原式见 `translation_input`。执行 `finish` 时传 `publication_role=translated_note`、同一凭证及译文目标，由 Rust 还原公式。恢复只续缺失阶段。既有目标按此前回执的 SHA 校验，遇人工改动保留并告知用户。
 
-启动时传入调用项目根，使用 preflight 返回的 `work_dir`（位于 `.z2o_work`）处理本次任务。
+启动时传入调用项目根。preflight 创建本任务专属 `.z2o_work` 子目录，后续阶段及重跑预检都传同一个 `-WorkDir`。
 
 每份书目（主文和 SI 分开）在 check 前调用 `link-bibliography`，使用返回的候选稿。
 
