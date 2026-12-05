@@ -196,7 +196,19 @@ try {
 
     if ($Stage -eq 'finish') {
         if (-not $Authorized) { throw 'finish requires explicit -Authorized' }
-        $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
+        $checkInput = $InputFile
+        $linked = $null
+        if ((Get-Field $input 'link_bibliography') -eq $true) {
+            $linked = (& $PSCommandPath -Stage link-bibliography -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $InputFile | Out-String) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $linked.status -ne 'ok' -or -not $linked.summary.linked_candidate.path) {
+                $script:StageFailure = @{ code='LINK_BLOCKED'; detail=$linked }
+                throw 'Use the bibliography result to locate and repair the blocker before retrying finish.'
+            }
+            $input['candidate_path'] = $linked.summary.linked_candidate.path
+            $checkInput = Join-Path $runRoot 'check-input.json'
+            Write-JsonFile $checkInput $input
+        }
+        $checked = (& $PSCommandPath -Stage check -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $checkInput | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $checked.summary.mechanical_status -ne 'pass' -or
             -not $checked.summary.candidate_written) {
             $script:StageFailure = @{ code='CHECK_BLOCKED'; detail=$checked }
@@ -212,7 +224,9 @@ try {
             $script:StageFailure = @{ code='PUBLISH_BLOCKED'; detail=$published }
             throw 'Review the publish result and verify the target state before retrying finish.'
         }
-        [ordered]@{ stage='finish'; status='ok'; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary } | ConvertTo-Json -Depth 24
+        $result = [ordered]@{ stage='finish'; status='ok'; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary }
+        if ($linked) { $result['links'] = $linked }
+        $result | ConvertTo-Json -Depth 24
         exit 0
     }
 
@@ -251,10 +265,11 @@ try {
             $references = [string](Get-Field $input 'references_path')
             $candidate = [string](Get-Field $input 'candidate_path')
             $vault = [string](Get-Field $input 'vault_root')
-            if (-not $references -or -not $candidate -or -not $vault) {
-                throw 'link-bibliography requires references_path, candidate_path and the selected vault_root'
+            if (-not $candidate -or -not $vault) {
+                throw 'link-bibliography requires candidate_path and the selected vault_root'
             }
-            New-Request 'links' 'vault_library.match_zotero_catalogs' @($references) @{
+            $referenceInput = if ($references) { $references } else { $null }
+            New-Request 'links' 'vault_library.match_zotero_catalogs' (,$referenceInput) @{
                 candidate_path = $candidate
                 vault_root = $vault
                 publication_role = (Get-Field $input 'publication_role')

@@ -207,6 +207,90 @@ struct Edit{a:usize,b:usize,rule:&'static str,after:String}
 struct Pass<'a>{text:&'a str,rows:Vec<Line>,offsets:Offsets,options:Options,display_whole_rows:HashSet<usize>,display_end_rows:HashSet<usize>,heading_renames:HashMap<String,String>,spans:Vec<Span>,edits:Vec<Edit>,issues:Vec<Value>}
 impl<'a> Pass<'a>{
     fn new(text:&'a str,options:Options)->Self{Self{text,rows:syntax::lines(text),offsets:Offsets::new(text),options,display_whole_rows:HashSet::new(),display_end_rows:HashSet::new(),heading_renames:HashMap::new(),spans:vec![],edits:vec![],issues:vec![]}}
+    fn link_video_mentions(&mut self, spans: &[Span], links: &HashMap<usize, syntax::Link>) {
+        let text = self.text;
+        if !text.contains("^mov-") { return; }
+        let mut anchors = HashMap::new();
+        for (index, row) in self.rows.iter().copied().enumerate() {
+            let body = syntax::body(text, row);
+            let Some(anchor) = crate::validate::anchor(body).filter(|id| rx!(r"^mov-s[0-9]+$").is_match(id)) else { continue; };
+            let embed_row = if crate::validate::whole_anchor(body).is_some() {
+                self.rows[..index].iter().rev().find(|row| !syntax::body(text, **row).trim().is_empty()).copied()
+            } else { Some(row) };
+            let embed = embed_row.is_some_and(|row| {
+                let start = row.start + syntax::body(text, row).len() - syntax::body(text, row).trim_start().len();
+                let i = spans.partition_point(|span| span.b <= start);
+                spans.get(i).is_some_and(|span| span.a == start && span.kind == "link"
+                    && text[start..span.b].starts_with("![[")
+                    && rx!(r"(?i)\.(?:mp4|webm|mov|m4v|ogv)(?:\||\]\])").is_match(&text[start..span.b]))
+            });
+            let entry = anchors.entry(anchor).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= embed;
+        }
+        let valid = |id: &str| anchors.get(id) == Some(&(1, true));
+        let mut bibliography = None;
+        let mut paragraphs = Vec::<(usize, usize)>::new();
+        let mut paragraph = None::<(usize, usize)>;
+        for row in self.rows.iter().copied() {
+            let body = syntax::body(text, row);
+            let i = spans.partition_point(|span| span.b <= row.start);
+            let block = spans.get(i).filter(|span| span.a <= row.start && span.b >= row.body_end);
+            let heading = block.filter(|span| span.kind == "literal" && span.a == row.start)
+                .and_then(|_| crate::validate::heading(body));
+            if let Some((level, title)) = heading {
+                if bibliography.is_some_and(|parent| level <= parent) { bibliography = None; }
+                if bibliography.is_none() && crate::validate::bibliography_heading(title) {
+                    bibliography = Some(level);
+                }
+            }
+            let excluded = bibliography.is_some() || heading.is_some() || body.trim().is_empty()
+                || block.is_some_and(|span| !matches!(span.kind, "link" | "code" | "math"))
+                || crate::validate::whole_anchor(body).is_some()
+                || crate::validate::anchor(body).is_some_and(|id| id.starts_with("mov-"))
+                || rx!(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$").is_match(body);
+            let new_item = rx!(r"^ {0,3}(?:[-+*]|[0-9]+[.)])[ \t]+").is_match(body);
+            if excluded || new_item {
+                paragraphs.extend(paragraph.take());
+            }
+            if !excluded {
+                paragraph.get_or_insert((row.start, row.body_end)).1 = row.body_end;
+            }
+        }
+        paragraphs.extend(paragraph);
+
+        for (begin, end) in paragraphs {
+            let i = spans.partition_point(|span| span.b <= begin);
+            let protected = &spans[i..spans.partition_point(|span| span.a < end)];
+            let mentions = rx!(r"(?i)\b(?:video supplement|supplementary video|video)[ \t]+s([0-9]+)\b|(?:补充视频|视频)[ \t]*s([0-9]+)|\b(?:the video supplement|the supplementary video)\b|补充视频|视频截图");
+            let mut targets = HashSet::new();
+            for span in protected {
+                if span.kind != "link" { continue; }
+                let target = links.get(&span.a).filter(|link| !link.image).map(|link| link.href.as_str())
+                    .or_else(|| text[span.a..span.b].strip_prefix("[[")?.strip_suffix("]]")?.split('|').next());
+                if let Some(id) = target.and_then(|target| target.strip_prefix("#^"))
+                    .filter(|id| rx!(r"^mov-s[0-9]+$").is_match(id)) {
+                    targets.insert(id.to_owned());
+                }
+            }
+            let mut pending = Vec::new();
+            for hit in mentions.captures_iter(&text[begin..end]) {
+                let value = hit.get(0).unwrap();
+                let (start, end) = (begin + value.start(), begin + value.end());
+                if protected.iter().any(|span| start < span.b && end > span.a) { continue; }
+                let explicit = hit.get(1).or_else(|| hit.get(2)).map(|n| format!("mov-s{}", n.as_str()));
+                if let Some(id) = &explicit { targets.insert(id.clone()); }
+                pending.push((start, end, explicit));
+            }
+            for (start, end, id) in pending {
+                let target = id.as_ref().or_else(|| (targets.len() == 1).then(|| targets.iter().next()).flatten());
+                if let Some(target) = target.filter(|id| valid(id)) {
+                    self.edit(start, end, "supplement_video_link", format!("[{}](<#^{target}>)", &text[start..end]));
+                }
+            }
+        }
+    }
+
     fn normalize_section_anchors(&mut self, spans:&[Span], links:&HashMap<usize,syntax::Link>){
         let text=self.text;
         let mut existing=HashSet::new();
@@ -686,6 +770,7 @@ impl<'a> Pass<'a>{
         if links_only{return Ok(());}
         let spans=self.spans.clone();let mut cursor=0;
         self.normalize_section_anchors(&spans,&links);
+        self.link_video_mentions(&spans, &links);
         let mut sections=SectionHeadings::default();
         let mut seen_headings = HashSet::new();
         let mut repeated_headings = HashSet::new();
@@ -945,7 +1030,7 @@ impl<'a> Pass<'a>{
             let stage=if matches!(e.rule,"split_percent"|"split_quantity"|"quantity"|"display_closing_punctuation"|"display_trailing_punctuation"){"math_formatting"}
                 else if matches!(e.rule,"block_spacing"|"cjk_space"|"image_hard_break"|"table_cjk_space"|"line_ending"){"whitespace_formatting"}
                 else if e.rule=="table_yaml_wrapper"{"tables"}
-                else if matches!(e.rule,"heading_link_sync"|"section_anchor"|"section_anchor_link"|"object_link_tilde"){"internal_links"}
+                else if matches!(e.rule,"heading_link_sync"|"section_anchor"|"section_anchor_link"|"object_link_tilde"|"supplement_video_link"){"internal_links"}
                 else if matches!(e.rule,"section_heading_level"|"section_heading_number"){"body_structure"}else{"punctuation_formatting"};
             changes.push(json!({"start":a as isize+shift,"end":b as isize+shift,"before":&self.text[e.a..e.b],"after":e.after,
                 "line":line,"column":column,"stage":stage,"rule":e.rule}));
@@ -1147,6 +1232,37 @@ mod tests{
                 .any(|finding| finding.code == "HEADING_SECTION_NUMBER"));
             assert_eq!(normalize_with_options(output, options).unwrap()["changes"], json!([]));
         }
+    }
+
+    #[test]
+    fn supplements_link_only_to_unique_video_objects() {
+        let note = concat!(
+            "The [Video Supplement S1](<#^mov-s1>) shows snapshots of the video supplement.\n\n",
+            "[补充视频S1](<#^mov-s1>)给出视频截图。\n\n",
+            "Video Supplement S1 and Video Supplement S2 show the video supplement.\n\n",
+            "[Video Supplement S1](<#^mov-s1>) and\nVideo Supplement S2 show the supplementary video.\n\n",
+            "Video Supplement S1\nshows a close-up of the video supplement.\n\n",
+            "The video supplement is discussed elsewhere.\n\n",
+            "`Video Supplement S1`\n\n",
+            "![[attachments/s1.mp4]] ^mov-s1\n\n",
+            "![[attachments/s2.mp4]]\n\n^mov-s2\n\n",
+            "## References\n\n1. Video Supplement S1. ^ref-1\n\n",
+            "### Journal articles\n\n2. Video Supplement S2. ^ref-2\n\n",
+            "## Supplementary material\n\nSee Video Supplement S2.\n",
+        );
+        let report = normalize(note).unwrap();
+        let linked = report["text"].as_str().unwrap();
+        assert!(linked.contains("snapshots of [the video supplement](<#^mov-s1>)"));
+        assert!(linked.contains("[视频截图](<#^mov-s1>)"));
+        assert!(linked.contains("[Video Supplement S1](<#^mov-s1>) and [Video Supplement S2](<#^mov-s2>) show the video supplement"));
+        assert!(linked.contains("[Video Supplement S2](<#^mov-s2>) show the supplementary video."));
+        assert!(linked.contains("shows a close-up of [the video supplement](<#^mov-s1>)."));
+        assert!(linked.contains("The video supplement is discussed elsewhere."));
+        assert!(linked.contains("`Video Supplement S1`"));
+        assert!(linked.contains("1. Video Supplement S1. ^ref-1"));
+        assert!(linked.contains("2. Video Supplement S2. ^ref-2"));
+        assert!(linked.contains("See [Video Supplement S2](<#^mov-s2>)."));
+        assert_eq!(normalize(linked).unwrap()["text"], linked);
     }
 
     #[test]

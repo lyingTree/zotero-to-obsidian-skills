@@ -1429,7 +1429,7 @@ pub fn invoke(request: Value) -> Result<Value> {
             vault_publish::verify_bilingual_pair(&vault, &source, &translated)?
         }
         "vault_library.match_zotero_catalogs" => {
-            let input = path(&c.positional("references_path")?)?;
+            let input = c.positional("references_path")?;
             let output = c.option("output_path", Value::Null);
             let candidate = c.option("candidate_path", Value::Null);
             let linked_output = c.option("linked_output_path", Value::Null);
@@ -1441,21 +1441,31 @@ pub fn invoke(request: Value) -> Result<Value> {
             let cache = (!cache.is_null()).then(|| path(&cache)).transpose()?;
             c.finish()?;
             ensure!(candidate.is_null() == linked_output.is_null(), "Supply both candidate_path and linked_output_path");
-            let (bytes, _) = files::read_bound(&input)?;
-            ensure!(bytes.len() <= 32 * 1024 * 1024, "Reference input exceeds size limit");
-            let references = parse_json(std::str::from_utf8(&bytes)?)?;
+            let candidate_markdown = if candidate.is_null() {
+                None
+            } else {
+                let candidate = path(&candidate)?;
+                ensure!(std::fs::metadata(&candidate)?.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
+                let (bytes, _) = files::read_bound(&candidate)?;
+                ensure!(bytes.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
+                Some(String::from_utf8(bytes)?)
+            };
+            let references = if input.is_null() {
+                vault_library::references_from_markdown(candidate_markdown.as_deref()
+                    .context("Supply references_path or a candidate with anchored bibliography entries")?)?
+            } else {
+                let (bytes, _) = files::read_bound(&path(&input)?)?;
+                ensure!(bytes.len() <= 32 * 1024 * 1024, "Reference input exceeds size limit");
+                parse_json(std::str::from_utf8(&bytes)?)?
+            };
             let references = references.get("references").unwrap_or(&references);
             let catalogs = zotero_local::accessible_catalogs(cache.as_deref(), runtime_reports::progress_line)?;
             let mut report = vault_library::match_zotero_catalogs(&catalogs, references)?;
             if !vault.is_null() {
                 vault_library::add_vault_reference_matches(&path(&vault)?, &mut report, role.as_str())?;
             }
-            if !candidate.is_null() {
-                let candidate = path(&candidate)?;
-                ensure!(std::fs::metadata(&candidate)?.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
-                let (bytes, _) = files::read_bound(&candidate)?;
-                ensure!(bytes.len() <= 32 * 1024 * 1024, "Candidate exceeds size limit");
-                let linked = match vault_library::link_zotero_references(std::str::from_utf8(&bytes)?, &report) {
+            if let Some(markdown) = candidate_markdown {
+                let linked = match vault_library::link_zotero_references(&markdown, &report) {
                     Ok(linked) => linked,
                     Err(error) => {
                         if !output.is_null() {

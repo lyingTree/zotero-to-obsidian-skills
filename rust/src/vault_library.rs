@@ -727,6 +727,84 @@ pub(crate) fn add_vault_reference_matches(
     Ok(())
 }
 
+pub(crate) fn references_from_markdown(markdown: &str) -> Result<Value> {
+    let inventory = crate::inventory::inspect(markdown)?;
+    ensure!(inventory.counts["bibliography"] == inventory.bibliography_anchors.len(),
+        "Every bibliography entry needs a unique recognized anchor");
+    let lines: Vec<_> = markdown.lines().collect();
+    let mut entries: Vec<_> = inventory.bibliography_anchors.into_iter().collect();
+    entries.sort_by_key(|(_, line)| *line);
+    let mut rows = Vec::with_capacity(entries.len());
+    for (anchor, number) in entries {
+        let line = lines.get(number - 1).context("Invalid bibliography line binding")?;
+        ensure!(crate::validate::anchor(line) == Some(anchor.as_str()), "Invalid bibliography anchor binding");
+        let identifiers: BTreeSet<_> = syntax::scan_links(line).into_iter()
+            .filter(|link| !link.image)
+            .filter_map(|link| link.href.starts_with("https://doi.org/").then(|| doi(&link.href)))
+            .filter(|id| id.starts_with("10.") && id.contains('/'))
+            .collect();
+        let identifier = (identifiers.len() == 1).then(|| identifiers.first()).flatten();
+        rows.push(json!({"anchor": anchor, "source_line": line, "doi": identifier}));
+    }
+    Ok(json!(rows))
+}
+
+fn bibliography_vault_link(source: &str, anchor: &str, relative: &str) -> Result<String> {
+    let (_, start) = crate::validate::entry(source).context("Numbered bibliography entry required")?;
+    let end = source.trim_end_matches([' ', '\t']).len() - anchor.len() - 1;
+    let citation = source.get(start..end).context("Empty bibliography citation")?.trim_end();
+    let target = relative.strip_suffix(".md").unwrap_or(relative);
+    let legacy = format!(" [[{relative}|Obsidian]]");
+    let citation = citation.replacen(&legacy, "", 1);
+    let encoded = relative.split('/').map(|part| {
+        percent_encoding::utf8_percent_encode(part, percent_encoding::NON_ALPHANUMERIC).to_string()
+    }).collect::<Vec<_>>().join("/");
+    let links = syntax::scan_links(&citation);
+    if citation.starts_with(&format!("[[{target}|"))
+        || links.first().is_some_and(|link| !link.image && link.start == 0 && link.href == encoded)
+    {
+        return Ok(source.to_owned());
+    }
+    let mut label = String::new();
+    let mut extras = Vec::new();
+    let mut cursor = 0;
+    for link in links {
+        ensure!(!link.image, "An embedded image cannot be used as citation link text");
+        label.push_str(&citation[cursor..link.start]);
+        let visible = &citation[link.label_start..link.label_end];
+        let original = &citation[link.start..link.end];
+        if parse_uri(&link.href).is_some() {
+            extras.push(original.to_owned());
+        } else {
+            label.push_str(visible);
+            extras.push(if link.href.starts_with("https://doi.org/") {
+                format!("[DOI]{}", &citation[link.label_end + 1..link.end])
+            } else { original.to_owned() });
+        }
+        cursor = link.end;
+    }
+    label.push_str(&citation[cursor..]);
+    let label = label.trim_end();
+    ensure!(!label.trim().is_empty(), "Empty bibliography link text");
+    let mut linked = source[..start].to_owned();
+    if label.contains(['[', ']', '|', '\\', '<', '>']) || label.contains("%%") {
+        let mut escaped = String::new();
+        for ch in label.chars() {
+            if ch.is_ascii_punctuation() { escaped.push('\\'); }
+            escaped.push(ch);
+        }
+        linked.push_str(&format!("[{escaped}]({encoded})"));
+    } else {
+        linked.push_str(&format!("[[{target}|{label}]]"));
+    }
+    for extra in extras {
+        linked.push(' ');
+        linked.push_str(&extra);
+    }
+    linked.push_str(&source[source[..end].trim_end().len()..]);
+    Ok(linked)
+}
+
 /// Apply matched destinations to explicitly bound single-line reference entries.
 pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> {
     let inventory = crate::inventory::inspect(markdown)?;
@@ -773,22 +851,24 @@ pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> 
             }
             None => source.to_owned(),
         };
-        let replacement = if let Some(relative) = text(&decision["vault_relative"]) {
+        let (replacement, legacy) = if let Some(relative) = text(&decision["vault_relative"]) {
             portable(relative)?;
             ensure!(!relative.contains(['[', ']', '|', '#', '^', '\r', '\n']), "Ambiguous vault link target");
             let link = format!("[[{relative}|Obsidian]]");
-            if replacement.contains(&link) {
-                replacement
+            let legacy = if replacement.contains(&link) {
+                replacement.clone()
             } else {
                 let trimmed = replacement.trim_end_matches([' ', '\t']);
                 let anchor_start = trimmed.len() - anchor.len() - 1;
                 let prefix = trimmed[..anchor_start].trim_end_matches([' ', '\t']);
                 format!("{prefix} {link}{}", &replacement[prefix.len()..])
-            }
+            };
+            (bibliography_vault_link(&replacement, anchor, relative)?, Some(legacy))
         } else {
-            replacement
+            (replacement, None)
         };
-        ensure!(line == source || line == replacement, "Source reference line no longer matches");
+        ensure!(line == source || line == replacement || legacy.as_deref() == Some(line),
+            "Source reference line no longer matches");
         ensure!(entries.insert(number, replacement).is_none(), "Duplicate reference anchor binding");
     }
     ensure!(entries.len() == inventory.bibliography_anchors.len(), "Every visible bibliography anchor must have a reference decision");
@@ -1093,10 +1173,25 @@ mod full_catalog_tests {
         for heading in ["## 18 References", "## 18 参考文献"] {
             let note = format!("# Paper\n\n{heading}\n{source_line}\n");
             let linked = link_zotero_references(&note, &report).unwrap();
-            let expected_line = source_line.replace(" ^ref-6",
-                &format!(" [Zotero]({uri}) [[{filename}|Obsidian]] ^ref-6"));
+            let citation = source_line.strip_prefix("6. ").unwrap().strip_suffix(" ^ref-6").unwrap()
+                .replace("[https://doi.org/10.1029/2004JD004752](https://doi.org/10.1029/2004JD004752)",
+                    "https://doi.org/10.1029/2004JD004752");
+            let target = filename.strip_suffix(".md").unwrap();
+            let expected_line = format!("6. [[{target}|{citation}]] [DOI](https://doi.org/10.1029/2004JD004752) [Zotero]({uri}) ^ref-6");
             assert_eq!(linked, format!("# Paper\n\n{heading}\n{expected_line}\n"));
             assert_eq!(link_zotero_references(&linked, &report).unwrap(), linked);
+            let legacy = note.replace(" ^ref-6", &format!(" [Zotero]({uri}) [[{filename}|Obsidian]] ^ref-6"));
+            assert_eq!(link_zotero_references(&legacy, &report).unwrap(), linked);
+            let legacy_without_zotero = note.replace(" ^ref-6", &format!(" [[{filename}|Obsidian]] ^ref-6"));
+            let mut legacy_report = report.clone();
+            legacy_report["references"][0]["reference"]["source_line"] =
+                json!(legacy_without_zotero.lines().last().unwrap());
+            assert_eq!(link_zotero_references(&legacy_without_zotero, &legacy_report).unwrap(), linked);
+            let derived = references_from_markdown(&note).unwrap();
+            assert_eq!(derived[0]["doi"], "10.1029/2004jd004752");
+            let mut derived_report = match_zotero_catalogs(std::slice::from_ref(&catalog), &derived).unwrap();
+            add_vault_reference_matches(root.path(), &mut derived_report, None).unwrap();
+            assert_eq!(link_zotero_references(&note, &derived_report).unwrap(), linked);
         }
         for (field, value) in [("year", json!(2024)), ("item_type", json!("preprint")), ("title", json!("Different title"))] {
             let mut conflicting = references.clone();

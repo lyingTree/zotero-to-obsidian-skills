@@ -61,7 +61,7 @@ $work = $preflight.work_dir
 
 | Stage | 必需字段 | 说明 |
 |---|---|---|
-| finish | 合并下方 check、publish 输入，省略 acceptance_receipt | 自动传递本次规范化文件和回执；保留检查、发布两份结果 |
+| finish | 合并 check、publish 输入，省略 acceptance_receipt。传 `link_bibliography: true` 时可选 `references_path` | 自动传递书目链接稿、规范化稿及检查回执 |
 | preflight | 无（可带 `query`/`item_key`） | 确认条目后返回 `work_dir`；重跑传原 `-WorkDir`。检查模板、附件目录和 `supplementary_candidates` |
 | prepare | `pdf_path` 和/或 `tex_target` | 返回 `crop_batches`、`tex_structure`、`supplementary_sources` 和 `receipt`。PDF 另返回 `engine_comparison` 和 `visual_review_regions` |
 | crop | `pdf_path`、`prepare_result` | 先在渲染前验证 prepare 证据回执自身 SHA-256，并按回执 `pdf_layout.source_file.sha256` 核对输入 PDF；再把全部批次文件中的区域逐项对回执 `crop_regions`，最后核对批次声明 SHA-256。任一不一致即停。多批各生成独立拼图 |

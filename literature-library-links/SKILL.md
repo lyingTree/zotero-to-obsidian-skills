@@ -1,6 +1,6 @@
 ---
 name: literature-library-links
-version: v2.1.15
+version: v2.1.16
 description: 将文献参考条目与 Obsidian 文献库中已有笔记核对，建立有身份与版本证据的跨文件出链。保留完整书目显示文字，不凭相似题名强配、不创建缺失文献。
 ---
 
@@ -23,7 +23,7 @@ description: 将文献参考条目与 Obsidian 文献库中已有笔记核对，
 
 LIB-A08 直接使用 [确定性阶段辅助](../literature-zotero2obsidian/references/atomic-stage-checks.md) 的 audit_unchanged_properties(stage="library") 比较原始 YAML 字节；对明确列出的出链目标运行 inspect_relative_files，文件存在不等于身份或版本唯一。
 
-1. 按原文版、译文版分别运行 `link-bibliography`，提交本版主文和 SI 书目。Rust 检索所有可访问 Zotero 库。输入 JSON 数组或 `{references: [...]}`，逐条提供 `anchor: "^ref-1"`、本版完整书目行 `source_line`、DOI 或 arXiv 证据及可确认的 `title`、`authors`、`year`、`item_type`。目录不完整时中止，歧义及弱候选看报告。链接失败时保留诊断报告，修正本版书目后重跑并使用返回的 `linked_candidate`。
+1. 原文、译文各在 `finish` 传 `link_bibliography: true`，或单独运行 `link-bibliography` 并使用 `linked_candidate`。Rust 从候选的主文及 SI 书目提取锚点、原行和明示 DOI，并检索所有可访问 Zotero 库。已有结构化证据时可传 `references_path`，按锚点绑定完整 `source_line` 及 DOI、arXiv、题名、作者、年份和类型。看报告处理歧义和缺失证据。
 2. 优先用结构化字段。年份缺失时可用书目行末明确列出的出版年份。完整且唯一的 DOI、期刊条目及一致年份可支持缺少 `item_type` 的书目；有冲突或重复 DOI 时保留待复核。核对候选题头、属性及关联 Zotero 条目。
 3. 保存 bibliography_id、参考 ID、目标路径、条目身份、版本证据和指纹；主文与各份 SI 的同号条目分别核对。
 
@@ -51,7 +51,7 @@ LIB-A08 直接使用 [确定性阶段辅助](../literature-zotero2obsidian/refer
 - [LIB-C20] 不得仅凭重复副本确认身份。
 - [LIB-C21] 库内出链只写入对应参考文献条目。
 - [LIB-C22] 库内出链使用库根相对完整路径。
-- [LIB-C23] 库内出链使用完整书目作为显示文字。
+- [LIB-C23] 库内出链使用完整书目作为显示文字，替换原有 `Obsidian` 短标签。列表编号和块锚点留在链接外。
 - [LIB-C24] 不写入 YAML 链接索引。
 - [LIB-C25] 不更新 YAML 链接索引。
 - [LIB-C26] 发现废弃键时交[属性技能](../literature-note-properties/SKILL.md)清理。

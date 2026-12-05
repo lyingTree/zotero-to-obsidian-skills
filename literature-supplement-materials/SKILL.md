@@ -1,6 +1,6 @@
 ---
 name: literature-supplement-materials
-version: v2.1.15
+version: v2.1.16
 description: 提取并翻译 Zotero 条目的补充材料（SI 文本、图、表、视频），合并为正文后的补充材料章节；在第 8 步排版与第 9 步链接之前执行。
 ---
 
@@ -18,6 +18,8 @@ description: 提取并翻译 Zotero 条目的补充材料（SI 文本、图、�
 - 读取[交接约定](../literature-zotero2obsidian/references/pipeline-contract.md)；涉及项目路径、模板、工具或阻断级别时读取[项目配置](../literature-zotero2obsidian/references/project-profile.md)。
 
 ## 执行步骤
+
+先用 preflight 附件清单及 prepare 的 `supplementary_sources` 定位来源。视频嵌入用 `^mov-s1` 等对应原号的锚点。Rust 链接明确编号的调用，并补链接同段唯一指向该视频的泛称。多个对象或跨段指代按原文核实。
 
 对明确列出的本地资源运行 [确定性阶段辅助](../literature-zotero2obsidian/references/atomic-stage-checks.md) 的 inspect_relative_files，实际读取文件并检查根边界及哈希；仍须按来源库存核对完整性、实际视频容器、编解码和首帧。
 

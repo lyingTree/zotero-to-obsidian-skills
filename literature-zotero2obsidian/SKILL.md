@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.15
+version: v2.1.16
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -47,9 +47,9 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 
 启动时传调用项目根。preflight 确认条目后创建 `.z2o_work/<时间戳>-<年份>-<第一作者>`。若 `work_dir` 为空，先按 `summary.search` 或 `item_inspection_error` 确定条目。取得工作目录后，全程复用同一 `-WorkDir`。
 
-`finish` 失败时按 `detail` 中的检查代码、位置或发布错误定位。修正候选、资源、来源绑定或阻断环境后再重跑。条件未变时沿用已有回执。
+`finish` 失败时读本篇 `detail` 的错误代码和位置。只在候选、资源、来源绑定或阻断条件已改变时重跑对应阶段。续跑使用本篇 prepare、check、发布回执和译前快照。现有记录足够时直接续跑，避免检索旧会话和生成临时脚本。
 
-每份书目（主文和 SI 分开）在 check 前调用 `link-bibliography`，使用返回的候选稿。
+两版 `finish` 各传 `link_bibliography: true`，由驱动串接书目链接、check 和 publish，保留各阶段回执。
 
 中断后从原 WorkDir 恢复：已有候选先 check，已有与候选 SHA 匹配的通过回执则继续 publish。调用工具须通过宿主工具接口；普通回复里的工具标记不执行。只有外部阻塞时才报告最后成功阶段、候选路径及阻塞原因。
 

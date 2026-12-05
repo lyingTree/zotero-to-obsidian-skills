@@ -1405,8 +1405,8 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         op: "vault_library.match_zotero_catalogs",
-        summary: "Match references against all accessible local Zotero libraries. To link a candidate, bind each entry with anchor (e.g. ^ref-1) and its exact source_line.",
-        args: &[req_arg("references_path", "path")],
+        summary: "Match references against all accessible local Zotero libraries. Pass null to extract anchored references and explicit DOIs from the candidate.",
+        args: &[req_arg("references_path", "path|null")],
         kwargs: &[opt_kw("output_path", "path|null", "null"),
             opt_kw("candidate_path", "path|null", "null"),
             opt_kw("linked_output_path", "path|null", "null"),
