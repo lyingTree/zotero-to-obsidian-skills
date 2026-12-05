@@ -1,6 +1,6 @@
 ---
 name: literature-zotero2obsidian
-version: v2.1.17
+version: v2.1.18
 description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默认译为中文，支持保留原文、指定步骤、断点续做和逐篇验收。只改文件名、属性或链接时，转交对应子 skill。
 ---
 
@@ -42,14 +42,14 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 1. `preflight`：传 `skill_root` 和 `item_key` 或 `query`。`config_selection.status = "selected"` 时采用回执中的模板与术语表。仅在选择待确认时一起询问缺项；首次确认附件目录时说明后续沿用，按 `asset_selection` 保存目录后在同一 `WorkDir` 重跑预检。模板正文只读一次。
 2. `prepare`：一次驱动调用，固定 `pdf_path`、`dpi:150`、`render_pages:"auto"`。从结果读 `pdf_clean_markdown.path`、`matched_glossary`、`crop_batches`、`crop_contact_sheet_destination`；`ocr_calls=0` 且 PDF 有扫描页时先检查 `~/.z2o/runtime` 下同版本 `ocr`，不要继续生成残缺候选。Zotero 条目信息用一次本地查询或 PDF 路径/DOI 推断，不反复查库。
 3. `crop`：一次驱动调用，传 `pdf_path` 与本次 `prepare_result`；驱动已在渲染前核对回执、源 PDF、批次区域和批次 SHA。裁图落库外 `crops`，随后用**一条** PowerShell 将 `crops\*.png` 镜像到 `<WorkDir>\output\assets\<已确认的库相对附件目录>\<年份>\<第一作者>\<资源桶>`（check 的 `resource_root`）。只看拼图。
-4. 写完整原文候选。综合 preflight 的 `supplementary_candidates`、prepare 的 `supplementary_sources` 和出版者附件清单，核对主文附录、独立补材、补充视频及数据可用性声明。补材按[补充材料技能](../literature-supplement-materials/SKILL.md)整理，置于主文书目后，双稿共享实物并各自嵌入。资源统一使用库根相对链接，如 `![[文献/attachments/…]]`。按来源保留标题层级，小节块 ID 用 `^sec-4-1`，显示编号仍为 `4.1`。
+4. 写完整原文候选。综合 preflight 的 `supplementary_candidates`、prepare 的 `supplementary_sources` 和出版者附件清单，核对主文附录、独立补材、补充视频及数据可用性声明。补材按[补充材料技能](../literature-supplement-materials/SKILL.md)整理，置于主文书目后，双稿共享实物并各自嵌入。资源统一使用库根相对链接，如 `![[文献/attachments/…]]`。按来源保留标题层级，章节调用用 `[[#实际完整标题|原显示文字]]`。
 5. 对原文执行 `finish -Authorized`，传 `publication_role=source_note` 和原文目标。保存 `source_publication`。翻译时调用 `start-translation`，以 `protected_translation_input` 起稿，保留公式占位符和逻辑块。原式见 `translation_input`。执行 `finish` 时传 `publication_role=translated_note`、同一凭证及译文目标，由 Rust 还原公式。恢复只续缺失阶段。既有目标按此前回执的 SHA 校验，遇人工改动保留并告知用户。
 
 启动时传调用项目根。preflight 确认条目后创建 `.z2o_work/<时间戳>-<年份>-<第一作者>`。若 `work_dir` 为空，先按 `summary.search` 或 `item_inspection_error` 确定条目。取得工作目录后，全程复用同一 `-WorkDir`。
 
 `finish` 失败时读本篇 `detail` 的错误代码和位置。只在候选、资源、来源绑定或阻断条件已改变时重跑对应阶段。续跑使用本篇 prepare、check、发布回执和译前快照。现有记录足够时直接续跑，避免检索旧会话和生成临时脚本。
 
-两版 `finish` 各传 `link_bibliography: true`，由驱动串接书目链接、check 和 publish，保留各阶段回执。
+两版 `finish` 均传 `link_bibliography: true`。译稿写入后自动用原译回执执行 `verify-pair`。若回读失败，使用返回的 `pair_input` 复核已写稿件。
 
 中断后从原 WorkDir 恢复：已有候选先 check，已有与候选 SHA 匹配的通过回执则继续 publish。调用工具须通过宿主工具接口；普通回复里的工具标记不执行。只有外部阻塞时才报告最后成功阶段、候选路径及阻塞原因。
 
@@ -102,7 +102,7 @@ description: 编排 Zotero 全文到 Obsidian 文献笔记的完整流程，默�
 - [PIPE-C35] 用户仅要方案、审查或候选时，交付范围止于该请求。
 - [PIPE-C36] 主文全部内容（含主文参考文献）排在补充材料之前。
 - [PIPE-C37] 「Zotero原条目」排在文献内容的最后。
-- [PIPE-C38] 参考文献标题参加所在层级的连续编号，例如 `## 10 参考文献`。
+- [PIPE-C38] 参考文献标题沿用来源的层级与已有编号。
 - [PIPE-C39] 仅在用户明确指定时调用 `zotero_local.sync_child_note` 同步子笔记，按[Zotero note 兼容](references/project-profile.md#zotero-note-兼容)预检、授权并记录回读结果。
 - [PIPE-C40] 子步骤可独立调用。
 - [PIPE-C41] 按需读取同一 skills 根下的规则。

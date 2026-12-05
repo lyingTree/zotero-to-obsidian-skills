@@ -32,14 +32,15 @@ impl Inventory{
                 && !syntax::escaped(&line, at)
         };
         let mut resources = Vec::new();
+        let mut targets = Vec::new();
         for link in syntax::scan_links(&line).into_iter().filter(|l|active(l.start)){
             if link.image{resources.push((link.start,link.href.clone(),"markdown"));}
             let decoded=percent_encoding::percent_decode_str(&link.href).decode_utf8_lossy();
             if let Some(target)=decoded.strip_prefix("#^").filter(|s|rx!(r"^[A-Za-z0-9-]+$").is_match(s)){
-                self.targets.push(("block",target.into(),number));
+                targets.push((link.start, "block", target.into()));
             }
             if link.href.starts_with('#')&&!link.href.starts_with("#^")&&!link.image{
-                self.targets.push(("heading",percent_encoding::percent_decode_str(&link.href[1..]).decode_utf8_lossy().into_owned(),number));
+                targets.push((link.start, "heading", percent_encoding::percent_decode_str(&link.href[1..]).decode_utf8_lossy().into_owned()));
             }
         }
         for cap in rx!(r"!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
@@ -57,11 +58,15 @@ impl Inventory{
         }
         self.resources.extend(resources.into_iter().map(|(_, href, syntax)| (href, number, syntax)));
         for cap in rx!(r"\[\[#\^([A-Za-z0-9-]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
-            if active(cap.get(0).unwrap().start()){self.targets.push(("block",cap[1].into(),number));}
+            let start = cap.get(0).unwrap().start();
+            if active(start) { targets.push((start, "block", cap[1].into())); }
         }
         for cap in rx!(r"\[\[#([^|\]\n]+)(?:\|[^\]\n]*)?\]\]").captures_iter(&line){
-            if !cap[1].starts_with('^')&&active(cap.get(0).unwrap().start()){self.targets.push(("heading",cap[1].into(),number));}
+            let start = cap.get(0).unwrap().start();
+            if !cap[1].starts_with('^') && active(start) { targets.push((start, "heading", cap[1].into())); }
         }
+        targets.sort_by_key(|(start, _, _)| *start);
+        self.targets.extend(targets.into_iter().map(|(_, kind, target)| (kind, target, number)));
     }
 }
 pub(crate) fn visible(text:&str,keep_tables:bool)->Vec<String>{
@@ -96,6 +101,7 @@ pub fn inspect(text:&str)->Result<Inventory>{
     let lines:Vec<_>=text.split('\n').collect();
     let visible=visible(text,false);let tables=self::visible(text,true);
     let mut inv=Inventory::default();
+    let mut heading_stack = Vec::<(usize, String)>::new();
     for key in ["figures","equations","bibliography","tables","images"]{inv.counts.insert(key.into(),0);}
     let mut prior:Vec<(usize,String)>=vec![];let mut images=HashMap::new();
     let mut fence:Option<(u8,usize,usize)>=None;let mut equation=None;let mut bibliography=None;
@@ -156,6 +162,14 @@ pub fn inspect(text:&str)->Result<Inventory>{
             inv.event(if level==1{"header"}else{"heading"},number,number);
             let title=rx!(r"\\([^\w\s])").replace_all(title,|c:&regex::Captures|c[1].to_owned()).into_owned();
             *inv.headings.entry(title.clone()).or_default()+=1;
+            heading_stack.retain(|(parent, _)| *parent < level);
+            if level > 1 {
+                heading_stack.push((level, title.clone()));
+                if heading_stack.len() > 1 {
+                    let path = heading_stack.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("#");
+                    *inv.headings.entry(path).or_default() += 1;
+                }
+            }
             if bibliography.is_some_and(|b|level<=b){bibliography=None;}
             if validate::bibliography_heading(&title){bibliography=Some(level);}
         }else if rx!(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$").is_match(&line){bibliography=None;}
@@ -199,9 +213,9 @@ mod math_environment_tests {
         let text = "见 `中文 [[#隐藏]]` 和 $× [[#隐去]]$ 后的 [[#2 $L^2$ 方法|第2节]]、[[#^sec-2]]、[第3节](<#3 结果>)、![图](<media/a.png>)、![[media/图.png]]";
         let inventory = super::inspect(text).unwrap();
         assert_eq!(inventory.targets, vec![
-            ("heading", "3 结果".into(), 1),
-            ("block", "sec-2".into(), 1),
             ("heading", "2 $L^2$ 方法".into(), 1),
+            ("block", "sec-2".into(), 1),
+            ("heading", "3 结果".into(), 1),
         ]);
         assert_eq!(inventory.resources, vec![
             ("media/a.png".into(), 1, "markdown"),

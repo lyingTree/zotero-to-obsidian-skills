@@ -1224,74 +1224,91 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     let layout_dir=evidence.join("pdf-layout").join(layout_key);
     let local_tex=opt.tex_target.and_then(Value::as_str).map(str::trim).map(Path::new).filter(|p|p.is_file());
     let tex_binding=local_tex.map(check_ledger::bind_file).transpose()?;
-    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v3-list-continuation",opt.tex_target,tex_binding,pdf_sha]))?);
+    let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v4-prose-styles",opt.tex_target,tex_binding,pdf_sha]))?);
     let tex_dir=evidence.join("tex").join(tex_key);
     let matched_glossary_file=evidence.join("matched-glossary.md");
     fs::create_dir_all(&evidence)?;
 
-    let tex_started=std::time::Instant::now();
-    let mut tex_summary=Value::Null;
-    let mut tex_ok=false;
-    if let Some(target)=opt.tex_target{
-        let cached_tex_struct=tex_dir.join("tex-structure.json");
-        let cached_tex_clean=tex_dir.join("clean-source.md");
-        if cached_tex_struct.is_file()&&cached_tex_clean.is_file(){
-            tex_ok=true;
-            tex_summary=json!({
-                "status":"cached",
-                "tex_structure":check_ledger::bind_file(&cached_tex_struct)?,
-                "clean_markdown":check_ledger::bind_file(&cached_tex_clean)?,
-            });
-        }else if let Some(raw_path)=target.as_str().map(str::trim).filter(|s|Path::new(s).is_file()){
-            let r=tex_source::prepare(Path::new(raw_path),"main",&tex_dir,tex_binding.as_ref().and_then(|v|v["sha256"].as_str()))?;
-            tex_ok=true;
-            tex_summary=json!({
-                "status":"ok",
-                "source_type":"local_tex",
-                "tex_structure":r["structure_json"],
-                "clean_markdown":r["clean_markdown"],
-                "counts":{
-                    "blocks":r["blocks"].as_array().map_or(0,Vec::len),
-                    "equations":r["equations"].as_array().map_or(0,Vec::len),
-                    "tables":r["tables"].as_array().map_or(0,Vec::len),
-                    "figures":r["figures"].as_array().map_or(0,Vec::len),
-                    "references":r["references"].as_array().map_or(0,Vec::len),
-                },
-            });
-        }else{
-            let r=tex_source::fetch_and_prepare(target,&tex_dir,"main",opt.pdf_path,opt.arxiv_timeout_seconds,true)?;
-            tex_ok=matches!(r["status"].as_str(),Some("ok"|"downloaded"|"ready"|"prepared"|"cached"));
-            if r.get("clean_markdown").is_some_and(|v|v.is_object()){tex_ok=true;}
-            tex_summary=r;
+    let prepare_tex = || -> Result<_> {
+        let tex_started=std::time::Instant::now();
+        let mut tex_summary=Value::Null;
+        let mut tex_ok=false;
+        if let Some(target)=opt.tex_target{
+            let cached_tex_struct=tex_dir.join("tex-structure.json");
+            let cached_tex_clean=tex_dir.join("clean-source.md");
+            if cached_tex_struct.is_file()&&cached_tex_clean.is_file(){
+                tex_ok=true;
+                tex_summary=json!({
+                    "status":"cached",
+                    "tex_structure":check_ledger::bind_file(&cached_tex_struct)?,
+                    "clean_markdown":check_ledger::bind_file(&cached_tex_clean)?,
+                });
+            }else if let Some(raw_path)=target.as_str().map(str::trim).filter(|s|Path::new(s).is_file()){
+                let r=tex_source::prepare(Path::new(raw_path),"main",&tex_dir,tex_binding.as_ref().and_then(|v|v["sha256"].as_str()))?;
+                tex_ok=true;
+                tex_summary=json!({
+                    "status":"ok",
+                    "source_type":"local_tex",
+                    "tex_structure":r["structure_json"],
+                    "clean_markdown":r["clean_markdown"],
+                    "counts":{
+                        "blocks":r["blocks"].as_array().map_or(0,Vec::len),
+                        "equations":r["equations"].as_array().map_or(0,Vec::len),
+                        "tables":r["tables"].as_array().map_or(0,Vec::len),
+                        "figures":r["figures"].as_array().map_or(0,Vec::len),
+                        "references":r["references"].as_array().map_or(0,Vec::len),
+                    },
+                });
+            }else{
+                let r=tex_source::fetch_and_prepare(target,&tex_dir,"main",opt.pdf_path,opt.arxiv_timeout_seconds,true)?;
+                tex_ok=matches!(r["status"].as_str(),Some("ok"|"downloaded"|"ready"|"prepared"|"cached"));
+                if r.get("clean_markdown").is_some_and(|v|v.is_object()){tex_ok=true;}
+                tex_summary=r;
+            }
         }
-    }
 
-    let tex_ms=tex_started.elapsed().as_millis();
-    let pdf_started=std::time::Instant::now();
-    let mut pdf_summary=Value::Null;
-    let mut figure_candidates=Value::Array(vec![]);
-    if let Some(pdf)=opt.pdf_path{
-        let r=if let Some(cached)=load_cached_layout(&layout_dir,pdf_sha.context("PDF fingerprint")?)?{
-            ensure!(crate::pdf_native_backends::Engines::open()?.is_some(),
-                "Native PDF engines unavailable for the cached three-engine layout");
-            cached
-        }else if layout_dir.exists() {
-            // Preserve degraded or incomplete evidence while retrying extraction.
-            let retry = tempfile::Builder::new().prefix("layout-retry-").tempdir_in(&evidence)?.keep();
-            prepare_pdf_layout(pdf,&retry,"main",render,opt.dpi,pdf_sha)?
-        }else{
-            prepare_pdf_layout(pdf,&layout_dir,"main",render,opt.dpi,pdf_sha)?
+        Ok((tex_summary, tex_ok, tex_started.elapsed().as_millis()))
+    };
+    let prepare_pdf = || -> Result<_> {
+        let pdf_started=std::time::Instant::now();
+        let mut pdf_summary=Value::Null;
+        let mut figure_candidates=Value::Array(vec![]);
+        if let Some(pdf)=opt.pdf_path{
+            let r=if let Some(cached)=load_cached_layout(&layout_dir,pdf_sha.context("PDF fingerprint")?)?{
+                ensure!(crate::pdf_native_backends::Engines::open()?.is_some(),
+                    "Native PDF engines unavailable for the cached three-engine layout");
+                cached
+            }else if layout_dir.exists() {
+                // Preserve degraded or incomplete evidence while retrying extraction.
+                let retry = tempfile::Builder::new().prefix("layout-retry-").tempdir_in(&evidence)?.keep();
+                prepare_pdf_layout(pdf,&retry,"main",render,opt.dpi,pdf_sha)?
+            }else{
+                prepare_pdf_layout(pdf,&layout_dir,"main",render,opt.dpi,pdf_sha)?
+            };
+            figure_candidates=r["figure_candidates"].clone();
+            pdf_summary=r;
+        }
+
+        Ok((pdf_summary, figure_candidates, pdf_started.elapsed().as_millis()))
+    };
+    // These branches write into separate evidence directories.
+    let ((tex_summary, tex_ok, tex_ms), (pdf_summary, figure_candidates, pdf_ms)) =
+        if opt.tex_target.is_some() && opt.pdf_path.is_some() {
+            std::thread::scope(|scope| -> Result<_> {
+                let tex = scope.spawn(prepare_tex);
+                let pdf = prepare_pdf();
+                let tex = tex.join().map_err(|_| anyhow::anyhow!("TeX preparation worker panicked"))?;
+                Ok((tex?, pdf?))
+            })?
+        } else {
+            (prepare_tex()?, prepare_pdf()?)
         };
-        figure_candidates=r["figure_candidates"].clone();
-        pdf_summary=r;
-    }
 
     let supplementary_sources = match pdf_summary["clean_markdown"]["path"].as_str()
         .or_else(|| tex_summary["clean_markdown"]["path"].as_str()) {
         Some(path) => supplementary_declarations(&fs::read_to_string(path)?),
         None => Vec::new(),
     };
-    let pdf_ms=pdf_started.elapsed().as_millis();
     let glossary_started=std::time::Instant::now();
     let mut matched_glossary=Value::Null;
     if let Some(gp)=opt.glossary_path{
@@ -1587,6 +1604,16 @@ mod tests{
             glossary_path:Some(&gl_path),render_pages:"auto",dpi:72,expected_pdf_sha256:None,arxiv_timeout_seconds:5,
         }).unwrap();
         let layout = crate::pipeline::read_json(Path::new(prep["pdf_layout"]["layout_blocks"]["path"].as_str().unwrap())).unwrap();
+        let tex = crate::pipeline::read_json(
+            Path::new(prep["tex"]["tex_structure"]["path"].as_str().unwrap())
+        ).unwrap();
+        assert_eq!(layout["source_file"]["sha256"], check_ledger::bind_file(&pdf).unwrap()["sha256"]);
+        let clean_tex_path = Path::new(prep["tex"]["clean_markdown"]["path"].as_str().unwrap());
+        let clean_pdf_path = Path::new(prep["pdf_layout"]["clean_markdown"]["path"].as_str().unwrap());
+        assert_ne!(clean_tex_path.parent(), clean_pdf_path.parent());
+        assert_eq!(tex["source_file"]["sha256"], check_ledger::bind_file(&tex_path).unwrap()["sha256"]);
+        assert_eq!(prep_cached["tex"]["status"], "cached");
+        assert_eq!(prep_cached["tex"]["tex_structure"], prep["tex"]["tex_structure"]);
         let expect_cache = complete_engine_comparison(&layout);
         assert_eq!(prep_cached["pdf_layout"]["status"]=="cached", expect_cache);
         let compact=prepare_paper_with_output(PreparePaperOptions{

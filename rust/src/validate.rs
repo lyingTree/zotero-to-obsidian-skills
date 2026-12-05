@@ -505,16 +505,6 @@ pub fn inspect(text:&str)->Inspection{
             Err(e)=>finding(&mut findings,"error","OBJECT_LINK_SCAN",1,format!("篇内链接扫描失败：{e}")),
         }
     }
-    let mut sections = crate::normalize::SectionHeadings::default();
-    for (index, line) in visible.iter().enumerate() {
-        if let Some((level, title)) = heading(line) {
-            let title = heading(lines[index]).map_or(title, |(_, raw_title)| raw_title);
-            if let Some((expected_level, prefix_len, prefix)) = sections.correction(level, title) {
-                finding(&mut findings, "error", "HEADING_SECTION_NUMBER", index + 1,
-                    format!("章节标题应为 {} {prefix}{}", "#".repeat(expected_level), &title[prefix_len..]));
-            }
-        }
-    }
     bibliography(&visible,&mut findings);
     findings.sort_by(|a,b|(a.line,a.code,&a.message).cmp(&(b.line,b.code,&b.message)));
     Inspection{findings,table_records:tables}

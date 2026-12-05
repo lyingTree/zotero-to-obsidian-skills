@@ -1064,6 +1064,16 @@ pub(crate) fn verify_translation_math(original: &str, translated: &str) -> Resul
             "Rich Table formula or value difference at table {table}, sheet {sheet}, row {row}, column {column}: source table line {:?} {before:?}, translation table line {:?} {after:?}",
             original_locations.table_lines.get(table - 1), translated_locations.table_lines.get(table - 1));
     }
+    let source_targets = original["targets"].as_array().context("Source link targets")?;
+    let translation_targets = translated["targets"].as_array().context("Translation link targets")?;
+    if source_targets != translation_targets {
+        let index = source_targets.iter().zip(translation_targets).position(|(a, b)| a != b)
+            .unwrap_or_else(|| source_targets.len().min(translation_targets.len()));
+        anyhow::bail!(
+            "Translation link target difference at reference {}: source {:?}, translation {:?}",
+            index + 1, source_targets.get(index), translation_targets.get(index)
+        );
+    }
     Ok(())
 }
 
@@ -1220,6 +1230,7 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
     let lines = crate::inventory::visible(text.trim_start_matches('\u{feff}'), false);
     let mut outline = Vec::new();
     let mut heading_ids = BTreeMap::new();
+    let mut heading_path = Vec::<(usize, String)>::new();
     let mut omitted = BTreeSet::new();
     let mut in_note = false;
     let mut body = false;
@@ -1255,7 +1266,15 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
         if let Some((level, title)) = crate::validate::heading(raw) {
             outline.push(level);
             let title = heading_escape.replace_all(title, "$1").into_owned();
-            heading_ids.insert(title, outline.len());
+            let mut register = |key| {
+                heading_ids.entry(key).and_modify(|id| *id = None).or_insert(Some(outline.len()));
+            };
+            heading_path.retain(|(parent, _)| *parent < level);
+            register(title.clone());
+            if level > 1 { heading_path.push((level, title)); }
+            if heading_path.len() > 1 {
+                register(heading_path.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("#"));
+            }
             structure.push(format!("h{level}"));
             for formula in inline_math.find_iter(raw) {
                 locations.inline.entry(structure.len()).or_default()
@@ -1321,7 +1340,7 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
     let targets = inventory.targets.iter().filter(|(_, _, line)| !omitted.contains(line))
         .map(|(kind, target, _)| {
             if *kind == "heading" {
-                json!([kind, heading_ids.get(target).copied()])
+                json!([kind, heading_ids.get(target).copied().flatten()])
             } else {
                 json!([kind, target])
             }
@@ -1370,7 +1389,7 @@ pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -
         let (bytes, _) = bounded(&path(&note["path"])?, hash(&note["sha256"])?)?;
         let note = std::str::from_utf8(&bytes)?;
         let errors = crate::validate::validate_note(note).into_iter()
-            .filter(|f| matches!(f.code, "MATH_DOUBLE_SUPERSCRIPT" | "INVALID_SECTION_ANCHOR" | "INVALID_SECTION_LINK" | "HEADING_SECTION_NUMBER"))
+            .filter(|f| matches!(f.code, "MATH_DOUBLE_SUPERSCRIPT" | "INVALID_SECTION_ANCHOR" | "INVALID_SECTION_LINK"))
             .collect::<Vec<_>>();
         ensure!(errors.is_empty(), "Invalid published formula or section link: {errors:?}");
         verify_zotero_footer(note, translated, true)?;
@@ -1637,6 +1656,17 @@ mod tests{
         ] {
             assert_ne!(structure(&changed), expected);
         }
+    }
+
+    #[test]
+    fn rejects_reordered_mixed_syntax_links_on_the_same_line() {
+        let headings = "## 1 First\n\n## 2 Second\n\n";
+        let source = format!("{headings}[[#1 First|first]] then [second](<#2 Second>).");
+        let equivalent = format!("{headings}[first](<#1 First>) then [[#2 Second|second]].");
+        let reversed = format!("{headings}[second](<#2 Second>) then [[#1 First|first]].");
+        super::verify_translation_math(&source, &equivalent).unwrap();
+        let failure = super::verify_translation_math(&source, &reversed).unwrap_err();
+        assert!(failure.to_string().contains("link target difference at reference 1"));
     }
 
     use super::*;

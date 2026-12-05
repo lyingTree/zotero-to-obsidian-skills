@@ -188,7 +188,18 @@ fn inline_many(u:&Value,values:&[&str],p:&str,targets:&TextMap,numbers:&HashMap<
                 fields(spec,p,"target label","")?;let target=line(&spec["target"],p)?;
                 let dest=targets.get(target).ok_or_else(||bad(p,format!("unresolved link target {target}")))?;
                 check(!ambiguous.contains(dest),p,&format!("link target resolves to multiple headings: {target}"))?;
-                format!("[{}](<#{dest}>)",literal(line(&spec["label"],p)?))
+                let label = line(&spec["label"], p)?;
+                if dest.starts_with('^') {
+                    if dest.starts_with("^eq-") {
+                        literal(label)
+                    } else {
+                        format!("[{}](<#{dest}>)", literal(label))
+                    }
+                } else {
+                    check(!dest.contains(['[', ']', '|']) && !label.contains(['[', ']', '|']),
+                        p, "unsupported delimiter in section link")?;
+                    format!("[[#{dest}|{label}]]")
+                }
             };rules.insert(format!("{typ}:{name}"),rendered);
         }
     }
@@ -218,7 +229,9 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
     for id in &expected{check(values.contains_key(*id),&format!("/content/{id}"),"missing unit")?;}
     for id in values.keys(){check(expected.contains(id.as_str()),&format!("/content/{id}"),"unexpected unit")?;}
     let mut targets=TextMap::new();let mut headings=TextMap::new();let mut numbers=HashMap::new();
-    let mut counts:HashMap<&str,usize>=HashMap::new();let mut sections = crate::normalize::SectionHeadings::default();let mut occupied=HashSet::new();
+    let mut counts:HashMap<&str,usize>=HashMap::new();let mut previous_heading_level = 1;
+    let mut heading_stack = Vec::<(usize, String)>::new();
+    let mut heading_paths = TextMap::new();let mut occupied=HashSet::new();
     let multi_si=units.iter().filter_map(|u|u["scope"].as_str().filter(|s|*s!="main")).collect::<HashSet<_>>().len()>1;
     for(i,u)in units.iter().enumerate(){
         let uid=u["unit_id"].as_str().unwrap();let k=u["kind"].as_str().unwrap();let scope=u["scope"].as_str().unwrap();
@@ -233,7 +246,8 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
         }
         if k=="heading"{
             let level=u["level"].as_u64().filter(|n|(2..=6).contains(n)).ok_or_else(||bad(&p,"heading requires level 2–6"))? as usize;
-            check(level <= sections.next_max_level(), &format!("{p}/level"), "heading skips a parent")?;
+            check(level <= previous_heading_level + 1, &format!("{p}/level"), "heading skips a parent")?;
+            previous_heading_level = level;
             // Legacy plans may still carry a boolean numbered field.
             check(u.get("numbered").is_none_or(Value::is_boolean), &p, "heading numbered must be boolean")?;
             let raw=v["text"].as_str().unwrap();
@@ -242,10 +256,14 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
             } else {
                 raw.to_owned()
             };
-            let (level, title) = sections.new_heading(level, &expanded);
+            let title = expanded;
             let rendered_body = if u.get("literals").is_some(){title.clone()}else{literal(&title)};
             headings.insert(uid.to_owned(),format!("{} {rendered_body}","#".repeat(level)));
-            targets.insert(uid.to_owned(),fragment(&title));continue;
+            heading_stack.retain(|(parent, _)| *parent < level);
+            heading_stack.push((level, title.clone()));
+            heading_paths.insert(uid.to_owned(), heading_stack.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("#"));
+            targets.insert(uid.to_owned(), title);
+            continue;
         }
         let mut anchor=u.get("anchor").cloned();
         if ref_kind(k){
@@ -264,7 +282,16 @@ fn render(plan:&Value,content:&Value)->R<(String,Vec<Value>)>{
     }
     let mut heading_counts=HashMap::new();
     for uid in headings.keys(){*heading_counts.entry(targets[uid].clone()).or_insert(0usize)+=1;}
-    let ambiguous=heading_counts.into_iter().filter(|(_,n)|*n>1).map(|(s,_)|s).collect();
+    for (uid, path) in heading_paths {
+        if heading_counts[&targets[&uid]] > 1 {
+            targets.insert(uid, path);
+        }
+    }
+    let mut resolved_counts = HashMap::new();
+    for uid in headings.keys() {
+        *resolved_counts.entry(targets[uid].clone()).or_insert(0usize) += 1;
+    }
+    let ambiguous = resolved_counts.into_iter().filter(|(_, n)| *n > 1).map(|(title, _)| title).collect();
     let mut out=String::new();let mut mapping=Vec::with_capacity(units.len());let mut offset=0;let mut current_line=1;
     if let Some(props)=plan.get("properties"){
         let yaml=yaml_emit::dump(props).map_err(|e|bad("/plan/properties",e.to_string()))?;

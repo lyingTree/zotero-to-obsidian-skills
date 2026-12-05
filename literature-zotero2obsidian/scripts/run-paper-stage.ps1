@@ -111,6 +111,7 @@ function Stop-Stage([string]$Message) {
     exit 1
 }
 
+$stageClock = [Diagnostics.Stopwatch]::StartNew()
 try {
     $runtimePath = (Resolve-Path -LiteralPath $Runtime).Path
     $longWindowsPath = $IsWindows -and $runtimePath.Length -ge 260
@@ -154,7 +155,7 @@ try {
         }
     }
     if ($Stage -eq 'preflight' -and -not $workRoot) {
-        $started = [DateTime]::UtcNow
+        $operationClock = [Diagnostics.Stopwatch]::StartNew()
         $requestJson = $preflightRequest | ConvertTo-Json -Depth 40
         $diagnostics = [IO.Path]::GetTempFileName()
         try {
@@ -172,7 +173,7 @@ try {
             Remove-Item -LiteralPath $diagnostics
         }
         $preflightResponse = ($response | Out-String) | ConvertFrom-Json -AsHashtable
-        $preflightElapsed = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        $preflightElapsed = [int]$operationClock.ElapsedMilliseconds
         $inspection = Get-Field (Get-Field $preflightResponse 'result') 'item_inspection'
         $naming = Get-Field (Get-Field $preflightResponse 'result') 'naming_plan'
         if (Get-Field $inspection 'item_key') {
@@ -225,7 +226,22 @@ try {
             $script:StageFailure = @{ code='PUBLISH_BLOCKED'; detail=$published }
             throw 'Review the publish result and verify the target state before retrying finish.'
         }
-        $result = [ordered]@{ stage='finish'; status='ok'; elapsed_ms=[int]([DateTime]::UtcNow - $started).TotalMilliseconds; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary }
+        $pair = $null
+        if ((Get-Field $input 'publication_role') -eq 'translated_note') {
+            $pairInput = Join-Path $runRoot 'pair-input.json'
+            Write-JsonFile $pairInput ([ordered]@{
+                vault_root = Get-Field $input 'vault_root'
+                source_publication = Get-Field $input 'source_publication'
+                translation_publication = Get-Field $published.summary 'publication_receipt'
+            })
+            $pair = (& $PSCommandPath -Stage verify-pair -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $pairInput | Out-String) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $pair.summary.status -ne 'verified') {
+                $script:StageFailure = @{ code='PAIR_READBACK_FAILED'; detail=$pair; publish=$published; pair_input=$pairInput }
+                throw 'The translation was written. Inspect the verification result and use verify-pair with the existing receipts.'
+            }
+        }
+        $result = [ordered]@{ stage='finish'; status='ok'; elapsed_ms=[int]$stageClock.ElapsedMilliseconds; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary }
+        if ($pair) { $result['pair'] = $pair }
         if ($linked) { $result['links'] = $linked }
         $result | ConvertTo-Json -Depth 24
         exit 0
@@ -532,12 +548,12 @@ try {
         }
         Write-JsonFile $reqPath $entry.request
 
-        $started = [DateTime]::UtcNow
+        $operationClock = [Diagnostics.Stopwatch]::StartNew()
         $stdout = if ($longWindowsPath) {
             Invoke-Z2oExecutable $runtimePath @('invoke', $reqPath, '--output', $resPath) -StderrFile $errPath -Seconds 7200
         } else { & $runtimePath invoke $reqPath --output $resPath 2> $errPath }
         $code = $LASTEXITCODE
-        $elapsed = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        $elapsed = [int]$operationClock.ElapsedMilliseconds
         $totalMs += $elapsed
         if ($null -ne $stdout) { [IO.File]::WriteAllText($outPath, ($stdout | Out-String)) }
         $script:RunMeta.requests += [pscustomobject]@{ request_path = $reqPath; result_path = $resPath }
@@ -671,7 +687,8 @@ try {
         run_id = $runId
         work_dir = $workRoot
         stage_dir = $runRoot
-        elapsed_ms = $totalMs
+        elapsed_ms = [int]$stageClock.ElapsedMilliseconds
+        runtime_elapsed_ms = $totalMs
         runtime = $runtimePath
         runtime_version = $version.version
         requests = @($script:RunMeta.requests | ForEach-Object { $_.request_path })

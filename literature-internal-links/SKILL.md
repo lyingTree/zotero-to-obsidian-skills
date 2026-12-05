@@ -1,7 +1,7 @@
 ---
 name: literature-internal-links
-version: v2.1.17
-description: 为文献正文中的图、表、公式和引文建立指向本篇对应对象或参考条目的链接，保留原编号与引文显示形式。用于篇内导航构建和断链修复，不匹配其他文献文件。
+version: v2.1.18
+description: 为文献正文中的引文、章节、图、表和视频建立篇内链接，保留原编号与引文显示形式。用于篇内导航构建和断链修复，不匹配其他文献文件。
 ---
 
 每次启动按[运行器入口](../literature-zotero2obsidian/references/rust-entrypoints.md#启动)取得与本技能版本匹配的 z2o。
@@ -24,7 +24,7 @@ description: 为文献正文中的图、表、公式和引文建立指向本篇�
 1. 先按来源登记所有目标。
 2. 按原文逐处登记调用，重复出现逐次登记。
 3. 将每处调用绑定到其实际支持的陈述。
-4. 为每处调用补建对应链接。中文对象词直接接篇内链接，如 `定理[2](#^thm-2)`，去掉源 TeX 排版用的 `~`。
+4. 只链接引文、章节、图、表和视频。命题、定理、定义、公式等保留编号与显示文字。引文定位文字保留为普通文本，如 `Proposition 3.1`。
 5. 直接读取 Markdown，逐处解析链接目标。Rich Table 先解析数据块，再核对各字段中的调用。
 6. 对照输入基线检查既有 ID。
 
@@ -57,10 +57,10 @@ description: 为文献正文中的图、表、公式和引文建立指向本篇�
 - [LINK-C21] 公式锚 `^eq-…` 绑定完整显示公式。
 - [LINK-C22] 公式锚位于闭合 `$$` 的下一行。
 - [LINK-C23] 保留已有公式 ID。
-- [LINK-C24] 保留已有公式调用目标。
+- [LINK-C24] 公式调用保留原编号和可见文字。
 - [LINK-C25] 保留公式表达式。
 - [LINK-C26] 保留公式 `\tag{…}`。
-- [LINK-C27] 图表公式调用只在正文中建立链接。
+- [LINK-C27] 图表调用只在正文中建立链接。
 - [LINK-C28] 书目引文核对范围包括题注。
 - [LINK-C29] 书目引文核对范围包括脚注文字。
 - [LINK-C30] 书目引文核对范围包括表格。
@@ -86,11 +86,11 @@ description: 为文献正文中的图、表、公式和引文建立指向本篇�
 - [LINK-C50] 引文之外的中文句子成分留在链接外。
 - [LINK-C51] 处理已有链接时不得生成嵌套链接。
 - [LINK-C52] 处理字面语法字符时不得使用造成误改的全局替换。
-- [LINK-C53] 章节与附录链接指向实际完整标题。
+- [LINK-C53] 章节与附录按所在稿的最终标题跳转，如 `[[#6 Conclusions|Sect. 6]]`。重名用父级路径。
 - [LINK-C54] 章节与附录链接保留原显示文字。
 - [LINK-C55] 迁移标题重命名或重编号影响的篇内链接。
 - [LINK-C56] 迁移标题重命名或重编号影响的可枚举入链。
-- [LINK-C57] 主文书目章节链接指向完整编号标题，如 `#10 参考文献`。
+- [LINK-C57] 主文书目章节链接指向实际完整标题，如 `#10 参考文献`。
 - [LINK-C58] 补充书目章节链接使用含上级标题的路径，如 `#11 补充材料#11.3 参考文献`。
 - [LINK-C59] 书目条目引文指向对应块锚。
 - [LINK-C60] 迁移书目脚注时先重连全部调用。
@@ -199,15 +199,15 @@ Rust 操作 `format_helpers.new_figure_table_anchor` 只生成 LINK-C133 的全�
 - [ ] [LINK-A14] 范围连接线没有 U+2013 残留。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A15] 可唯一匹配的引文漏链数为零。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A16] 每条篇内链接的源码目标均存在。 <!-- check-type: offline_outcome -->
-- [ ] [LINK-A17] 改名或重编号后的章节链接源码目标匹配完整编号标题。 <!-- check-type: offline_outcome -->
-- [ ] [LINK-A18] 受标题变更影响的可枚举入链源码目标匹配完整编号标题。 <!-- check-type: offline_outcome -->
+- [ ] [LINK-A17] 改名或重编号后的章节链接源码目标匹配实际完整标题。 <!-- check-type: offline_outcome -->
+- [ ] [LINK-A18] 受标题变更影响的可枚举入链源码目标匹配实际完整标题。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A19] 补充书目章节链接按上级章节区分。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A20] 书目条目引文落在对应块锚。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A24] 公式锚范围从起始 `$$` 开始。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A25] 公式锚范围覆盖完整公式。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A26] 公式锚范围止于闭合 `$$` 或紧随其后的锚行。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A27] 公式锚范围内不含公式及其锚行以外的内容。 <!-- check-type: offline_outcome -->
-- [ ] [LINK-A28] 现有公式引用仍指向对应块。 <!-- check-type: offline_outcome -->
+- [ ] [LINK-A28] 公式引用保留原编号和显示文字。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A29] 表格闭合围栏与表锚之间零空行。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A30] 表锚顶格书写。 <!-- check-type: offline_outcome -->
 - [ ] [LINK-A31] 表锚独占一行。 <!-- check-type: offline_outcome -->

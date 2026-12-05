@@ -1,6 +1,6 @@
 ---
 name: literature-body-format
-version: v2.1.17
+version: v2.1.18
 description: 规范 Obsidian 文献正文的标题层级、间距、加粗、段落、图表公式及参考文献编号。保留内容语义和既有锚点，不承担翻译或引用目标匹配。
 ---
 
@@ -26,9 +26,9 @@ description: 规范 Obsidian 文献正文的标题层级、间距、加粗、段
 1. 依原文章序整理候选结构。
 2. 按图清单逐幅放置原图。
 3. 按表清单逐表构建 Rich Table，包含图内数据表。
-4. 按公式清单逐式排版。
+4. 按公式清单逐式排版。TeX 强调可包含行内数学，表格行距命令留在源证据。
 5. 直接读取 Markdown 文件，按书目清单逐条核对参考文献。
-6. 按本页约束扫描量值与链接格式。
+6. 按本页约束扫描量值与链接。英文可见文本使用英文标点，去掉冗余间距，保护数学和链接目标。
 7. 向第 9 步交接受结构变化影响的调用。
 
 书目 ID 的兼容性按第 9 步的语法规则静态核对，保留对应 warning；不以插件运行作为验收条件。
@@ -57,7 +57,7 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 - [BODY-C09] 原文没有摘要时省略摘要节。
 - [BODY-C10] 摘要后直接接正文。
 - [BODY-C11] 首个章节 H2 从 `1` 开始。
-- [BODY-C12] 摘要不编号。其后各章节标题逐级连续编号，如 `1`、`1.1`、`1.1.1`，包括附录、声明、书目和补充材料。
+- [BODY-C12] 沿用原文章节、附录、声明、书目和补充材料的标题层级与已有编号。
 - [BODY-C13] 保留原附录标识，如 `## 8 Appendix A …`。
 - [BODY-C14] 「Zotero Item」标题不参与编号。
 - [BODY-C15] 保留原文章节层级。
@@ -358,7 +358,7 @@ Rich Table 的每张工作表分别检查 `title`。独立表标签使用 `**表
 - [ ] [BODY-A11] 原文无摘要时，候选稿没有摘要节。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A12] H1 内容为原题。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A13] 首个章节 H2 编号为 `1`。 <!-- check-type: offline_outcome -->
-- [ ] [BODY-A14] 章节逐级连续编号，附录原标识仍可识别。 <!-- check-type: offline_outcome -->
+- [ ] [BODY-A14] 章节保留原层级、已有编号和附录标识。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A15] 普通内容紧接标题下一行。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A16] 标题后首块为显示公式时留一空行。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A17] 受保护的语法块保持完整。 <!-- check-type: offline_outcome -->

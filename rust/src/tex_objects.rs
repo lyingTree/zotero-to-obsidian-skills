@@ -11,7 +11,7 @@ macro_rules! rx {
 }
 
 // Parse one balanced TeX argument, respecting escaped braces and Unicode.
-fn group(s: &str) -> Option<(&str, &str)> {
+pub(super) fn group(s: &str) -> Option<(&str, &str)> {
     let body = s.trim_start().strip_prefix('{')?;
     let mut depth = 1;
     let mut escaped = false;

@@ -499,10 +499,89 @@ fn unfolds_item_text_without_merging_the_next_item() {
     );
 }
 
+fn render_prose_styles(mut text: &str, depth: usize) -> String {
+    if depth == 32 {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    while !text.is_empty() {
+        if let Some((open, close)) = [
+            ("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]"),
+        ].into_iter().find(|(open, _)| text.starts_with(open)) {
+            let rest = &text[open.len()..];
+            let Some((end, _)) = rest.match_indices(close)
+                .find(|(i, _)| !crate::syntax::escaped(rest, *i)) else {
+                output.push_str(text);
+                break;
+            };
+            let end = open.len() + end + close.len();
+            output.push_str(&text[..end]);
+            text = &text[end..];
+            continue;
+        }
+        let style = [(r"\emph", "*"), (r"\textit", "*"), (r"\textbf", "**")]
+            .into_iter().find_map(|(command, marker)| {
+                let (body, rest) = objects::group(text.strip_prefix(command)?)?;
+                (!body.is_empty() && body.trim() == body).then_some((body, rest, marker))
+            });
+        if let Some((body, rest, marker)) = style {
+            output.push_str(marker);
+            output.push_str(&render_prose_styles(body, depth + 1));
+            output.push_str(marker);
+            text = rest;
+        } else {
+            let mut chars = text.chars();
+            let first = chars.next().unwrap();
+            output.push(first);
+            if first == '\\' {
+                // Keep escaped delimiters and the backslash of a control symbol together.
+                if let Some(ch) = chars.next() {
+                    output.push(ch);
+                }
+            }
+            text = chars.as_str();
+        }
+    }
+    output
+}
+
+fn strip_array_spacing_before_table(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    let (prefix, line) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
+    let Some(args) = line.trim_start().strip_prefix(r"\renewcommand") else { return text };
+    let Some((r"\arraystretch", number)) = objects::group(args) else { return text };
+    let Some((number, rest)) = objects::group(number) else { return text };
+    if rest.trim().is_empty() && number.trim().parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
+        prefix.trim_end()
+    } else {
+        text
+    }
+}
+
+#[test]
+fn renders_emphasis_with_math_and_preserves_source_table_layout_evidence() {
+    let raw = r"\begin{document}
+and the \emph{$(u,v)$-persistent Mayer path Betti number} is $\textbf{x}$.
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lc}
+step & 8 \\
+\end{tabular}
+\end{center}
+\end{document}";
+    let parsed = parse("source.tex", raw).unwrap();
+    let visible = render_clean_markdown(&parsed);
+    assert!(visible.contains(r"*$(u,v)$-persistent Mayer path Betti number* is $\textbf{x}$"));
+    assert!(!visible.contains("arraystretch"));
+    assert!(visible.contains("step & 8"));
+    assert!(parsed["blocks"].to_string().contains("arraystretch"));
+}
+
 fn render_clean_markdown(parsed:&Value)->String{
     let mut out=String::from("<!-- Derived from TeX source for reading/translation aid. Verify visible page order, headers & figures against PDF renders. -->\n\n");
     let mut refs_header=false;
-    for b in parsed["blocks"].as_array().into_iter().flatten(){
+    let mut blocks = parsed["blocks"].as_array().into_iter().flatten().peekable();
+    while let Some(b) = blocks.next() {
         let id=b["id"].as_str().unwrap_or("");
         let kind=b["kind"].as_str().unwrap_or("paragraph");
         let text=b["text"].as_str().unwrap_or("").trim();
@@ -518,7 +597,7 @@ fn render_clean_markdown(parsed:&Value)->String{
             "abstract"=>{
                 let prose = text.strip_prefix("\\begin{abstract}")
                     .and_then(|raw| raw.strip_suffix("\\end{abstract}")).unwrap_or(text);
-                out.push_str(&format!("## Abstract <!-- {id} -->\n\n{}\n\n", unfold_prose(prose.trim())));
+                out.push_str(&format!("## Abstract <!-- {id} -->\n\n{}\n\n", render_prose_styles(&unfold_prose(prose.trim()), 0)));
             }
             "section"=>{
                 let prefix=if text.starts_with("\\subsubsection"){"####"}
@@ -544,7 +623,19 @@ fn render_clean_markdown(parsed:&Value)->String{
                 out.push_str(&format!("- <!-- {id} --> {single}\n"));
             }
             _=>{
-                let joined = unfold_prose(text);
+                let text = if kind == "paragraph" && blocks.peek().is_some_and(|next| {
+                    next["kind"] == "table" && next["locator"]["line_start"].as_u64().zip(b["locator"]["line_end"].as_u64())
+                        .is_some_and(|(start, end)| start == end + 1)
+                }) {
+                    strip_array_spacing_before_table(text)
+                } else {
+                    text
+                };
+                if text.is_empty() {
+                    out.push_str(&format!("<!-- {id} -->\n\n"));
+                    continue;
+                }
+                let joined = render_prose_styles(&unfold_prose(text), 0);
                 out.push_str(&format!("<!-- {id} --> {joined}\n\n"));
             }
         }

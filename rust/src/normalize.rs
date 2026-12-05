@@ -134,75 +134,6 @@ pub(crate) fn zotero_footer_label(translated: bool) -> &'static str {
     if translated { "Zotero\u{539f}\u{6761}\u{76ee}" } else { "Zotero Item" }
 }
 
-#[derive(Default)]
-pub(crate) struct SectionHeadings {
-    counters: [usize; 5],
-    supplemental: bool,
-}
-
-impl SectionHeadings {
-    pub(crate) fn next_max_level(&self) -> usize {
-        self.counters.iter().rposition(|number| *number != 0).map_or(2, |depth| depth + 3)
-    }
-
-    // Return the expected heading level and the precise prefix edit. The
-    // title body stays intact, including original appendix labels.
-    pub(crate) fn correction(&mut self, level: usize, title: &str) -> Option<(usize, usize, String)> {
-        self.format(level, title, crate::validate::heading_number_prefix(title))
-    }
-
-    pub(crate) fn new_heading(&mut self, level: usize, title: &str) -> (usize, String) {
-        match self.correction(level, title) {
-            Some((level, removed, prefix)) => (level, format!("{prefix}{}", &title[removed..])),
-            None => (level, title.to_owned()),
-        }
-    }
-
-    fn format(&mut self, level: usize, title: &str, old_prefix: &str) -> Option<(usize, usize, String)> {
-        if level == 1 {
-            return None;
-        }
-        let unnumbered = &title[old_prefix.len()..];
-        let (visible, _) = crate::validate::mask_comments(unnumbered, None);
-        let label = visible.trim().trim_end_matches([':', '：']).trim_end().to_ascii_lowercase();
-        if label.is_empty() {
-            return None;
-        }
-        if rx!(r"^(?:zotero ?原条目|zotero item|\[(?:zotero ?原条目|zotero item)\]\(zotero://select/[^\s)]+\))$").is_match(&label) {
-            return (level != 2 || !old_prefix.is_empty()).then(|| (2, old_prefix.len(), String::new()));
-        }
-        if matches!(label.as_str(), "abstract" | "摘要" | "中文摘要" | "英文摘要") && !self.supplemental {
-            return (level != 2 || !old_prefix.is_empty()).then(|| (2, old_prefix.len(), String::new()));
-        }
-        let supplemental = rx!(r"^(?:supplement(?:ary|al)?[ \t]+(?:materials?|information)|supplements?|supporting information)(?:$|[\s:：()（）])|^(?:补充材料|补充资料|补充信息)").is_match(&label);
-        let appendix = rx!(r"^(?:appendix|appendices)(?:$|[\s[:punct:]：—–])|^附录").is_match(&label);
-        let references = crate::validate::bibliography_heading(visible.trim());
-        let statement = matches!(label.as_str(),
-            "code availability" | "data availability" | "code and data availability" |
-            "ai usage statement" | "video supplement" | "author contributions" |
-            "competing interests" | "disclaimer" | "financial support" | "review statement" |
-            "acknowledgements" | "acknowledgments" | "abstract" |
-            "代码可用性" | "数据可用性" | "代码和数据可用性" | "ai使用声明" | "ai 使用声明" |
-            "视频补充材料" | "视频补充" | "补充视频" | "补充视频说明" | "作者贡献" | "利益冲突" |
-            "免责声明" | "出版声明" | "经费支持" | "资金支持" | "资助" | "审稿声明" |
-            "审稿说明" | "评审声明" | "致谢" | "摘要" | "中文摘要" | "英文摘要");
-        let expected_level = if supplemental || (!self.supplemental && (references || appendix || statement)) {
-            2
-        } else {
-            level.min(self.next_max_level())
-        };
-        if expected_level == 2 {
-            self.supplemental = supplemental;
-        }
-        let depth = expected_level - 2;
-        self.counters[depth] += 1;
-        self.counters[depth + 1..].fill(0);
-        let prefix = self.counters[..=depth].iter().map(usize::to_string)
-            .collect::<Vec<_>>().join(".") + " ";
-        (expected_level != level || prefix != old_prefix).then_some((expected_level, old_prefix.len(), prefix))
-    }
-}
-
 #[derive(Clone,Debug)]
 struct Span{a:usize,b:usize,kind:&'static str}
 #[derive(Clone,Debug)]
@@ -294,46 +225,116 @@ impl<'a> Pass<'a>{
         }
     }
 
-    fn normalize_section_anchors(&mut self, spans:&[Span], links:&HashMap<usize,syntax::Link>){
-        let text=self.text;
-        let mut existing=HashSet::new();
-        let mut dotted=Vec::new();
-        for span in spans.iter().filter(|s|s.kind=="literal"&&text[s.a..s.b].starts_with('^')) {
-            let id=&text[span.a+1..span.b];
-            let row=self.rows[syntax::row_at(&self.rows,span.a)];
-            if !text[span.b..row.body_end].trim().is_empty() ||
-                (span.a!=row.start&&!text[row.start..span.a].ends_with(char::is_whitespace)){continue;}
-            if rx!(r"^sec-[0-9]+(?:\.[0-9]+)+$").is_match(id){dotted.push((span,id));}
-            else{existing.insert(id.to_owned());}
-        }
-        let mut targets=HashMap::new();
-        for (_,id) in &dotted {
-            *targets.entry(id.replace('.',"-")).or_insert(0)+=1;
-        }
-        let mut replacements=HashMap::new();
-        for (span,id) in dotted {
-            let replacement=id.replace('.',"-");
-            if existing.contains(&replacement) || targets[&replacement]>1 {
-                self.issue("SECTION_ANCHOR_COLLISION",span.a,"小节锚点与已有锚点冲突。","error");
+    fn normalize_body_targets(
+        &mut self,
+        spans: &[Span],
+        links: &HashMap<usize, syntax::Link>,
+        repeated_headings: &HashSet<String>,
+    ) {
+        let text = self.text;
+        // Read the actual titles after typography edits have settled.
+        let headings_changed = self.edits.iter().any(|edit| matches!(edit.rule, "cjk_space" | "english_prose") &&
+            crate::validate::heading(syntax::body(text, self.rows[syntax::row_at(&self.rows, edit.a)])).is_some());
+        let mut anchors = HashMap::new();
+        let mut duplicates = HashSet::new();
+        let mut hierarchy: Vec<(usize, String)> = Vec::new();
+        let mut paths = HashSet::new();
+        let mut repeated_paths = HashSet::new();
+        let mut previous_heading = None;
+        for span in spans {
+            let raw = &text[span.a..span.b];
+            if span.kind != "literal" {
                 continue;
             }
-            self.edit(span.a+1,span.b,"section_anchor",replacement.clone());
-            replacements.insert(id,replacement);
-        }
-        for span in spans.iter().filter(|s|s.kind=="link") {
-            if let Some(link)=links.get(&span.a).filter(|l|!l.image) {
-                let decoded=percent_encoding::percent_decode_str(&link.href).decode_utf8_lossy();
-                if let Some(new)=decoded.strip_prefix("#^").and_then(|id|replacements.get(id)) {
-                    if let Some((start,end,_))=syntax::image_destination_span(text,link){
-                        self.edit(start,end,"section_anchor_link",format!("#^{new}"));
+            if let Some(parts) = rx!(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$").captures(raw) {
+                let level = parts[1].len();
+                let (title, _) = crate::validate::mask_comments(&parts[2], None);
+                let title = title.trim().to_owned();
+                hierarchy.retain(|(parent, _)| *parent < level);
+                if level > 1 { hierarchy.push((level, title)); }
+                let path = hierarchy.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("#");
+                if !paths.insert(path.clone()) {
+                    repeated_paths.insert(path);
+                }
+                previous_heading = (level > 1).then_some(span.b);
+            } else if rx!(r"^\^(?:sec-[0-9]+(?:[.-][0-9]+)*|app-[a-z])$").is_match(raw) {
+                let row = self.rows[syntax::row_at(&self.rows, span.a)];
+                if !text[row.start..span.a].trim().is_empty() || !text[span.b..row.body_end].trim().is_empty() {
+                    continue;
+                }
+                let id = raw[1..].replace('.', "-");
+                let value = previous_heading
+                    .filter(|end| text[*end..span.a].trim().is_empty())
+                    .map(|_| (row, hierarchy.clone()));
+                match anchors.entry(id.clone()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(value); }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        // Keep a heading-associated row for the collision diagnostic.
+                        if entry.get().is_none() && value.is_some() {
+                            entry.insert(value);
+                        }
+                        duplicates.insert(id);
                     }
                 }
-            }else if let Some(inner)=text[span.a..span.b].strip_prefix("[[#^").and_then(|s|s.strip_suffix("]]")) {
-                let id=inner.split_once('|').map_or(inner,|(id,_)|id);
-                let decoded=percent_encoding::percent_decode_str(id).decode_utf8_lossy();
-                if let Some(new)=replacements.get(decoded.as_ref()) {
-                    self.edit(span.a+4,span.a+4+id.len(),"section_anchor_link",new.clone());
+            }
+        }
+        let mut unresolved = HashSet::new();
+        for span in spans.iter().filter(|span| span.kind == "link") {
+            let raw = &text[span.a..span.b];
+            let (href, label) = if let Some(link) = links.get(&span.a).filter(|link| !link.image) {
+                (link.href.as_str(), Some(&text[link.label_start..link.label_end]))
+            } else if let Some(wiki) = raw.strip_prefix("[[").and_then(|raw| raw.strip_suffix("]]")) {
+                wiki.split_once('|').map_or((wiki, None), |(href, label)| (href, Some(label)))
+            } else {
+                continue;
+            };
+            let href = percent_encoding::percent_decode_str(href).decode_utf8_lossy();
+            let Some(id) = href.strip_prefix("#^") else { continue };
+            let canonical = id.replace('.', "-");
+            if duplicates.contains(&canonical) {
+                continue;
+            }
+            if let Some(Some((_, levels))) = anchors.get(&canonical) {
+                let title = &levels.last().unwrap().1;
+                if headings_changed {
+                    continue;
                 }
+                let path = levels.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("#");
+                let target = if repeated_headings.contains(title) {
+                    if repeated_paths.contains(&path) {
+                        unresolved.insert(canonical);
+                        continue;
+                    }
+                    path
+                } else {
+                    title.clone()
+                };
+                let label = label.unwrap_or(title);
+                if target.contains(['[', ']', '|', '\r', '\n']) || label.contains(['[', ']', '|', '\r', '\n']) {
+                    unresolved.insert(canonical);
+                    continue;
+                }
+                self.edit(span.a, span.b, "section_heading_link", format!("[[#{target}|{label}]]"));
+            } else if let Some(label) = label.filter(|_| rx!(
+                r"^(?:statement|thm|lem|prop|cor|def|remark|example|eq)-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*$"
+            ).is_match(id)) {
+                let mut start = span.a;
+                let mut replacement = label.to_owned();
+                if text[..start].ends_with('~') && !syntax::escaped(text, start - 1) {
+                    start -= 1;
+                    if text[..start].chars().next_back().is_some_and(|ch| ch.is_ascii_alphanumeric()) {
+                        replacement.insert(0, ' ');
+                    }
+                }
+                self.edit(start, span.b, "body_reference_text", replacement);
+            }
+        }
+        for (id, value) in anchors {
+            let Some((row, _)) = value else { continue };
+            if duplicates.contains(&id) || unresolved.contains(&id) {
+                self.issue("SECTION_ANCHOR_COLLISION", row.start, "章节跳转目标无法唯一解析。", "error");
+            } else if !headings_changed {
+                self.edit(row.start, row.end, "remove_section_anchor", "");
             }
         }
     }
@@ -580,8 +581,45 @@ impl<'a> Pass<'a>{
     }
     fn protect(&mut self,a:usize,b:usize,kind:&'static str)->usize{if b>a{self.spans.push(Span{a,b,kind});}b}
     fn edit(&mut self,a:usize,b:usize,rule:&'static str,after:impl Into<String>){self.edits.push(Edit{a,b,rule,after:after.into()});}
+    fn english_prose(&mut self, start: usize, end: usize) {
+        let text = self.text;
+        let visible = &text[start..end];
+        for m in rx!(r"[^\r\n]+").find_iter(visible) {
+            let offset = start + m.start();
+            let row = self.rows[syntax::row_at(&self.rows, offset)];
+            let line = syntax::body(text, row);
+            if line.chars().any(is_cjk) || !line.chars().any(|ch| ch.is_ascii_alphabetic()) {
+                continue;
+            }
+            let mut normalized = String::with_capacity(m.len());
+            for ch in m.as_str().chars() {
+                normalized.push(match ch {
+                    '，' | '、' => ',',
+                    '。' => '.',
+                    '：' => ':',
+                    '；' => ';',
+                    '！' => '!',
+                    '？' => '?',
+                    '（' => '(',
+                    '）' => ')',
+                    '　' => ' ',
+                    ch => ch,
+                });
+            }
+            let normalized = rx!(r"(?i)\b(Proposition|Corollary|Definition|Lemma|Theorem|Remark|Example)~([0-9])")
+                .replace_all(&normalized, "${1} ${2}");
+            let normalized = rx!(r"[ \t]+([,.;:!?])").replace_all(&normalized, "$1");
+            let normalized = rx!(r"([\p{L}\p{N}])[ \t]{2,}([\p{L}\p{N}])")
+                .replace_all(&normalized, "${1} ${2}");
+            if normalized.as_ref() != m.as_str() {
+                self.edit(offset, start + m.end(), "english_prose", normalized.into_owned());
+            }
+        }
+    }
+
     fn prose(&mut self,a:usize,b:usize)->Result<()>{
         if a>=b{return Ok(());}
+        if self.options.preserve_source_language { self.english_prose(a, b); }
         let text=self.text;let end=&text[..b];let mut pos=a;
         while let Some(c)=quantities().captures_from_pos(end,pos)?{
             let m=c.get(0).unwrap();let n=c.name("n").unwrap().as_str();let u=c.name("u").unwrap().as_str();
@@ -772,9 +810,7 @@ impl<'a> Pass<'a>{
         }
         if links_only{return Ok(());}
         let spans=self.spans.clone();let mut cursor=0;
-        self.normalize_section_anchors(&spans,&links);
         self.link_video_mentions(&spans, &links);
-        let mut sections=SectionHeadings::default();
         let mut seen_headings = HashSet::new();
         let mut repeated_headings = HashSet::new();
         let check_wrapper_spaces=|edits:&mut Vec<Edit>,ga:usize,gb:usize|{
@@ -794,29 +830,20 @@ impl<'a> Pass<'a>{
                 check_wrapper_spaces(&mut self.edits,cursor,s.a);
             }
             if s.kind=="literal" && rx!(r"^ {0,3}#{1,6}[ \t]+\S").is_match(&self.text[s.a..s.b]){
-                if !self.options.preserve_source_language { self.heading_cjk_space(s.a,s.b)?; }
+                if !self.options.preserve_source_language {
+                    self.heading_cjk_space(s.a,s.b)?;
+                } else if rx!(r"^#{1,6} +[0-9]+(?:\.[0-9]+)* +").is_match(&self.text[s.a..s.b])
+                    && !self.text[s.a..s.b].contains(['[', '`', '$', '<', '/', '\\']) {
+                    let title = self.text[s.a..s.b].find(' ').map_or(s.b, |i| s.a + i + 1);
+                    self.english_prose(title, s.b);
+                }
                 let line=&self.text[s.a..s.b];
                 let captures=rx!(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$").captures(line).unwrap();
-                let marks=captures.get(1).unwrap();
                 let title=captures.get(2).unwrap();
                 let (visible, _) = crate::validate::mask_comments(title.as_str(), None);
                 let fragment = visible.trim();
                 if !seen_headings.insert(fragment.to_owned()) {
                     repeated_headings.insert(fragment.to_owned());
-                }
-                if let Some((level, prefix_len, prefix)) = sections.correction(marks.as_str().len(), title.as_str()) {
-                    if level != marks.as_str().len() {
-                        self.edit(s.a + marks.start(), s.a + marks.end(), "section_heading_level", "#".repeat(level));
-                    }
-                    if prefix.as_str() != &title.as_str()[..prefix_len] {
-                        let normalized = self.heading_renames.get(title.as_str())
-                            .map_or(title.as_str(), String::as_str);
-                        let (renamed, _) = crate::validate::mask_comments(&normalized[prefix_len..], None);
-                        let target = format!("{prefix}{}", renamed.trim());
-                        self.heading_renames.remove(title.as_str());
-                        self.heading_renames.insert(fragment.to_owned(), target);
-                        self.edit(s.a + title.start(), s.a + title.start() + prefix_len, "section_heading_number", prefix);
-                    }
                 }
             }else if s.kind=="table"{
                 self.clean_rich_table_cjk_space(s.a,s.b)?;
@@ -828,6 +855,7 @@ impl<'a> Pass<'a>{
             check_wrapper_spaces(&mut self.edits,cursor,text.len());
         }
         self.heading_renames.retain(|title, _| !repeated_headings.contains(title));
+        self.normalize_body_targets(&spans, &links, &repeated_headings);
         if !self.heading_renames.is_empty(){
             let renames=self.heading_renames.clone();
             for s in &spans{
@@ -1034,7 +1062,7 @@ impl<'a> Pass<'a>{
                 else if matches!(e.rule,"block_spacing"|"cjk_space"|"image_hard_break"|"table_cjk_space"|"line_ending"){"whitespace_formatting"}
                 else if e.rule=="table_yaml_wrapper"{"tables"}
                 else if matches!(e.rule,"heading_link_sync"|"section_anchor"|"section_anchor_link"|"object_link_tilde"|"supplement_video_link"){"internal_links"}
-                else if matches!(e.rule,"section_heading_level"|"section_heading_number"){"body_structure"}else{"punctuation_formatting"};
+                else{"punctuation_formatting"};
             changes.push(json!({"start":a as isize+shift,"end":b as isize+shift,"before":&self.text[e.a..e.b],"after":e.after,
                 "line":line,"column":column,"stage":stage,"rule":e.rule}));
             advance(&mut line,&mut column,&e.after);
@@ -1108,8 +1136,15 @@ fn stable(text:&str,options:Options)->Result<(String,Vec<Value>,Vec<Value>,bool)
         changes=prefix_changes;
     }
     for _ in 0..3{
-        let(verified,more,_)=pass(&candidate,options)?;
-        if verified==candidate{return Ok((candidate,changes,issues,more.is_empty()));}
+        let (verified, more, final_issues) = pass(&candidate, options)?;
+        if verified == candidate {
+            // Section targets resolve only after the heading text is stable.
+            // Report their positions in the final candidate.
+            issues.retain(|issue| issue["code"] != "SECTION_ANCHOR_COLLISION");
+            issues.extend(final_issues.into_iter()
+                .filter(|issue| issue["code"] == "SECTION_ANCHOR_COLLISION"));
+            return Ok((candidate, changes, issues, more.is_empty()));
+        }
         changes.extend(more);candidate=verified;
     }
     issues.push(json!({"code":"INTERACTING_RULES","line":1,"start":0,"message":"规则互相影响，保留整份输入。"}));
@@ -1155,86 +1190,14 @@ mod tests{
     use tempfile::tempdir;
 
     #[test]
-    fn numbers_source_tail_and_rewrites_heading_link() {
-        let mut note = (1..=7).map(|n| format!("## {n} Body\nParagraph.\n\n")).collect::<String>();
-        note.push_str("## Code Availability\nPublic.\n\n## AI Usage Statement\nNone.\n\n## References\n1. Item. ^ref-1\n\n[Code](<#Code Availability>)\n");
-        let report=normalize_with_options(&note,Options{preserve_source_language:true,..Options::default()}).unwrap();
-        let text=report["text"].as_str().unwrap();
-        for expected in ["## 8 Code Availability","## 9 AI Usage Statement","## 10 References","[Code](<#8 Code Availability>)"] {
-            assert!(text.contains(expected),"{text}");
+    fn keeps_source_heading_titles_and_levels() {
+        let note = "## 6 Conclusions\n\n### Methods\n\n## References\n\n1. Item. ^ref-1\n";
+        let report = normalize(note).unwrap();
+        let text = report["text"].as_str().unwrap();
+        for heading in ["## 6 Conclusions", "### Methods", "## References"] {
+            assert!(text.lines().any(|line| line == heading), "{text}");
         }
-        assert_eq!(report["idempotent"],true);
-    }
-
-    #[test]
-    fn appendix_heading_variants_keep_continuous_numbering() {
-        for title in ["Appendix", "Appendices", "Appendix: Proof", "Appendices — Proofs"] {
-            let mut sections = SectionHeadings::default();
-            assert_eq!(sections.correction(2, "1 Introduction"), None);
-            assert_eq!(sections.correction(2, title), Some((2, 0, "2 ".into())));
-            assert_eq!(sections.correction(3, "Data availability"), Some((2, 0, "3 ".into())));
-            assert_eq!(sections.correction(2, "References"), Some((2, 0, "4 ".into())));
-        }
-    }
-
-    #[test]
-    fn folds_skipped_levels_without_inventing_parents_or_losing_year_titles() {
-        let note = concat!(
-            "#### 2024 field campaign\n\n###### Stations\n\n",
-            "[campaign](<#2024 field campaign>), [[#Stations|stations]].\n"
-        );
-        let expected = concat!(
-            "## 1 2024 field campaign\n### 1.1 Stations\n",
-            "[campaign](<#1 2024 field campaign>), [[#1.1 Stations|stations]].\n"
-        );
-        let findings = crate::validate::validate_note(note);
-        assert_eq!(findings.iter().filter(|finding| finding.code == "HEADING_SECTION_NUMBER").count(), 2);
-        let fixed = normalize(note).unwrap();
-        assert_eq!(fixed["text"], expected);
-        assert_eq!(normalize(expected).unwrap()["changes"], json!([]));
-        assert!(!crate::validate::validate_note(expected).iter()
-            .any(|finding| finding.code == "HEADING_SECTION_NUMBER"));
-    }
-
-    #[test]
-    fn rhode_sections_number_both_editions_and_retarget_fragments() {
-        for (abstract_title, introduction, appendix, availability, references, supplement) in [
-            ("Abstract", "Introduction", "Appendix A Ray tracing sensitivity on wave parameter uncertainties",
-                "Data availability", "References", "Supplementary material"),
-            ("摘要", "引言", "附录A 射线追踪对波动参数不确定性的敏感性",
-                "数据可用性", "参考文献", "补充材料"),
-        ] {
-            let note = format!(concat!(
-                "# Identifying orographic gravity waves in 3D observations via backward ray tracing\n",
-                "\n## 1 {}\nSummary.\n\n## 1 {}\n",
-                "See [appendix](<#{}>) and [[#{}|data]].\n",
-                "\n## {}\n\n### A.1 Input\n\n#### Setup\n",
-                "\n### {}\nData.\n\n## 2 {}\n1. Item. ^ref-1\n",
-                "\n## {}\n\n### {}\n1. Supporting item. ^sref-1\n",
-                "\n```md\n## Fake section\n```\n",
-                "\n---\n\n## [Zotero Item](zotero://select/library/items/4GPLBBA5)\n"
-            ), abstract_title, introduction, appendix, availability, appendix,
-                availability, references, supplement, references);
-            let original_findings = crate::validate::validate_note(&note);
-            assert!(original_findings.iter().any(|finding| finding.code == "HEADING_SECTION_NUMBER"));
-            let options = Options { preserve_source_language: true, ..Options::default() };
-            let normalized = normalize_with_options(&note, options).unwrap();
-            let output = normalized["text"].as_str().unwrap();
-            for expected in [
-                format!("## {abstract_title}"), format!("## 1 {introduction}"),
-                format!("## 2 {appendix}"), "### 2.1 A.1 Input".into(),
-                "#### 2.1.1 Setup".into(), format!("## 3 {availability}"),
-                format!("## 4 {references}"), format!("## 5 {supplement}"),
-                format!("### 5.1 {references}"), format!("[appendix](<#2 {appendix}>)"),
-                format!("[[#3 {availability}|data]]"), "```md\n## Fake section\n```".into(),
-                "## [Zotero Item](zotero://select/library/items/4GPLBBA5)".into()
-            ] {
-                assert!(output.contains(&expected), "{expected}: {output}");
-            }
-            assert!(!crate::validate::validate_note(output).iter()
-                .any(|finding| finding.code == "HEADING_SECTION_NUMBER"));
-            assert_eq!(normalize_with_options(output, options).unwrap()["changes"], json!([]));
-        }
+        assert_eq!(normalize(text).unwrap()["text"], text);
     }
 
     #[test]
@@ -1269,11 +1232,52 @@ mod tests{
     }
 
     #[test]
+    fn preserves_english_reference_labels_and_protected_destinations() {
+        let input = "## 1 Introduction\n\n## 2 Methods\n\n## 3 Data\n\n## 4 Results\n\n## 5 Discussion\n\n## 6 Conclusions\n^sec-6\n\nProposition~[3.1](<#^statement-3-1>)， see [Sect. 6](<#^sec-6>).\n\n[[File：name|Paper]] and $x，y$.";
+        let result = normalize_with_options(input, Options {
+            preserve_source_language: true,
+            ..Options::default()
+        }).unwrap();
+        let note = result["text"].as_str().unwrap();
+        assert!(note.contains("Proposition 3.1, see [[#6 Conclusions|Sect. 6]]"), "{note}");
+        assert!(note.contains("[[File：name|Paper]] and $x，y$."));
+        assert!(!note.contains("^sec-6"));
+    }
+
+    #[test]
+    fn legacy_section_links_resolve_each_repeated_heading_by_parent() {
+        let note = "## First\n^sec-1\n\n### Methods\n^sec-1-1\n\n## Second\n^sec-2\n\n### Methods\n^sec-2-1\n\n[First methods](<#^sec-1-1>) and [[#^sec-2-1|second methods]].";
+        let report = normalize(note).unwrap();
+        let text = report["text"].as_str().unwrap();
+        assert!(text.contains("[[#First#Methods|First methods]] and [[#Second#Methods|second methods]]"), "{text}");
+        assert!(!text.contains("^sec-"), "{text}");
+        assert!(text.contains("## First\n### Methods\n\n## Second\n### Methods"), "{text}");
+        let inventory = crate::inventory::inspect(text).unwrap();
+        assert_eq!(inventory.headings.get("First#Methods"), Some(&1));
+        assert_eq!(inventory.headings.get("Second#Methods"), Some(&1));
+        assert_eq!(normalize(text).unwrap()["text"], text);
+    }
+
+    #[test]
+    fn reports_ambiguous_section_path_after_heading_typography_settles() {
+        let note = "## Parent\n### 方法 A\n^sec-1-1\n\n### 方法A\n^sec-1-2\n\n[方法](<#^sec-1-1>)。";
+        let result = normalize(note).unwrap();
+        let actual = result["text"].as_str().unwrap();
+        assert_eq!(actual.matches("### 方法A").count(), 2, "{actual}");
+        assert!(actual.contains("[方法](<#^sec-1-1>)"), "{actual}");
+        let issue = result["unresolved"].as_array().unwrap().iter()
+            .find(|issue| issue["code"] == "SECTION_ANCHOR_COLLISION")
+            .expect("the final heading paths are ambiguous");
+        let line = issue["line"].as_u64().unwrap() as usize;
+        assert_eq!(actual.lines().nth(line - 1), Some("^sec-1-1"));
+    }
+
+    #[test]
     fn promotes_back_matter_and_fixes_section_anchors_without_collisions() {
         let note="## 1 引言\n\n### 1.1 子节\n^sec-1.1\n\n[小节](<#^sec-1%2E1>)及[[#^sec-1.1|小节]]。\n\n## 附录A：附录正文\n\n### A.1 内部标题\n附录内容。\n\n### 数据可用性\n公开。\n\n### 补充视频\n![[supplement.mp4]]\n";
         let report=normalize(note).unwrap();
         let text=report["text"].as_str().unwrap();
-        for expected in ["### 1.1 子节","^sec-1-1","[小节](<#^sec-1-1>)","[[#^sec-1-1|小节]]","### 2.1 A.1 内部标题","\n## 3 数据可用性","\n## 4 补充视频"] {
+        for expected in ["### 1.1 子节","[[#1.1 子节|小节]]及[[#1.1 子节|小节]]","### A.1 内部标题","\n### 数据可用性","\n### 补充视频"] {
             assert!(text.contains(expected),"{text}");
         }
         assert_eq!(report["idempotent"],true);
@@ -1308,7 +1312,7 @@ mod tests{
         let note="## 5 波源归因\n2019/20年冬季重复了[第5节](<#5 波源归因>)。见[原图](<文献/图 件/a b.png>)。\n";
         let normalized=normalize(note).unwrap();
         let links=crate::syntax::scan_links(normalized["text"].as_str().unwrap());
-        assert!(links.iter().any(|link|link.href=="#1 波源归因"));
+        assert!(links.iter().any(|link|link.href=="#5 波源归因"));
         assert!(links.iter().any(|link|link.href=="文献/图 件/a b.png"));
         let note="2019/20年![图](<文献/图 件/图[1].png>) 和 2019/20年![[文献/图 件/图二.png]]";
         let result=normalize(note).unwrap();
@@ -1324,7 +1328,7 @@ mod tests{
         let input=input.replace('\n',"\r\n");
         let result=normalize(&input).unwrap();
         let out=result["text"].as_str().unwrap();
-        assert!(out.contains("## 1 Parent\r\n### 1.1 Child\r\n#### 1.1.1 Detail\r\n##### 1.1.1.1 Next\r\n###### 1.1.1.1.1 Last\r\n\r\n#### 1.1.2 Sibling"),"{out}");
+        assert!(out.contains("## Parent\r\n### Child\r\n#### Detail\r\n##### Next\r\n###### Last\r\n\r\n#### Sibling"),"{out}");
         assert!(out.contains(&protected.replace('\n',"\r\n")));
         assert!(out.contains("参考文献\r\n13. A. [10.3934/fods.2026025](https://doi.org/10.3934/fods.2026025). ^old-42\r\n14. B. ([10.1000/x(y)](https://doi.org/10.1000/x(y))). `[2] 10.9999/raw` ^ref-14\r\n\r\n---\r\n\r\n## [Zotero原条目]"),"{out}");
         assert_eq!(normalize(out).unwrap()["changes"],json!([]));
@@ -1337,8 +1341,8 @@ mod tests{
         let input="[2]: old.md\n\n正文 [2] 10.1234/prose。\n\n## References\n\n[2] Author and Co. ^old-id\n\n[Name](https://example.com) et al. ^ref-3\n\n## Appendix\n\n[4] normal paragraph\n\n<!-- 10.1234/comment -->\n\n$$10.1234/math$$\n\n[DOI](https://dx.doi.org/10.1234/old)\n";
         let r=normalize(input).unwrap();let text=r["text"].as_str().unwrap();
         assert!(text.contains("正文 [2] [10.1234/prose](https://doi.org/10.1234/prose)。"));
-        assert!(text.contains("## 1 References\n2. [2] Author and Co. ^old-id\n3. [Name](https://example.com) et al. ^ref-3"));
-        assert!(text.contains("## 2 Appendix\n[4] normal paragraph"));
+        assert!(text.contains("## References\n2. [2] Author and Co. ^old-id\n3. [Name](https://example.com) et al. ^ref-3"));
+        assert!(text.contains("## Appendix\n[4] normal paragraph"));
         for preserved in ["[2]: old.md","<!-- 10.1234/comment -->","$$10.1234/math$$","[DOI](https://dx.doi.org/10.1234/old)"]{assert!(text.contains(preserved));}
         assert_eq!(normalize(text).unwrap()["changes"],json!([]));
     }
@@ -1355,7 +1359,7 @@ mod tests{
         );
         let res=normalize(input).unwrap();
         let out=res["text"].as_str().unwrap();
-        assert!(out.contains("## 1 Mayer路径同调与A操作\n"),"{out}");
+        assert!(out.contains("### 2.1 Mayer路径同调与A操作\n"),"{out}");
         assert!(out.contains("采用[BERT](#ref-1)模型与<sup>[22](#ref-22)</sup>方法，且<sup>[$2$](#eq-1)</sup>成立。"),"{out}");
         assert!(out.contains("> 其长度为 5 m。"),"{out}");
         assert!(out.contains("$$\nx = 1,\n$$\n"),"{out}");
@@ -1388,10 +1392,10 @@ mod tests{
         );
         let res=normalize(md).unwrap();
         let out=res["text"].as_str().unwrap();
-        assert!(out.contains("## 1 持久Mayer路径同调\n"),"{out}");
-        assert!(out.contains("[第4节](<#1 持久Mayer路径同调>)"),"{out}");
-        assert!(out.contains("[编码链接](#1%20持久Mayer路径同调)"),"{out}");
-        assert!(out.contains("[[#1 持久Mayer路径同调|别名]]"),"{out}");
+        assert!(out.contains("## 4 持久Mayer路径同调\n"),"{out}");
+        assert!(out.contains("[第4节](<#4 持久Mayer路径同调>)"),"{out}");
+        assert!(out.contains("[编码链接](#4%20持久Mayer路径同调)"),"{out}");
+        assert!(out.contains("[[#4 持久Mayer路径同调|别名]]"),"{out}");
         assert!(out.contains("name: Foo条目"),"{out}");
         assert!(out.contains("c_000001: 值A与B对比"),"{out}");
         let ambig:Vec<_>=res["unresolved"].as_array().unwrap().iter().filter(|r|r["code"]=="AMBIGUOUS_QUANTITY").collect();
@@ -1427,8 +1431,8 @@ mod tests{
         let note=format!("{good}\n\n{keep}\n\n```text\n图~[1](#x)\n```");
         let out=normalize(&note).unwrap();
         let candidate=out["text"].as_str().unwrap();
-        assert!(candidate.contains(&good.replace('~',"")));
-        assert!(candidate.contains(keep));
+        assert!(candidate.contains("第[2](<#2 标题>)、定理1、图[[#^fig-1|1]]"));
+        assert!(candidate.contains(&keep.replace("[1](#^thm-1)", "1")));
         assert!(candidate.contains("```text\n图~[1](#x)\n```"));
         assert_eq!(object_tilde_lines(&note).unwrap(),vec![1,1,1]);
         assert!(object_tilde_lines(candidate).unwrap().is_empty());
@@ -1542,7 +1546,7 @@ mod tests{
         assert!(norm_json.get("text").is_none(),"normalization.json should omit full text");
         let direct_text=fs::read_to_string(&direct).unwrap();
         assert!(!direct_text.contains('\r'),"force_lf should emit LF only");
-        assert!(direct_text.contains("## 1 Foo条目"));
+        assert!(direct_text.contains("### 1.2 Foo条目"));
         assert!(direct_text.contains("```rich-table"),"{direct_text}");
 
         let vault=dir.path().join("vault");

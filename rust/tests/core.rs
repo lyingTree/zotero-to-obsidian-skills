@@ -236,7 +236,7 @@ fn renderer_preserves_structure_and_unicode_mapping(){
     assert_eq!(report["status"],"rendered","{report}");
     let text=report["text"].as_str().unwrap();
     assert!(text.contains("# Alpha\\_7\n甲\n\n[A\\_B](mailto:a@test.example)"));
-    assert!(text.contains("## 1 引言\n含$7.00$，见[Example](<#^ref-1>)"));
+    assert!(text.contains("## 引言\n含$7.00$，见[Example](<#^ref-1>)"));
     assert!(text.contains("rows:\n- - '07.00'"));
     assert!(text.contains("1. Supplement 1. ^sref-1"));
     assert!(text.contains("> 译注：图中未标出。"));
@@ -278,12 +278,12 @@ fn renderer_preserves_numeric_title_in_heading_and_fragment() {
     content["section"]["text"] = json!("2024 field campaign");
     let report = z2o_native::render::render_note(&plan, &content);
     let text = report["text"].as_str().unwrap();
-    assert!(text.contains("## 1 2024 field campaign\n"));
-    assert!(text.contains("[campaign](<#1 2024 field campaign>)"));
+    assert!(text.contains("## 2024 field campaign\n"));
+    assert!(text.contains("[[#2024 field campaign|campaign]]"));
     let normalized = z2o_native::normalize::normalize(text).unwrap();
     let text = normalized["text"].as_str().unwrap();
-    assert!(text.contains("## 1 2024 field campaign\n"));
-    assert!(text.contains("[campaign](<#1 2024 field campaign>)"));
+    assert!(text.contains("## 2024 field campaign\n"));
+    assert!(text.contains("[[#2024 field campaign|campaign]]"));
 }
 #[test]
 fn renderer_supports_inline_links_and_math_across_units(){
@@ -314,7 +314,7 @@ fn renderer_supports_inline_links_and_math_across_units(){
     assert_eq!(report["status"],"rendered","{report}");
     let text=report["text"].as_str().unwrap();
     assert!(text.contains("> 通讯作者邮箱：[alice@example.edu](mailto:alice@example.edu)"));
-    assert!(text.contains("## 1 $N=3$时的性质"));
+    assert!(text.contains("## $N=3$时的性质"));
     assert!(text.contains("1. 长度为$10\\,\\mathrm{m}$\n2. 证明见<sup>\\[[1](<#^ref-1>)\\]</sup>"));
     assert!(text.contains("[10.3934/fods.2026025](https://doi.org/10.3934/fods.2026025)"));
     assert!(text.contains("[库内笔记](<2020-Smith-Related (1).md>)"));
@@ -391,7 +391,7 @@ fn native_normalizer_crlf_and_exclusive_destination(){
     use z2o_native::normalize;
     let source=("# Original title\n\n中文标题\n作者：甲\n## 2 实验\n\n正文\n".to_owned()+
         "![源](path/abc123.png)\n\n**图1：** 描述\n\n^fig-1\n$$\nx=1\n$$\n\n^eq-1\n下一段").replace('\n',"\r\n");
-    let expected=("# Original title\n中文标题\n\n作者：甲\n\n## 1 实验\n正文\n\n".to_owned()+
+    let expected=("# Original title\n中文标题\n\n作者：甲\n\n## 2 实验\n正文\n\n".to_owned()+
         "![源](path/abc123.png)  \n**图1：** 描述\n^fig-1\n\n$$\nx=1\n$$\n^eq-1\n\n下一段").replace('\n',"\r\n");
     assert_eq!(normalize::normalize(&source).unwrap()["text"],expected);
     let directory=tempdir().unwrap();let input=directory.path().join("原稿.md");let output=directory.path().join("规范化.md");
