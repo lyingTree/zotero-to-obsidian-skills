@@ -964,6 +964,61 @@ pub(crate) fn bound_translation_source(binding: &Value) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
+fn paper_title(note: &str) -> Result<(String, Option<String>)> {
+    let lines = crate::inventory::visible(note, false);
+    let mut headings = lines.iter().enumerate().filter_map(|(index, line)| {
+        crate::validate::heading(line).filter(|(level, _)| *level == 1)
+            .map(|(_, title)| (index, title))
+    });
+    let (index, title) = headings.next().context("Paper requires an original H1 title")?;
+    ensure!(headings.next().is_none(), "Paper must have exactly one H1 title");
+    let escape = regex::Regex::new(r"\\([[:punct:]])")?;
+    let title = escape.replace_all(title, "$1").split_whitespace().collect::<Vec<_>>().join(" ");
+    let next = lines.get(index + 1).map(|line| line.trim()).filter(|line| !line.is_empty());
+    Ok((title, next.map(str::to_owned)))
+}
+
+fn has_han(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' |
+        '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}'))
+}
+
+pub(crate) fn verify_translation_title(original: &str, translated: &str) -> Result<()> {
+    let (source_title, _) = paper_title(original)?;
+    let (actual_title, subtitle) = paper_title(translated)?;
+    ensure!(actual_title == source_title, "Translated H1 must match the original title: {source_title}");
+    // Latin technical terms in a Chinese title do not change its expected layout.
+    let foreign_script = source_title.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'));
+    if !has_han(&source_title) || foreign_script {
+        let subtitle = subtitle.context("Chinese translated title must immediately follow the original H1")?;
+        let plain = crate::validate::mask_delimited(&subtitle, '$');
+        ensure!(crate::validate::heading(&subtitle).is_none()
+            && !subtitle.starts_with(['#', '>', '|', '<'])
+            && crate::syntax::scan_links(&subtitle).is_empty()
+            && has_han(&plain) && subtitle != source_title,
+            "Expected a Chinese translated title immediately after the original H1");
+    } else {
+        ensure!(subtitle.is_none(), "A Chinese source H1 must be followed by a blank line");
+    }
+    Ok(())
+}
+
+#[test]
+fn translated_title_preserves_original_h1_and_checks_chinese_subtitle() {
+    let original = "# Persistent Mayer Path Homology\n\nAn Author\n";
+    assert!(verify_translation_title(original, "# Persistent Mayer Path Homology\n持续Mayer路径同调\n\nAn Author\n").is_ok());
+    for candidate in [
+        "# 持续Mayer路径同调\n\nAn Author\n",
+        "# Persistent Mayer Path Homology\n\nAn Author\n",
+        "# Persistent Mayer Path Homology\nEnglish only\n\nAn Author\n",
+        "# Persistent Mayer Path Homology\n## 持续Mayer路径同调\n",
+    ] {
+        assert!(verify_translation_title(original, candidate).is_err(), "{candidate}");
+    }
+    let chinese = "# 基于Mayer同调的结果\n\n王明\n";
+    assert!(verify_translation_title(chinese, chinese).is_ok());
+}
+
 pub(crate) fn verify_translation_math(original: &str, translated: &str) -> Result<()> {
     let mut original_locations = MathLocations::default();
     let mut translated_locations = MathLocations::default();
@@ -1321,6 +1376,11 @@ pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -
         verify_zotero_footer(note, translated, true)?;
         bilingual_structure(note, &mut MathLocations::default())
     }
+    let original_note = &original["note"];
+    let translated_note = &translation["note"];
+    let (original_bytes, _) = bounded(&path(&original_note["path"])?, hash(&original_note["sha256"])?)?;
+    let (translated_bytes, _) = bounded(&path(&translated_note["path"])?, hash(&translated_note["sha256"])?)?;
+    verify_translation_title(std::str::from_utf8(&original_bytes)?, std::str::from_utf8(&translated_bytes)?)?;
     let original_structure = structure(&original, false)?;
     let translation_structure = structure(&translation, true)?;
     let same_media = media(&original)? == media(&translation)?;
@@ -1394,6 +1454,7 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
             let original = std::str::from_utf8(&bytes)?;
             ensure!(verify_zotero_footer(original, false, false)? == candidate_uri,
                 "Translated Zotero footer does not match the source item");
+            verify_translation_title(original, candidate)?;
             verify_translation_math(original, candidate)?;
             verify_translation_affiliations(original, candidate)?;
         }

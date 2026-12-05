@@ -152,8 +152,8 @@ impl SectionHeadings {
     }
 
     pub(crate) fn new_heading(&mut self, level: usize, title: &str) -> (usize, String) {
-        match self.format(level, title, "") {
-            Some((level, _, prefix)) => (level, format!("{prefix}{title}")),
+        match self.correction(level, title) {
+            Some((level, removed, prefix)) => (level, format!("{prefix}{}", &title[removed..])),
             None => (level, title.to_owned()),
         }
     }
@@ -169,6 +169,9 @@ impl SectionHeadings {
             return None;
         }
         if rx!(r"^(?:zotero ?原条目|zotero item|\[(?:zotero ?原条目|zotero item)\]\(zotero://select/[^\s)]+\))$").is_match(&label) {
+            return (level != 2 || !old_prefix.is_empty()).then(|| (2, old_prefix.len(), String::new()));
+        }
+        if matches!(label.as_str(), "abstract" | "摘要" | "中文摘要" | "英文摘要") && !self.supplemental {
             return (level != 2 || !old_prefix.is_empty()).then(|| (2, old_prefix.len(), String::new()));
         }
         let supplemental = rx!(r"^(?:supplement(?:ary|al)?[ \t]+(?:materials?|information)|supplements?|supporting information)(?:$|[\s:：()（）])|^(?:补充材料|补充资料|补充信息)").is_match(&label);
@@ -1203,7 +1206,7 @@ mod tests{
         ] {
             let note = format!(concat!(
                 "# Identifying orographic gravity waves in 3D observations via backward ray tracing\n",
-                "\n## {}\nSummary.\n\n## 1 {}\n",
+                "\n## 1 {}\nSummary.\n\n## 1 {}\n",
                 "See [appendix](<#{}>) and [[#{}|data]].\n",
                 "\n## {}\n\n### A.1 Input\n\n#### Setup\n",
                 "\n### {}\nData.\n\n## 2 {}\n1. Item. ^ref-1\n",
@@ -1218,12 +1221,12 @@ mod tests{
             let normalized = normalize_with_options(&note, options).unwrap();
             let output = normalized["text"].as_str().unwrap();
             for expected in [
-                format!("## 1 {abstract_title}"), format!("## 2 {introduction}"),
-                format!("## 3 {appendix}"), "### 3.1 A.1 Input".into(),
-                "#### 3.1.1 Setup".into(), format!("## 4 {availability}"),
-                format!("## 5 {references}"), format!("## 6 {supplement}"),
-                format!("### 6.1 {references}"), format!("[appendix](<#3 {appendix}>)"),
-                format!("[[#4 {availability}|data]]"), "```md\n## Fake section\n```".into(),
+                format!("## {abstract_title}"), format!("## 1 {introduction}"),
+                format!("## 2 {appendix}"), "### 2.1 A.1 Input".into(),
+                "#### 2.1.1 Setup".into(), format!("## 3 {availability}"),
+                format!("## 4 {references}"), format!("## 5 {supplement}"),
+                format!("### 5.1 {references}"), format!("[appendix](<#2 {appendix}>)"),
+                format!("[[#3 {availability}|data]]"), "```md\n## Fake section\n```".into(),
                 "## [Zotero Item](zotero://select/library/items/4GPLBBA5)".into()
             ] {
                 assert!(output.contains(&expected), "{expected}: {output}");

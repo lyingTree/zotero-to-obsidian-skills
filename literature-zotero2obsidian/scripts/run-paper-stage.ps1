@@ -177,7 +177,8 @@ try {
         $naming = Get-Field (Get-Field $preflightResponse 'result') 'naming_plan'
         if (Get-Field $inspection 'item_key') {
             $workspaceArgs = @('stage', 'workspace', $project, $runId, '--paper',
-                [string](Get-Field $naming 'year_token'), [string](Get-Field $naming 'first_author'))
+                [string](Get-Field $naming 'year_token'), [string](Get-Field $naming 'attachment_first_author'),
+                [string](Get-Field $naming 'title_bucket'))
         }
     } else {
         $workspaceArgs = @('stage', 'workspace', $project, "$runId-$Stage", $workRoot)
@@ -224,7 +225,7 @@ try {
             $script:StageFailure = @{ code='PUBLISH_BLOCKED'; detail=$published }
             throw 'Review the publish result and verify the target state before retrying finish.'
         }
-        $result = [ordered]@{ stage='finish'; status='ok'; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary }
+        $result = [ordered]@{ stage='finish'; status='ok'; elapsed_ms=[int]([DateTime]::UtcNow - $started).TotalMilliseconds; run_id=$runId; work_dir=$workRoot; stage_dir=$runRoot; check=$checked; publish=$published; summary=$published.summary }
         if ($linked) { $result['links'] = $linked }
         $result | ConvertTo-Json -Depth 24
         exit 0
@@ -273,7 +274,7 @@ try {
                 candidate_path = $candidate
                 vault_root = $vault
                 publication_role = (Get-Field $input 'publication_role')
-                cache_directory = (Join-Path $workRoot 'work/cache/zotero')
+                cache_directory = (Join-Path $project '.z2o_work/cache/zotero')
                 linked_output_path = (Join-Path $runRoot 'linked.md')
                 output_path = (Join-Path $runRoot 'bibliography-zotero-matches.json')
             }

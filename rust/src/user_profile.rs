@@ -851,14 +851,14 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
                 "format_cues":[
                     "属性键和值用英文；关键词来自原刊或核实的英文元数据。",
                     "只写原文 H1；作者和所属机构照录。",
-                    "标题、图表标签及完整题注保留源语言。英文示例：## 1 Abstract、## N References、**Figure N:**"
+                    "标题、图表标签及完整题注保留源语言。英文示例：## Abstract、## N References、**Figure N:**"
                 ]
             },
             "translated_note":{"type_label":type_label,"frontmatter_keys":fm_keys},
             "type_label":type_label,
             "frontmatter_keys":fm_keys,
             "headings":[
-                "## 1 摘要",
+                "## 摘要",
                 "## N <正文节>",
                 "## N 参考文献",
                 "## [Zotero Item](zotero://select/library/items/<KEY>)"
@@ -868,7 +868,7 @@ fn extract_template_skeleton(template_root:Option<&str>,template_name:Option<&st
                 "header: # 原题\\n中文译名\\n\\n[Name](mailto:addr)${}^{1,\\ast}$; Name2${}^{1,2}$\\n\\n${}^{1}$ 单位1  \\n${}^{2}$ 单位2",
                 "citations: <sup>\\[[1](<#^ref-1>)-[5](<#^ref-5>)\\]</sup> 或 [Author (Year)](<#^ref-1>)",
                 "figures: ![[<asset_bucket>/figN.png]]\\n**图N：** 题注\\n^fig-N（块内无空行）",
-                "sections: 摘要至补充材料逐级连续编号，保留原附录标识；相邻父子标题之间零空行",
+                "sections: 摘要不编号，其后标题逐级连续编号，保留原附录标识；相邻父子标题之间零空行",
                 "references: 标题后紧接 Markdown 有序列表，每条以 ^ref-n 结尾，条间零空行",
                 "correspondence: 作者行已有同一通讯作者的星号和邮箱时省略重复说明；其他题头元信息用引用块",
                 "tables: 简单表用 GFM；多层表头和合并格直接按原跨度生成 Rich Table。无原号只加导航锚",
@@ -976,37 +976,29 @@ pub fn stage_workspace(project: &Path, run: &str, existing: Option<&Path>) -> Re
     stage_workspace_paths(project, run, existing, None)
 }
 
-fn paper_workspace_name(run: &str, year: &str, author: &str) -> String {
+pub fn create_paper_stage_workspace(project: &Path, run: &str, year: &str, author: &str, bucket: &str) -> Result<Value> {
     let year = extract_year(year).unwrap_or_else(|| "无年份".into());
-    let clean = clean_component(author.trim());
-    let author: String = clean.chars().take(48).collect();
-    let author = author.trim_end_matches([' ', '.']);
-    let author = if author.is_empty() { "未知作者" } else { author };
-    format!("{run}-{year}-{author}")
-}
-
-#[cfg(test)]
-#[test]
-fn paper_workspace_names_sanitize_metadata_and_preserve_order() {
-    assert_eq!(
-        paper_workspace_name("20261204-083012123-abc", "2025", "张三/李四. "),
-        "20261204-083012123-abc-2025-张三_李四"
-    );
-    assert_eq!(paper_workspace_name("run-1", "无年份", ".."), "run-1-无年份-未知作者");
-}
-
-pub fn create_paper_stage_workspace(project: &Path, run: &str, year: &str, author: &str) -> Result<Value> {
-    let name = paper_workspace_name(run, year, author);
-    let paths = stage_workspace_paths(project, run, None, Some(&name))?;
+    let author = if author.trim().is_empty() { "未知作者" } else { author };
+    let safe_component = |value: &str| {
+        !value.is_empty() && !value.ends_with([' ', '.']) && clean_component(value) == value
+            && !matches!(value.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" |
+                "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" |
+                "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
+    };
+    ensure!(safe_component(author) && safe_component(bucket), "Invalid attachment workspace component");
+    let relative = PathBuf::from(year).join(author).join(bucket).join(run);
+    let paths = stage_workspace_paths(project, run, None, Some(&relative))?;
     let work = crate::path(&paths["work_dir"])?;
-    let base = work.parent().context("Stage workspace parent")?;
-    fs::create_dir_all(base)?;
-    reject_stage_links(base)?;
+    let parent = work.parent().context("Stage workspace parent")?;
+    reject_stage_links(parent)?;
+    fs::create_dir_all(parent)?;
+    reject_stage_links(parent)?;
     fs::create_dir(&work).with_context(|| format!("Create paper workspace {}", work.display()))?;
-    Ok(paths)
+    stage_workspace(project, run, Some(&work))
 }
 
-fn stage_workspace_paths(project: &Path, run: &str, existing: Option<&Path>, name: Option<&str>) -> Result<Value> {
+fn stage_workspace_paths(project: &Path, run: &str, existing: Option<&Path>, name: Option<&Path>) -> Result<Value> {
     ensure!(!run.is_empty() && run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "Invalid stage run identifier");
     reject_stage_links(project)?;
@@ -1021,12 +1013,14 @@ fn stage_workspace_paths(project: &Path, run: &str, existing: Option<&Path>, nam
         check_stage_directory(existing)?;
         let existing = files::canonical(existing)?;
         let base = files::canonical(&base)?;
-        ensure!(existing.is_dir() && existing.parent() == Some(base.as_path()),
+        let relative = existing.strip_prefix(&base).context("WorkDir must be inside .z2o_work")?;
+        ensure!(existing.is_dir() && matches!(relative.components().count(), 1 | 4),
             "WorkDir must be a run directory beneath the project .z2o_work");
         existing
     } else {
-        base.join(name.unwrap_or(run))
+        base.join(name.unwrap_or_else(|| Path::new(run)))
     };
+    reject_stage_links(&work)?;
     ensure_work_outside(&work, vault)?;
     crate::pipeline::ensure_outside_vault(&work.join("work"))?;
     let receipts = work.join("work").join("stage-runs").join(run);
@@ -1061,13 +1055,13 @@ fn check_stage_directory(path: &Path) -> Result<()> {
 
 /// Drop only generated page previews named in this run's recorded layout.
 pub fn clean_stage_pages(project: &Path, run: &str, layout: &Path, apply: bool) -> Result<Value> {
-    ensure!(matches!(Path::new(run).components().collect::<Vec<_>>().as_slice(),
-        [std::path::Component::Normal(name)] if *name == std::ffi::OsStr::new(run)),
-        "Select a stage workspace by its directory name");
-    let requested = project.join(".z2o_work").join(run);
+    let relative = Path::new(run);
+    ensure!(matches!(relative.components().count(), 1 | 4)
+        && relative.components().all(|part| matches!(part, std::path::Component::Normal(_))),
+        "Select a workspace relative to .z2o_work");
+    let requested = project.join(".z2o_work").join(relative);
     stage_workspace(project, "clean-pages", Some(&requested))?;
     let root = files::canonical(&requested)?;
-    ensure!(root.file_name().is_some_and(|name| name == run), "Stage workspace changed");
     let evidence = root.join("evidence").join("pdf-layout");
     reject_stage_links(&evidence)?;
     let evidence = files::canonical(&evidence)?;
@@ -1805,7 +1799,7 @@ pub fn preflight_in(skill_root:Option<&Path>,query:Option<&str>,item_key:Option<
                                 "local_version_consistent":rep["local_version_consistent"],"raw":rep["raw"],
                             },
                             "naming_plan":{
-                                "year":year,"year_token":year_token,"author_token":clean_filename_author,"first_author":first_author,
+                                "year":year,"year_token":year_token,"author_token":clean_filename_author,"first_author":first_author,"attachment_first_author":clean_first_author,
                                 "filename":suggested_filename,"title_bucket":bucket,
                                 "literature_relative":lit_rel,"assets_relative":assets_rel,
                                 "source_note_relative":paired_note("source_relative"),"translation_note_relative":paired_note("translation_relative"),

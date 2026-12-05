@@ -45,7 +45,7 @@ Windows 启动器支持 `$requestJson | & $bootstrap -SkillFile $skill -Run @('i
 
 原文 `finish` 使用 `publication_role=source_note`，传入对源核实的 `source_title` 并回读保存 `summary.source_publication`。译前向 `start-translation` 传 `vault_root`、`source_publication`，按返回的 `translation_input` 哈希读取快照。译文 `finish` 传 `publication_role=translated_note` 及同一凭证。更新已发布版本时，同时传该版 `previous_publication`（前次的 `publication_receipt`）与前次回执的 `expected_existing_sha256`。
 
-单篇新任务使用 `scripts/run-paper-stage.ps1`。首轮 preflight 确认 Zotero 条目后，在项目根的 `.z2o_work` 下创建 `<UTC 时间戳及随机后缀>-<年份>-<第一作者>`。年份或作者缺失时使用 `无年份` 或 `未知作者`。条目待确认时返回空 `work_dir` 和检索结果，确定条目后再传 `item_key`。已有工作目录通过 `-WorkDir` 复用。脚本校验 `-Runtime --version`，在工作目录的 `work/stage-runs` 为每次调用保存独立请求和结果，失败时返回诊断。
+单篇新任务使用 `scripts/run-paper-stage.ps1`。首轮 preflight 确认 Zotero 条目后，在项目根的 `.z2o_work` 下创建 `<年份>/<第一作者>/<附件资源桶>/<UTC 时间戳及随机后缀>`。年份或作者缺失时使用 `无年份` 或 `未知作者`。条目待确认时返回空 `work_dir` 和检索结果，确定条目后再传 `item_key`。已有工作目录通过 `-WorkDir` 复用。脚本校验 `-Runtime --version`，在工作目录的 `work/stage-runs` 为每次调用保存独立请求和结果，失败时返回诊断。
 
 ```powershell
 $skill = '<已安装主技能绝对目录>'

@@ -1,6 +1,6 @@
 ---
 name: literature-body-format
-version: v2.1.16
+version: v2.1.17
 description: 规范 Obsidian 文献正文的标题层级、间距、加粗、段落、图表公式及参考文献编号。保留内容语义和既有锚点，不承担翻译或引用目标匹配。
 ---
 
@@ -47,7 +47,7 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 
 - [BODY-C01] 沿用第 7 步生成的题头。
 - [BODY-C02] 保留唯一的原题 H1。
-- [BODY-C03] 有摘要时使用独立标题。原文版照录源语言，如 `## 1 Abstract`；译文版用 `## 1 摘要`。
+- [BODY-C03] 有摘要时使用独立标题。原文版照录源语言，如 `## Abstract`；译文版用 `## 摘要`。
 - [BODY-C04] 摘要节位于题头之后。
 - [BODY-C256] 摘要节位于正文之前。
 - [BODY-C05] 摘要首段紧接摘要标题下一行。
@@ -57,7 +57,7 @@ Rich Table 使用 Rust  `format_helpers.build_rich_table_block`（`args` 为含�
 - [BODY-C09] 原文没有摘要时省略摘要节。
 - [BODY-C10] 摘要后直接接正文。
 - [BODY-C11] 首个章节 H2 从 `1` 开始。
-- [BODY-C12] 所有章节标题逐级连续编号，如 `1`、`1.1`、`1.1.1`。摘要、附录、声明、书目和补充材料均参与。
+- [BODY-C12] 摘要不编号。其后各章节标题逐级连续编号，如 `1`、`1.1`、`1.1.1`，包括附录、声明、书目和补充材料。
 - [BODY-C13] 保留原附录标识，如 `## 8 Appendix A …`。
 - [BODY-C14] 「Zotero Item」标题不参与编号。
 - [BODY-C15] 保留原文章节层级。
@@ -350,7 +350,7 @@ Rich Table 的每张工作表分别检查 `title`。独立表标签使用 `**表
 - [ ] [BODY-A02] 数字变化均有来源依据。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A03] 对象数量变化均有来源依据。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A04] 书目数量变化均有来源依据。 <!-- check-type: offline_outcome -->
-- [ ] [BODY-A05] 原文有摘要时，源码恰有一处编号摘要标题，如 `## 1 摘要`。 <!-- check-type: offline_outcome -->
+- [ ] [BODY-A05] 原文有摘要时，源码恰有一处无编号摘要标题，如 `## 摘要`。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A07] 摘要首段紧接标题下一行。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A08] 摘要段首没有旧摘要标签残留。 <!-- check-type: offline_outcome -->
 - [ ] [BODY-A09] 摘要内容完整。 <!-- check-type: offline_outcome -->

@@ -1,6 +1,6 @@
 ---
 name: literature-library-links
-version: v2.1.16
+version: v2.1.17
 description: 将文献参考条目与 Obsidian 文献库中已有笔记核对，建立有身份与版本证据的跨文件出链。保留完整书目显示文字，不凭相似题名强配、不创建缺失文献。
 ---
 
@@ -51,7 +51,7 @@ LIB-A08 直接使用 [确定性阶段辅助](../literature-zotero2obsidian/refer
 - [LIB-C20] 不得仅凭重复副本确认身份。
 - [LIB-C21] 库内出链只写入对应参考文献条目。
 - [LIB-C22] 库内出链使用库根相对完整路径。
-- [LIB-C23] 库内出链使用完整书目作为显示文字，替换原有 `Obsidian` 短标签。列表编号和块锚点留在链接外。
+- [LIB-C23] 库内出链使用完整书目作为显示文字，替换原有 `Obsidian` 短标签。列表编号和块锚点留在链接外。书目链接不附加 DOI 或 Zotero 短标签。
 - [LIB-C24] 不写入 YAML 链接索引。
 - [LIB-C25] 不更新 YAML 链接索引。
 - [LIB-C26] 发现废弃键时交[属性技能](../literature-note-properties/SKILL.md)清理。

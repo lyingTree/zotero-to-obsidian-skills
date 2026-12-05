@@ -100,8 +100,10 @@ fn run()->Result<serde_json::Value>{
                         .ok_or_else(|| anyhow!("Paper year required"))?;
                     let author = args.next().and_then(|arg| arg.into_string().ok())
                         .ok_or_else(|| anyhow!("Paper first author required"))?;
+                    let bucket = args.next().and_then(|arg| arg.into_string().ok())
+                        .ok_or_else(|| anyhow!("Paper attachment bucket required"))?;
                     ensure!(args.next().is_none(), "Unexpected workspace argument");
-                    return z2o_native::user_profile::create_paper_stage_workspace(&project, run, &year, &author);
+                    return z2o_native::user_profile::create_paper_stage_workspace(&project, run, &year, &author, &bucket);
                 }
                 let existing = next.map(PathBuf::from);
                 ensure!(args.next().is_none(), "Unexpected workspace argument");

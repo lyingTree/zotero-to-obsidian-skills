@@ -805,6 +805,23 @@ fn bibliography_vault_link(source: &str, anchor: &str, relative: &str) -> Result
     Ok(linked)
 }
 
+fn remove_reference_short_labels(line: &str) -> String {
+    let mut text = line.to_owned();
+    for link in syntax::scan_links(line).into_iter().rev() {
+        if link.image {
+            continue;
+        }
+        let label = &line[link.label_start..link.label_end];
+        if label == "DOI" && link.href.starts_with("https://doi.org/") {
+            text.replace_range(link.label_start..link.label_end, &link.href);
+        } else if label == "Zotero" && parse_uri(&link.href).is_some() {
+            let start = line[..link.start].trim_end_matches([' ', '\t']).len();
+            text.replace_range(start..link.end, "");
+        }
+    }
+    text
+}
+
 /// Apply matched destinations to explicitly bound single-line reference entries.
 pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> {
     let inventory = crate::inventory::inspect(markdown)?;
@@ -867,7 +884,22 @@ pub fn link_zotero_references(markdown: &str, report: &Value) -> Result<String> 
         } else {
             (replacement, None)
         };
-        ensure!(line == source || line == replacement || legacy.as_deref() == Some(line),
+        let previous = replacement;
+        let mut replacement = remove_reference_short_labels(&previous);
+        if decision["vault_relative"].is_null() {
+            if let Some(uri) = decision["uri"].as_str() {
+                let (_, start) = crate::validate::entry(&replacement).context("Numbered bibliography entry required")?;
+                let end = replacement.trim_end_matches([' ', '\t']).len() - anchor.len() - 1;
+                let citation = replacement[start..end].trim_end();
+                if !citation.is_empty() && syntax::scan_links(citation).is_empty()
+                    && !citation.contains(['[', ']', '<', '>']) {
+                    let escaped = citation.replace('\\', "\\\\");
+                    let tail = start + citation.len();
+                    replacement.replace_range(start..tail, &format!("[{escaped}]({uri})"));
+                }
+            }
+        }
+        ensure!(line == source || line == replacement || line == previous || legacy.as_deref() == Some(line),
             "Source reference line no longer matches");
         ensure!(entries.insert(number, replacement).is_none(), "Duplicate reference anchor binding");
     }
@@ -1177,7 +1209,7 @@ mod full_catalog_tests {
                 .replace("[https://doi.org/10.1029/2004JD004752](https://doi.org/10.1029/2004JD004752)",
                     "https://doi.org/10.1029/2004JD004752");
             let target = filename.strip_suffix(".md").unwrap();
-            let expected_line = format!("6. [[{target}|{citation}]] [DOI](https://doi.org/10.1029/2004JD004752) [Zotero]({uri}) ^ref-6");
+            let expected_line = format!("6. [[{target}|{citation}]] [https://doi.org/10.1029/2004JD004752](https://doi.org/10.1029/2004JD004752) ^ref-6");
             assert_eq!(linked, format!("# Paper\n\n{heading}\n{expected_line}\n"));
             assert_eq!(link_zotero_references(&linked, &report).unwrap(), linked);
             let legacy = note.replace(" ^ref-6", &format!(" [Zotero]({uri}) [[{filename}|Obsidian]] ^ref-6"));
@@ -1235,7 +1267,7 @@ mod full_catalog_tests {
             "item_type":"journalArticle", "year":"2024", "authors":["Dana Example"]}]);
         let matched = match_zotero_catalogs(std::slice::from_ref(&personal), &refs).unwrap();
         let linked = link_zotero_references(&note, &matched).unwrap();
-        assert!(linked.contains("[Zotero](zotero://select/library/items/ABC12345) ^ref-1"));
+        assert!(!linked.contains("[Zotero]("));
         assert_eq!(link_zotero_references(&linked, &matched).unwrap(), linked);
         let odd_line = "1. Example. Citation identity (2024).\t^REF1  ";
         let odd_note = format!("# Paper\n\nProse. ^ref-99\n\n## References\n{odd_line}\n");

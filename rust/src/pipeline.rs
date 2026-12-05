@@ -516,6 +516,7 @@ pub(crate) fn process_with_timings(source:Option<&Path>,plan:&Value,content:&Val
         let replay_started=std::time::Instant::now();
         let t=n["text"].as_str().context("normalized text")?;
         if let Some(original) = translation_source.as_deref() {
+            crate::vault_publish::verify_translation_title(original, t)?;
             crate::vault_publish::verify_translation_math(original, t)?;
             crate::vault_publish::verify_translation_affiliations(original, t)?;
         }
