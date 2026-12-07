@@ -4,7 +4,7 @@ use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 use image::{ImageEncoder,ExtendedColorType,codecs::png::PngEncoder};
-use crate::{pdfcraft_backend::Backend,files,check_ledger,path,pipeline};
+use crate::{pdfcraft_backend::{Backend,encode_rgba_png},files,check_ledger,path,pipeline};
 const EDGES:[&str;4]=["top","right","bottom","left"];
 type Rect=[f64;4];
 pub(crate) fn coordinates()->Value{json!({"space":"pdf_page","unit":"pt","origin":"top_left","x_axis":"right","y_axis":"down","rotation":"unrotated"})}
@@ -303,18 +303,22 @@ pub(crate) fn render_regions_with_backend(pdf:&mut Backend,regions:&Value,opt:Ba
         ensure!(dest!=original,"Crop destination cannot overwrite source PDF");
 
         let actual=expand(b,margin,bounds);
-        let (mut bytes,mut meta)=pdf.raster(page,Some(actual),dpi,transparent)?;
+        let (pixels,meta)=pdf.raster_pixels(page,Some(actual),dpi,transparent)?;
         let rgba=if auto_trim || opt.contact_sheet_destination.is_some(){
-            let mut rgba=image::load_from_memory_with_format(&bytes,image::ImageFormat::Png)?.into_rgba8();
+            let rgba=image::RgbaImage::from_raw(pixels.width,pixels.height,pixels.rgba.as_ref().to_vec())
+                .context("Invalid crop raster dimensions")?;
             if auto_trim{
-                rgba=trim_rgba_margins(&rgba,6);
-                bytes.clear();
-                PngEncoder::new(&mut bytes).write_image(rgba.as_raw(),rgba.width(),rgba.height(),ExtendedColorType::Rgba8)?;
-                meta["trimmed_width"]=json!(rgba.width());
-                meta["trimmed_height"]=json!(rgba.height());
+                Some(trim_rgba_margins(&rgba,6))
+            }else{
+                Some(rgba)
             }
-            Some(rgba)
         }else{None};
+        let bytes=if auto_trim{
+            let trimmed=rgba.as_ref().context("Missing trimmed crop pixels")?;
+            encode_rgba_png(trimmed.as_raw(),trimmed.width(),trimmed.height())?
+        }else{
+            encode_rgba_png(pixels.rgba.as_ref(),pixels.width,pixels.height)?
+        };
         if opt.overwrite{pipeline::publish_replace(&dest,&bytes)?;}else{pipeline::publish(&dest,&bytes)?;}
         let asset=check_ledger::bind_file(&dest)?;
         if row["priority_visual_review"].as_bool()==Some(true) {
@@ -396,6 +400,29 @@ mod tests{
         assert_eq!(r["items"][0]["transparent_background"],true);
         assert_eq!(r["items"][1]["transparent_background"],false);
         assert_eq!(r["contact_sheet"]["columns"],2);
+        // Recreate the prior PNG round trip and compare exact published bytes.
+        let mut baseline=Backend::open(&pdf,None).unwrap();
+        let mut tiles=Vec::new();
+        for (index,(crop,transparent,trim)) in [(&fig1,true,true),(&fig2,false,false)].into_iter().enumerate(){
+            let bbox=rect(&r["items"][index]["rendered_bbox"]).unwrap();
+            let (png,_)=baseline.raster(1,Some(bbox),150,transparent).unwrap();
+            let decoded=image::load_from_memory_with_format(&png,image::ImageFormat::Png).unwrap().into_rgba8();
+            let (expected,tile)=if trim{
+                let tile=trim_rgba_margins(&decoded,6);
+                let mut bytes=Vec::new();
+                PngEncoder::new(&mut bytes).write_image(tile.as_raw(),tile.width(),tile.height(),ExtendedColorType::Rgba8).unwrap();
+                (bytes,tile)
+            }else{(png,decoded)};
+            assert_eq!(fs::read(crop).unwrap(),expected);
+            let (w,h)=tile.dimensions();
+            let scale=(544.0/f64::from(w)).min(404.0/f64::from(h)).min(2.0);
+            let width=((f64::from(w)*scale).round() as u32).max(1);
+            let height=((f64::from(h)*scale).round() as u32).max(1);
+            tiles.push((index+1,image::imageops::resize(&tile,width,height,image::imageops::FilterType::Triangle)));
+        }
+        let expected_sheet=tmp.path().join("out/baseline.png");
+        build_contact_sheet(&tiles,Some(2),&expected_sheet,true).unwrap();
+        assert_eq!(fs::read(sheet).unwrap(),fs::read(expected_sheet).unwrap());
     }
     #[test]
     fn external_text_does_not_expand_crop(){

@@ -77,10 +77,13 @@ pub(super) fn check_section_calls(source: &Value, rendering: &Value, delivery: &
     let Some(calls) = source["section_calls"].as_array().filter(|v| !v.is_empty()) else { return checks };
     let canonical=raw.trim_start_matches('\u{feff}').replace("\r\n","\n").replace('\r',"\n");
     let lines: Vec<_> = canonical.lines().collect();
-    let resolve_line=|value:&Value|->Option<u64>{
-        if let Some(n)=value.as_u64(){return Some(n);}
+    let resolve_line=|value:&Value, scope:Option<&std::ops::RangeInclusive<usize>>|->Option<u64>{
+        if let Some(n)=value.as_u64(){
+            return scope.is_none_or(|range| usize::try_from(n).is_ok_and(|line| range.contains(&line))).then_some(n);
+        }
         let needle=value["contains"].as_str().filter(|s|!s.is_empty())?;
-        let mut matches=lines.iter().enumerate().filter(|(_,s)|s.contains(needle));
+        let mut matches=lines.iter().enumerate()
+            .filter(|(i,s)|scope.is_none_or(|range|range.contains(&(i+1))) && s.contains(needle));
         let (i,_)=matches.next()?;
         matches.next().is_none().then_some(i as u64+1)
     };
@@ -92,13 +95,12 @@ pub(super) fn check_section_calls(source: &Value, rendering: &Value, delivery: &
         }
     }
     let mut consumed = std::collections::BTreeSet::new();
-    let mut target_ids=std::collections::BTreeMap::<String,&str>::new();
+    let mut target_ids=std::collections::BTreeMap::<usize,&str>::new();
     for call in calls {
         let origin = call["origin_block"].as_str().unwrap_or("");
         let target = call["target_block"].as_str().unwrap_or("");
-        let mut title = units.get(target).into_iter().flatten().filter(|e| e["kind"] == "heading")
-            .filter_map(|entry| entry["start_line"].as_u64()?.checked_sub(1))
-            .filter_map(|i| crate::validate::heading(lines.get(i as usize)?).map(|(_, title)| title))
+        let mut heading_lines = units.get(target).into_iter().flatten().filter(|e| e["kind"] == "heading")
+            .filter_map(|entry| usize::try_from(entry["start_line"].as_u64()?).ok())
             .collect::<Vec<_>>();
         let explicit_call = &delivery["calls"][call["id"].as_str().unwrap_or("")];
         let explicit_heading = &delivery["headings"][target];
@@ -110,9 +112,7 @@ pub(super) fn check_section_calls(source: &Value, rendering: &Value, delivery: &
             let (i, _) = matches.next()?;
             matches.next().is_none().then_some(i)
         };
-        let source_line = resolve_line(explicit_call);
-        let source_span = if explicit_call.is_null() {
-            source_marker(origin, false).map(|start| {
+        let source_span = source_marker(origin, false).map(|start| {
                 let abstract_block = source["blocks"].as_array().into_iter().flatten()
                     .any(|block| block["id"] == origin && block["kind"] == "abstract");
                 let end = lines.iter().enumerate().skip(start + 1)
@@ -120,23 +120,20 @@ pub(super) fn check_section_calls(source: &Value, rendering: &Value, delivery: &
                         || crate::validate::heading(row).is_some())
                     .map_or(lines.len(), |(i, _)| i);
                 start + 1..=end
-            })
-        } else { None };
+            });
+        let source_line = source_span.as_ref().and_then(|span| resolve_line(explicit_call, Some(span)));
+        let marked=source_marker(target,true).map(|i|i+1);
+        let has_marker=canonical.contains(&format!("<!-- {target} -->"));
         if rendering.is_null() {
-            let heading_line = resolve_line(explicit_heading).and_then(|n| n.checked_sub(1))
-                .map(|n| n as usize).or_else(|| explicit_heading.is_null().then(|| source_marker(target, true)).flatten());
-            if let Some(i) = heading_line {
-                if let Some((_,name)) = lines.get(i).and_then(|line| crate::validate::heading(line)) {
-                    title.push(name.split("<!--").next().unwrap_or(name).trim_end());
-                }
-            }
+            let heading_line=if explicit_heading.is_null() {marked}
+                else {resolve_line(explicit_heading,None).and_then(|n|usize::try_from(n).ok())};
+            if let Some(line)=heading_line {heading_lines.push(line);}
         }
-        let hit = match title.as_slice() {
-            [title] => {
-                let title = rx!(r"\\([^\w\s])").replace_all(title, "$1");
-                let unique=*target_ids.entry(title.to_string()).or_insert(target)==target;
-                inv.targets.iter().enumerate().find(|(i,(kind, href, line))| unique && inv.headings.get(title.as_ref())==Some(&1) && !consumed.contains(i) &&
-                    *kind == "heading" && href == title.as_ref() && (rendering.is_null() && (source_line == Some(*line as u64) || source_span.as_ref().is_some_and(|span| span.contains(line))) ||
+        let hit = match heading_lines.as_slice() {
+            [expected] if !has_marker || marked==Some(*expected) => {
+                let unique=*target_ids.entry(*expected).or_insert(target)==target;
+                inv.targets.iter().enumerate().find(|(i,(kind, href, line))| unique && !consumed.contains(i) &&
+                    *kind == "heading" && inv.unique_heading_line(href)==Some(*expected) && (rendering.is_null() && (source_line == Some(*line as u64) || (explicit_call.is_null() && source_span.as_ref().is_some_and(|span| span.contains(line)))) ||
                         units.get(origin).into_iter().flatten().any(|entry|
                         entry["start_line"].as_u64().zip(entry["end_line"].as_u64()).is_some_and(|(a,b)| (a..=b).contains(&(*line as u64))))))
                     .map(|(i,_)| i)
@@ -167,15 +164,17 @@ fn cell_span(cell: &str, command: &str) -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
-// Column coordinates are one-based. Grid row zero denotes the header.
-fn table_merges(raw: &str) -> Option<Vec<Value>> {
-    if !raw.contains("\\multicolumn") && !raw.contains("\\multirow") {
-        return Some(vec![]);
-    }
-    let begin = rx!(r"\\begin\{(tabular\*?|tabularx|longtable)\}").captures(raw)?;
+fn tabular_cells(raw: &str) -> Option<Vec<Vec<String>>> {
+    let clean_raw = raw.lines().map(super::strip_comment).collect::<Vec<_>>().join("\n");
+    let mut grids = rx!(r"\\begin\s*\{(tabular\*?|tabularx|longtable)\}").captures_iter(&clean_raw);
+    let begin = grids.next()?;
+    if grids.next().is_some() { return None; }
     let environment = &begin[1];
-    let end = format!("\\end{{{environment}}}");
-    let mut body = raw[begin.get(0)?.end()..].split_once(&end)?.0.trim_start();
+    let close = rx!(r"\\end\s*\{(tabular\*?|tabularx|longtable)\}");
+    let tail = &clean_raw[begin.get(0)?.end()..];
+    let end = close.captures(tail)?;
+    if &end[1] != environment { return None; }
+    let mut body = tail[..end.get(0)?.start()].trim_start();
     if environment == "tabularx" || environment == "tabular*" {
         body = group(body)?.1.trim_start();
     }
@@ -183,43 +182,29 @@ fn table_merges(raw: &str) -> Option<Vec<Value>> {
         body = body.split_once(']')?.1;
     }
     body = group(body)?.1;
-    let clean = body
-        .lines()
-        .map(super::strip_comment)
-        .collect::<Vec<_>>()
-        .join("\n");
     let clean = rx!(r"\\(?:hline|toprule|midrule|bottomrule)\b|\\cline\s*\{[\d-]+\}")
-        .replace_all(&clean, "");
-    let mut merges = vec![];
-    let mut row = 0usize;
-    let mut col = 1usize;
+        .replace_all(body, "");
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
     let mut cell = String::new();
     let mut chars = clean.chars().peekable();
     let mut depth = 0usize;
-    let mut finish = |cell: &str, row: usize, col: usize| -> Option<usize> {
-        let cols = if cell.contains("\\multicolumn") {
-            cell_span(cell, "\\multicolumn")?
-        } else {
-            1
-        };
-        let rows = if cell.contains("\\multirow") {
-            cell_span(cell, "\\multirow")?
-        } else {
-            1
-        };
-        if cols > 1 || rows > 1 {
-            merges.push(json!({"row_start":row,"row_end":row.checked_add(rows-1)?,"column_start":col,"column_end":col.checked_add(cols-1)?}));
-        }
-        col.checked_add(cols)
-    };
     while let Some(c) = chars.next() {
         match c {
             '\\' if chars.peek() == Some(&'\\') && depth == 0 => {
                 chars.next();
-                finish(&cell, row, col)?;
-                cell.clear();
-                row += 1;
-                col = 1;
+                if chars.peek() == Some(&'*') { chars.next(); }
+                while chars.peek().is_some_and(|c| c.is_whitespace()) { chars.next(); }
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let spacing: String = std::iter::from_fn(|| {
+                        chars.next_if(|&c| c != ']')
+                    }).collect();
+                    if chars.next() != Some(']')
+                        || !rx!(r"^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|bp|mm|cm|in|ex|em|pc|dd|cc|sp)\s*$").is_match(&spacing) { return None; }
+                }
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
             }
             '\\' => {
                 cell.push(c);
@@ -228,8 +213,7 @@ fn table_merges(raw: &str) -> Option<Vec<Value>> {
                 }
             }
             '&' if depth == 0 => {
-                col = finish(&cell, row, col)?;
-                cell.clear();
+                row.push(std::mem::take(&mut cell));
             }
             '{' => {
                 depth += 1;
@@ -242,8 +226,105 @@ fn table_merges(raw: &str) -> Option<Vec<Value>> {
             _ => cell.push(c),
         }
     }
-    finish(&cell, row, col)?;
-    (depth == 0).then_some(merges)
+    if !row.is_empty() || !cell.trim().is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    (depth == 0).then_some(rows)
+}
+
+fn column_span(cell: &str) -> Option<usize> {
+    if cell.contains("\\multicolumn") { cell_span(cell, "\\multicolumn") } else { Some(1) }
+}
+
+// Column coordinates are one-based. Grid row zero denotes the header.
+fn table_merges(raw: &str) -> Option<Vec<Value>> {
+    if !raw.contains("\\multicolumn") && !raw.contains("\\multirow") {
+        return Some(vec![]);
+    }
+    let mut merges = Vec::new();
+    for (row, cells) in tabular_cells(raw)?.iter().enumerate() {
+        let mut col = 1usize;
+        for cell in cells {
+            let cols = column_span(cell)?;
+            let rows = if cell.contains("\\multirow") { cell_span(cell, "\\multirow")? } else { 1 };
+            if cols > 1 || rows > 1 {
+                merges.push(json!({"row_start":row,"row_end":row.checked_add(rows-1)?,"column_start":col,"column_end":col.checked_add(cols-1)?}));
+            }
+            col = col.checked_add(cols)?;
+        }
+    }
+    Some(merges)
+}
+
+fn table_cell_value(mut text: &str, math:&super::SourceMath) -> Option<String> {
+    text = text.trim();
+    while let Some(rest) = text.strip_prefix("\\multicolumn").or_else(|| text.strip_prefix("\\multirow")) {
+        let rest = rest.trim_start();
+        let rest = if rest.starts_with('[') { rest.split_once(']')?.1.trim_start() } else { rest };
+        let (_, rest) = group(rest)?;
+        let (_, rest) = group(rest.trim_start())?;
+        let (value, tail) = group(rest.trim_start())?;
+        if !tail.trim().is_empty() { return None; }
+        text = value.trim();
+    }
+    if text.contains("\\multicolumn") || text.contains("\\multirow") || text.contains("\\cmidrule") {
+        return None;
+    }
+    Some(super::render_prose_styles(&super::unfold_prose(text), 0,math))
+}
+
+pub(super) fn render_source_table(table: &Value, number: Option<&str>,math:&super::SourceMath) -> anyhow::Result<Value> {
+    use anyhow::{ensure, Context};
+    let raw = table["raw"].as_str().context("Missing source table text")?;
+    let ordinal = table["navigation_index"].as_u64().filter(|&n| n > 0).context("Missing source table ordinal")?;
+    let width = table["column_count"].as_u64().filter(|n| (1..=128).contains(n))
+        .context("Unresolved source column layout")? as usize;
+    let span_rows = tabular_cells(raw).context("Unresolved TeX table grammar")?;
+    ensure!(span_rows.len() >= 2, "Expected a header and data rows");
+    let mut plain = Vec::with_capacity(span_rows.len());
+    for row in span_rows {
+        let mut cells = Vec::with_capacity(width);
+        for cell in row {
+            let span = column_span(&cell).filter(|span| *span <= width - cells.len()).context("Invalid source column span")?;
+            cells.push(table_cell_value(&cell, math).context("Unresolved TeX cell syntax")?);
+            cells.resize(cells.len() + span - 1, String::new());
+        }
+        ensure!(cells.len() == width, "Source table row does not fill the declared grid");
+        plain.push(cells);
+    }
+    let col_id = |i| format!("c_{i:06}");
+    let row_id = |i| if i == 0 { "header".to_owned() } else { format!("r_{i:06}") };
+    let columns: Vec<_> = plain[0].iter().enumerate().map(|(i, name)| json!({"id":col_id(i+1),"name":name})).collect();
+    let rows: Vec<_> = plain.iter().enumerate().skip(1).map(|(r, cells)| {
+        let fields = cells.iter().enumerate().map(|(i,value)| (col_id(i+1), json!(value))).collect::<serde_json::Map<_,_>>();
+        json!({"id":row_id(r),"cells":fields})
+    }).collect();
+    let expected = table["merges"].as_array().context("Missing source merger geometry")?;
+    let mut merges = Vec::with_capacity(expected.len());
+    for span in expected {
+        let number = |key| span[key].as_u64().and_then(|n| usize::try_from(n).ok()).context("Invalid source merge coordinate");
+        merges.push(json!({
+            "anchor":format!("{}.{}",row_id(number("row_start")?),col_id(number("column_start")?)),
+            "end":format!("{}.{}",row_id(number("row_end")?),col_id(number("column_end")?))
+        }));
+    }
+    let mut data = json!({"version":2,"locked":true,"theme":"grid","columns":columns,"rows":rows,"merges":merges});
+    if let Some(number) = number {
+        ensure!(rx!(r"(?i)^(?:[A-Z]?\d+(?:[.-]\d+)*|[IVXLCDM]+)$").is_match(number),
+            "Unresolved visible source table number");
+        let caption = table["source_caption"].as_str().filter(|caption| !caption.trim().is_empty())
+            .context("Numbered source table is missing a caption")?;
+        data["title"] = json!(format!("Table {number}. {caption}"));
+    } else if let Some(caption) = table["source_caption"].as_str() {
+        data["title"] = json!(caption);
+    }
+    let anchor = format!("tbl-{ordinal}");
+    let findings = crate::grid::check_merges(&anchor, Some(table), &data);
+    ensure!(findings.is_empty(), "Rendered table does not match the source merge grid: {findings:?}");
+    let markdown = crate::yaml_emit::rich_table(&data, &anchor, true, "\n")?;
+    Ok(json!({"anchor":anchor,"source_table":ordinal,"line_start":table["line_start"],
+        "line_end":table["line_end"],"markdown":markdown}))
 }
 
 pub(super) fn diagram(raw: &str) -> Option<&str> {
@@ -347,10 +428,17 @@ fn check_sheet_ranges(table:&Value,book:&Value,binding:&Value)->anyhow::Result<(
 }
 
 // Inspect only active display-math blocks, never text in comments or code fences.
+#[cfg(test)]
 pub(crate) fn check_structure(
     source: &Value,
     raw: &str,
     inv: &crate::inventory::Inventory,
+) -> (Vec<Value>, Vec<Value>) {
+    check_structure_with_diagrams(source,raw,inv,&Default::default())
+}
+
+pub(crate) fn check_structure_with_diagrams(
+    source: &Value, raw: &str, inv: &crate::inventory::Inventory, confirmed: &std::collections::BTreeSet<u64>,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut prompts = Vec::new();
     let mut checks = Vec::new();
@@ -375,7 +463,7 @@ pub(crate) fn check_structure(
                 "message":"核对源视频是否本地可得、补充材料归属及笔记中的实际引用。"}));
         }
     }
-    let formulas: Vec<_> = inv
+    let formula_ranges: Vec<_> = inv
         .events
         .iter()
         .flat_map(|(end, events)| {
@@ -384,18 +472,41 @@ pub(crate) fn check_structure(
                 .filter(|(k, _)| *k == "formula")
                 .map(move |(_, start)| (*start, *end))
         })
-        .map(|(start, end)| compact(&lines[start - 1..end].join("\n")))
         .collect();
+    let formulas:Vec<_>=formula_ranges.iter().map(|&(start,end)|compact(&lines[start-1..end].join("\n"))).collect();
+    let math=super::SourceMath::new(source);
+    let mut in_formula=vec![false;lines.len()];
+    for &(start,end) in &formula_ranges {in_formula[start-1..end].fill(true);}
+    let display_lines:Vec<_>=crate::inventory::display_source_lines(&canonical).collect();
+    let mut bracket=false;
+    let mut active=String::new();
+    for (i,line) in crate::inventory::visible(&canonical,false).iter().enumerate() {
+        let raw_math=&display_lines[i];
+        let inside=in_formula.get(i)==Some(&true) || bracket;
+        if inside {active.push_str(&super::strip_comment(raw_math));} else {active.push_str(line);}
+        active.push('\n');
+        if bracket {
+            if raw_math.trim()==r"\]" {bracket=false;}
+        } else if line.trim()==r"\[" && !inside {bracket=true;}
+    }
+    let has_raw_tikz=rx!(r"\\begin\s*\{\s*tikzcd\s*\}").find_iter(&active)
+        .any(|m|!crate::syntax::escaped(&active,m.start()));
+    let delivered_arrays:Vec<_>=formula_ranges.iter().filter_map(|&(start,end)|{
+        let display=display_lines[start-1..end].join("\n");
+        Some(display.trim().strip_prefix("$$")?.strip_suffix("$$")?.trim().to_owned())
+    }).collect();
     for eq in source["equations"].as_array().into_iter().flatten() {
         if let Some(array) = eq["diagram_tex"].as_str() {
-            let expected = compact(array);
             let location = format!("TeX line {}", eq["line_start"]);
-            if formulas.iter().any(|f| f.contains(&expected)) {
-                check("TEX_DIAGRAM", location, json!(true), json!(true));
-            } else if array.contains("\\begin{tikzcd}") {
-                prompts.push(json!({"code":"TEX_DIAGRAM_REVIEW","status":"pending","location":location,"message":"逐箭头核对 tikzcd 的 MathJax 转写、节点和方向。"}));
+            if array.contains("\\begin{tikzcd}") {
+                let delivered = eq["line_start"].as_u64().is_some_and(|line| confirmed.contains(&line)) && !has_raw_tikz;
+                check("TEX_DIAGRAM",location.clone(),json!(true),json!(delivered));
+                if !delivered { prompts.push(json!({"code":"TEX_DIAGRAM_REVIEW","status":"pending","location":location,
+                    "message":"缺少与源 PDF、选区、确认图片及实际嵌入绑定的交换图。"})); }
             } else {
-                check("TEX_DIAGRAM", location, json!(true), json!(false));
+                let expected=eq["raw"].as_str().filter(|raw|diagram(raw)==Some(array)).and_then(|raw|math.display(raw));
+                let delivered=expected.is_some_and(|target|delivered_arrays.iter().any(|s|s==target.trim()));
+                check("TEX_DIAGRAM",location,json!(true),json!(delivered));
             }
         }
         // Navigation IDs may be attached to unnumbered math. Reject invented

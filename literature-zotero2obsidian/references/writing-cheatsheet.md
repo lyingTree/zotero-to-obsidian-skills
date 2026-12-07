@@ -1,16 +1,6 @@
 # 文献笔记写作速查
 
-## 1. 处理流程
-
-1. 使用 `ensure-runtime` 返回的运行器。需要接口参数时只查 `describe <operation>`。
-2. `user_profile.preflight` 传 `query` 或 `item_key` 和 `create_work_dirs: true`。先读 `config_selection`：`status = "selected"` 时直接采用其模板与术语表，不提问；`requires_user_confirmation = true` 时才用候选一次提问。再从 `result.item_inspection.template_skeleton` 取模板，从 `result.naming_plan` 取笔记和附件相对路径，从 `result.work_dirs` 取工作目录。
-3. **源码与术语**：`prepare_source_inventory.prepare_paper`（`compact: true`、`work_dir`、`pdf_path`、`tex_target`、`glossary_path`）。一次读回执中的清稿、`matched-glossary.md` 与拼图，按 **400–600 行大块**通读，不逐段往返取同一来源。
-4. **批量裁图**：`crop_batches` 的文件绑定原样作为 `regions`（不重建清单），各批使用独立的拼图文件名。裁图目标须在库外暂存目录，发布复用同一目录。最多每批 32 张，查看拼图并优先检查 `priority_visual_review`，只重裁异常图。SI 图用 `figS1` / `fig-s1`。
-5. 按第 2 节分段写完候选稿，核对图注、公式与书目。
-6. **机械规范化**：一次 `note_pipeline.process_markdown`（`preflight_resources: true`、`resource_root`、`compact: true`、`write_normalized_to`、`force_lf: true`、`convert_markdown_tables: true`、`strip_display_trailing_punctuation: true`）。有 `tex_structure` 时传 `contract: {schema_version: 1, tex_structure: <文件绑定>}`。调用同时返回 `summary`、完整审计、`normalized` 候选与 `receipt`；按 `summary.failed_checks` 和各类复核样例定位修复，输入变更后才重验。
-7. 用户要求入库时，先对照原文贡献、定理原号与交叉引用，逐边核对交换图起点、终点和标签并留行号/边表证据，再调用 `vault_publish.publish_standalone`（`acceptance_receipt` 取 `receipt`，传 `authorized: true`、`asset_source_dir`、`report_output`）。回读后汇报路径、资源数、机械状态、实际复核范围与未核项。
-
-## 2. 模板与排版精确语法（照抄即可）
+## 模板与排版
 
 原文版沿用源语言与结构，附录图与视频两版共用资源。显式 TeX 章节调用按 `section_calls` 逐处链接本版完整标题。check 的 `section_delivery.headings[目标块ID]`、`calls[调用ID]` 可用 `{"contains":"本版该行唯一短语"}` 或规范化后的一基行号。PDF/DOCX 疑似指代留待复核，外文献指代保留原义。
 

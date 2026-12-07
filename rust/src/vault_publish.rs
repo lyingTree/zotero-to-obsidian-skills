@@ -616,7 +616,7 @@ fn rewrite_embed_links(text:&str,rewrites:&BTreeMap<String,String>)->Result<Stri
             if !link.image{continue;}
             let decoded=percent_encoding::percent_decode_str(&link.href).decode_utf8()?.into_owned();
             if let Some(new_rel)=rewrites.get(&decoded){
-                if let Some((ds,de,angle))=crate::syntax::image_destination_span(&vis,&link){
+                if let Some((ds,de,angle))=crate::syntax::link_destination_span(&vis,&link){
                     let oa=orig_off.remap(&vis_off,ds);
                     let ob=orig_off.remap(&vis_off,de);
                     let encoded=new_rel.replace('%', "%25");
@@ -654,9 +654,9 @@ fn rewrite_embed_links(text:&str,rewrites:&BTreeMap<String,String>)->Result<Stri
 }
 
 pub fn plan_standalone(opt:StandalonePlanOptions<'_>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
-    plan_edition(opt,None,&mut progress)
+    plan_edition(opt,None,None,&mut progress)
 }
-fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,expected_media:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
     if let Some(h)=opt.expected_existing_sha{ensure!(sha(h),"Expected target SHA-256 must be an actual digest");}
     let root=actual_root(opt.vault).with_context(||format!("Invalid vault_root {}",opt.vault.display()))?;
     ensure!(actual_root(&root.join(".obsidian"))?.starts_with(&root),"Confirm an actual vault root");
@@ -718,6 +718,9 @@ fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,mut progress
         ))),
     }
     let embeds=group_embed_lines(&embed_occurrences(&text,source.is_some())?);
+    let expected_media = expected_media
+        .map(|media| media.as_object().context("Expected media must be a map of paths to SHA-256"))
+        .transpose()?;
     let can_rewrite=source.is_none()&&!has_crlf&&findings.is_empty();
     let mut used_rels:BTreeSet<String>=embeds.keys().cloned().collect();
     let mut rewrites=BTreeMap::<String,String>::new();
@@ -750,6 +753,9 @@ fn plan_edition(opt:StandalonePlanOptions<'_>,source:Option<&Value>,mut progress
         };
         ensure!(fs::metadata(&src_actual)?.len()>0,"Candidate embed is empty");
         let src_sha=source["sha256"].as_str().context("source sha256")?.to_owned();
+        if let Some(expected) = expected_media.and_then(|hashes| hashes.get(&href)) {
+            ensure!(expected.as_str() == Some(src_sha.as_str()), "Staged media changed: {href}");
+        }
         let prior=record(&dst)?;
         let mut final_rel=href.clone();
         let mut final_dst=dst.clone();
@@ -978,18 +984,21 @@ fn paper_title(note: &str) -> Result<(String, Option<String>)> {
     Ok((title, next.map(str::to_owned)))
 }
 
-fn has_han(text: &str) -> bool {
+pub(crate) fn has_han(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' |
         '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}'))
+}
+
+pub(crate) fn needs_chinese_translation(text: &str) -> bool {
+    // Latin technical terms in Chinese text do not change its language.
+    !has_han(text) || text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'))
 }
 
 pub(crate) fn verify_translation_title(original: &str, translated: &str) -> Result<()> {
     let (source_title, _) = paper_title(original)?;
     let (actual_title, subtitle) = paper_title(translated)?;
     ensure!(actual_title == source_title, "Translated H1 must match the original title: {source_title}");
-    // Latin technical terms in a Chinese title do not change its expected layout.
-    let foreign_script = source_title.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'));
-    if !has_han(&source_title) || foreign_script {
+    if needs_chinese_translation(&source_title) {
         let subtitle = subtitle.context("Chinese translated title must immediately follow the original H1")?;
         let plain = crate::validate::mask_delimited(&subtitle, '$');
         ensure!(crate::validate::heading(&subtitle).is_none()
@@ -1143,48 +1152,60 @@ struct MathLocations {
     table_lines: Vec<usize>,
 }
 
-fn collect_table_math(tables: &[(usize, Value)], locations: &mut MathLocations) -> Result<()> {
-    let inline = crate::translation_math::inline_regex()?;
-    let display = regex::Regex::new(r"(?s)\$\$[^$]*[\r\n][^$]*\$\$")?;
-    let number = r"[+−-]?(?:[0-9]{1,3}(?:[ \u{a0}\u{202f}][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)*(?:[eE][+−-]?[0-9]+)?[%％]?";
-    let variable = r"[A-Za-z\p{Greek}]";
-    let operand = format!(r"(?:{number}|{variable}\p{{No}}*)");
-    let operators = r"(?:<=|>=|!=|[+−–*/×÷±=≠≈≤≥<>∝≡^\-])";
-    let plain_math = fancy_regex::Regex::new(&format!(
-        r"(?<![A-Za-z\p{{Greek}}\p{{N}}])(?:{operand}(?:\s*{operators}\s*{operand})+|{variable}\p{{No}}+)(?![A-Za-z\p{{Greek}}\p{{N}}])|{number}|\p{{No}}+"
-    ))?;
-    let signature = |value: &Value| -> Result<Vec<String>> {
+pub(crate) struct TableMath {
+    inline: fancy_regex::Regex,
+    display: regex::Regex,
+    plain: fancy_regex::Regex,
+}
+
+impl TableMath {
+    pub(crate) fn new() -> Result<Self> {
+        let number = r"[+−-]?(?:[0-9]{1,3}(?:[ \u{a0}\u{202f}][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)*(?:[eE][+−-]?[0-9]+)?[%％]?";
+        let variable = r"[A-Za-z\p{Greek}]";
+        let operand = format!(r"(?:{number}|{variable}\p{{No}}*)");
+        let operators = r"(?:<=|>=|!=|[+−–*/×÷±=≠≈≤≥<>∝≡^\-])";
+        let plain = fancy_regex::Regex::new(&format!(
+            r"(?<![A-Za-z\p{{Greek}}\p{{N}}])(?:{operand}(?:\s*{operators}\s*{operand})+|{variable}\p{{No}}+)(?![A-Za-z\p{{Greek}}\p{{N}}])|{number}|\p{{No}}+"
+        ))?;
+        Ok(Self {
+            inline: crate::translation_math::inline_regex()?,
+            display: regex::Regex::new(r"(?s)\$\$[^$]*[\r\n][^$]*\$\$")?,
+            plain,
+        })
+    }
+
+    pub(crate) fn text_signature(&self, text: &str) -> Result<Vec<String>> {
         let mut math = Vec::new();
-        if let Some(text) = value.as_str() {
-            let record_plain = |fragment: &str, math: &mut Vec<String>| -> Result<()> {
-                for found in plain_math.find_iter(fragment) {
-                    math.push(found?.as_str().chars().filter(|ch| !ch.is_whitespace()).collect());
-                }
-                Ok(())
-            };
-            let mut spans = Vec::new();
-            for formula in display.find_iter(text) {
+        let record_plain = |fragment: &str, math: &mut Vec<String>| -> Result<()> {
+            for found in self.plain.find_iter(fragment) {
+                math.push(found?.as_str().chars().filter(|ch| !ch.is_whitespace()).collect());
+            }
+            Ok(())
+        };
+        let mut spans = Vec::new();
+        for formula in self.display.find_iter(text) {
+            spans.push(formula.range());
+        }
+        for formula in self.inline.find_iter(text) {
+            let formula = formula?;
+            if !spans.iter().any(|span| formula.start() < span.end && formula.end() > span.start) {
                 spans.push(formula.range());
             }
-            for formula in inline.find_iter(text) {
-                let formula = formula?;
-                if !spans.iter().any(|span| formula.start() < span.end && formula.end() > span.start) {
-                    spans.push(formula.range());
-                }
-            }
-            spans.sort_unstable_by_key(|span| span.start);
-            let mut cursor = 0;
-            for span in spans {
-                record_plain(&text[cursor..span.start], &mut math)?;
-                cursor = span.end;
-                math.push(text[span].to_owned());
-            }
-            record_plain(&text[cursor..], &mut math)?;
-        } else if value.is_number() || value.is_boolean() {
-            math.push(value.to_string());
         }
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut cursor = 0;
+        for span in spans {
+            record_plain(&text[cursor..span.start], &mut math)?;
+            cursor = span.end;
+            math.push(text[span].to_owned());
+        }
+        record_plain(&text[cursor..], &mut math)?;
         Ok(math)
-    };
+    }
+}
+
+fn collect_table_math(tables: &[(usize, Value)], locations: &mut MathLocations) -> Result<()> {
+    let signatures = TableMath::new()?;
     for (table, (line, data)) in tables.iter().enumerate() {
         locations.table_lines.push(*line);
         let sheets = if data["version"] == 3 {
@@ -1197,7 +1218,13 @@ fn collect_table_math(tables: &[(usize, Value)], locations: &mut MathLocations) 
             let rows = data["rows"].as_array().context("Rich Table rows")?;
             let mut column_numbers = BTreeMap::new();
             let mut record = |row: usize, column: usize, value: &Value| -> Result<()> {
-                let math = signature(value)?;
+                let math = if let Some(text) = value.as_str() {
+                    signatures.text_signature(text)?
+                } else if value.is_number() || value.is_boolean() {
+                    vec![value.to_string()]
+                } else {
+                    Vec::new()
+                };
                 if !math.is_empty() {
                     locations.table_cells.insert((table + 1, sheet + 1, row, column), math);
                 }
@@ -1228,9 +1255,7 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
         .map(|key| (key, inventory.counts.get(key).copied().unwrap_or_default()))
         .into_iter().collect::<BTreeMap<_, _>>();
     let lines = crate::inventory::visible(text.trim_start_matches('\u{feff}'), false);
-    let mut outline = Vec::new();
-    let mut heading_ids = BTreeMap::new();
-    let mut heading_path = Vec::<(usize, String)>::new();
+    let mut heading_targets = crate::syntax::HeadingTargets::default();
     let mut omitted = BTreeSet::new();
     let mut in_note = false;
     let mut body = false;
@@ -1244,7 +1269,6 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
     let mut display_end = 0;
     let mut display_formulas = Vec::new();
     let source_lines = text.trim_start_matches('\u{feff}').lines().collect::<Vec<_>>();
-    let heading_escape = regex::Regex::new(r"\\([^\w\s])")?;
     let lists = regex::Regex::new(r"^(\s*)([-+*]|[0-9]+[.)])[ \t]+")?;
     for (index, raw) in lines.iter().enumerate() {
         let number = index + 1;
@@ -1264,17 +1288,7 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
             continue;
         }
         if let Some((level, title)) = crate::validate::heading(raw) {
-            outline.push(level);
-            let title = heading_escape.replace_all(title, "$1").into_owned();
-            let mut register = |key| {
-                heading_ids.entry(key).and_modify(|id| *id = None).or_insert(Some(outline.len()));
-            };
-            heading_path.retain(|(parent, _)| *parent < level);
-            register(title.clone());
-            if level > 1 { heading_path.push((level, title)); }
-            if heading_path.len() > 1 {
-                register(heading_path.iter().map(|(_, title)| title.as_str()).collect::<Vec<_>>().join("#"));
-            }
+            heading_targets.push(level, title);
             structure.push(format!("h{level}"));
             for formula in inline_math.find_iter(raw) {
                 locations.inline.entry(structure.len()).or_default()
@@ -1340,7 +1354,7 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
     let targets = inventory.targets.iter().filter(|(_, _, line)| !omitted.contains(line))
         .map(|(kind, target, _)| {
             if *kind == "heading" {
-                json!([kind, heading_ids.get(target).copied().flatten()])
+                json!([kind, heading_targets.resolve(target).map(|id| id + 1)])
             } else {
                 json!([kind, target])
             }
@@ -1358,7 +1372,7 @@ fn bilingual_structure(text: &str, locations: &mut MathLocations) -> Result<Valu
         "video_resources":videos}))
 }
 
-fn verify_zotero_footer(note: &str, translated: bool, legacy_readback: bool) -> Result<&str> {
+pub(crate) fn verify_zotero_footer(note: &str, translated: bool, legacy_readback: bool) -> Result<&str> {
     let inventory = crate::inventory::inspect(note)?;
     let (last, line) = note.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()).last()
         .context("Publication is missing the Zotero footer")?;
@@ -1417,9 +1431,9 @@ pub fn verify_bilingual_pair(vault: &Path, source: &Value, translated: &Value) -
 }
 
 pub(crate) fn publish_standalone_checked(opt:PublishStandaloneOptions<'_>,receipt:Option<&Path>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
-    publish_edition(opt,receipt,"standalone_markdown",None,None,&mut progress)
+    publish_edition(opt,receipt,"standalone_markdown",None,None,None,&mut progress)
 }
-pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&Path>,role:&str,source:Option<&Value>,previous:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
+pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&Path>,role:&str,source:Option<&Value>,previous:Option<&Value>,expected_media:Option<&Value>,mut progress:impl FnMut(usize,usize,&str))->Result<Value>{
     ensure!(opt.authorized,"Explicit write authorization required (authorized=true)");
     ensure!(matches!(role,"standalone_markdown"|"source_note"|"translated_note"),"Unknown publication role");
     ensure!(role=="standalone_markdown"||receipt.is_some(),"Edition publication requires the candidate acceptance receipt");
@@ -1454,7 +1468,7 @@ pub(crate) fn publish_edition(opt:PublishStandaloneOptions<'_>,receipt:Option<&P
         reuse_identical_assets:opt.reuse_identical_assets,
         disambiguate_conflicts:source.is_none()&&opt.disambiguate_conflicts,
         commit_request_output:None,
-    },published.as_ref(),&mut progress)?;
+    },published.as_ref(),expected_media,&mut progress)?;
     if plan["preconditions_ready"]!=true{
         anyhow::bail!("Standalone publish preconditions failed: {}",serde_json::to_string_pretty(&plan["findings"])?);
     }

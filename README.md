@@ -51,7 +51,7 @@ Rust 库随预编译运行器提供，ONNX Runtime 和模型由包含 OCR 的发
 ./install.sh "/path/to/your/agent/skills"
 ```
 
-脚本下载并校验平台包，把 12 个技能装到技能根，并把共享运行器与随包 OCR 资源发布到用户状态目录 `~/.z2o/runtime/<version>/<target>/`（技能目录不保留 `runtime/`，以便 Magpie 正常更新技能）。中国大陆出口 IP 使用 CNB，其他地区或探测失败时使用 GitHub。可通过环境变量 `Z2O_NETWORK_REGION` 手动指定地区，例如 `CN`。每次启动任一技能都会运行 `ensure-runtime` 脚本，核对该技能声明的版本与 `~/.z2o` 中的本地 z2o 版本；缺失或不符时，自动下载、校验并原子替换到对应版本，缓存、日志与锁都在 `~/.z2o` 下，技能树零写入。[CNB 发布包](https://cnb.cool/lyingTree/zotero-to-obsidian-skills/-/releases) · [GitHub 发布包](https://github.com/lyingTree/zotero-to-obsidian-skills/releases)
+脚本下载并校验平台包，把 12 个技能装到技能根，并把共享运行器与随包 OCR 资源发布到用户状态目录 `~/.z2o/runtime/<version>/<target>/`（技能目录不保留 `runtime/`）。中国大陆出口 IP 使用 CNB，其他地区或探测失败时使用 GitHub。可通过环境变量 `Z2O_NETWORK_REGION` 手动指定地区，例如 `CN`。每次启动任一技能都会运行 `ensure-runtime` 脚本，核对该技能声明的版本与 `~/.z2o` 中的本地 z2o 版本；缺失或不符时，自动下载、校验并原子替换到对应版本，缓存、日志与锁都在 `~/.z2o` 下，技能树零写入。[CNB 发布包](https://cnb.cool/lyingTree/zotero-to-obsidian-skills/-/releases) · [GitHub 发布包](https://github.com/lyingTree/zotero-to-obsidian-skills/releases)
 
 如果将 `Z2O_HOME` 放在 OneDrive 等同步目录中，校验哈希或执行运行器时可能需要下载仅联机文件。需要离线使用时，请将状态目录设为始终保留本地副本。
 

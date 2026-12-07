@@ -231,6 +231,13 @@ pub(crate) fn analyze_page(source_id:&str,page:u64,bounds:Box4,native:&Value,str
     analyze_page_with_quality(source_id,page,bounds,native,structure,in_references,None)
 }
 
+fn extract_fig_id(caption:&str)->Option<String>{
+    let cap=rx!(r"(?i)^(?:Figure|Fig\.?|图)\s*([A-Z]?)(\d+(?:[.-]\d+)?[a-z]?)").captures(caption.trim())?;
+    let appendix = cap.get(1)?.as_str().to_ascii_uppercase();
+    let number = cap.get(2)?.as_str().replace('.', "-").to_ascii_lowercase();
+    Some(format!("fig{appendix}{number}"))
+}
+
 pub(crate) fn analyze_page_with_quality(
     source_id:&str,
     page:u64,
@@ -359,20 +366,6 @@ pub(crate) fn analyze_page_with_quality(
             });
         }
     }
-
-fn extract_fig_id(caption:&str)->Option<String>{
-    let cap=rx!(r"(?i)^(?:Figure|Fig\.?|图)\s*(S?\d+(?:[.-]\d+)?[a-zA-Z]?)").captures(caption.trim())?;
-    let raw=cap.get(1)?.as_str().replace('.',"-");
-    if raw.is_empty(){return None;}
-    let mut out=String::from("fig");
-    if raw.starts_with('s')||raw.starts_with('S'){
-        out.push('S');
-        out.push_str(&raw[1..].to_ascii_lowercase());
-    }else{
-        out.push_str(&raw.to_ascii_lowercase());
-    }
-    Some(out)
-}
 
     let page_w=(max_x-min_x).max(1.0);
     let mid_x=min_x+0.5*page_w;
@@ -669,6 +662,56 @@ fn prose_continues(left: &Value, right: &Value) -> bool {
         && !previous.trim_end().ends_with(['.', ':', '!', '?', '。', '：', '！', '？'])
         && !rx!(r"^(?:[-+*]\s|\d+[.)]\s|[A-Z][a-z]+\s*:)").is_match(first)
         && first.chars().next().is_some_and(|ch| ch.is_lowercase())
+}
+
+fn recover_paired_margins(pages: &mut [Value]) -> usize {
+    // Some two-column pages alternate the header/folio and DOI/journal
+    // sides. One side was already classified as marginal on a different
+    // page; require that evidence AND its complementary item on this page.
+    let mut witnesses = BTreeMap::<String, Vec<(usize, Box4)>>::new();
+    for (index, page) in pages.iter().enumerate().skip(1) {
+        for line in page["margin_lines"].as_array().into_iter().flatten() {
+            if let (Some(text), Some(bounds)) = (line["text"].as_str(), box4(&line["bbox"])) {
+                witnesses.entry(text.to_owned()).or_default().push((index, bounds));
+            }
+        }
+    }
+    let doi = rx!(r"(?i)^https?://(?:dx\.)?doi\.org/10\.[0-9]{4,9}/[A-Za-z0-9./_():-]+$");
+    let journal = rx!(r"^[\p{L} .,&-]+,\s*[0-9]+,\s*[0-9]+[–-][0-9]+,\s*(?:19|20)[0-9]{2}$");
+    let header = rx!(r"^\p{Lu}[\p{L}. -]+ et al\.: \p{Lu}.+$");
+    let folio = rx!(r"^[0-9]{1,4}$");
+    let mut recovered = 0;
+    for (index, page) in pages.iter_mut().enumerate().skip(1) {
+        let Some(bounds) = box4(&page["bounds"]) else { continue };
+        let (height, width) = (bounds[3] - bounds[1], bounds[2] - bounds[0]);
+        let Some(margins) = page["margin_lines"].as_array() else { continue };
+        let Some(blocks) = page["blocks"].as_array() else { continue };
+        let mut matched = Vec::new();
+        for (position, block) in blocks.iter().enumerate() {
+            if !matches!(block["kind"].as_str(), Some("paragraph" | "reference"))
+                || block["garbled"] != false || block["visual_required"] != false
+                || !block["line_indices"].as_array().is_some_and(|lines| lines.len() == 1) { continue; }
+            let (Some(text), Some(b)) = (block["text"].as_str(), box4(&block["bbox"])) else { continue };
+            let same_height = |p: Box4| (p[1] - b[1]).abs() <= 2.0 && (p[3] - b[3]).abs() <= 2.0;
+            let partner = if b[3] <= bounds[1] + 0.07 * height && header.is_match(text) { folio }
+                else if b[1] >= bounds[3] - 0.07 * height && doi.is_match(text) { journal }
+                else if b[1] >= bounds[3] - 0.07 * height && journal.is_match(text) { doi }
+                else { continue };
+            if !witnesses.get(text).is_some_and(|items| items.iter().any(|&(other,p)| other != index && same_height(p))) { continue; }
+            if margins.iter().any(|m| m["text"].as_str().is_some_and(|s| partner.is_match(s))
+                && box4(&m["bbox"]).is_some_and(|p| same_height(p) && (b[0]-p[2]).max(p[0]-b[2]) >= width * 0.05)) {
+                matched.push(position);
+            }
+        }
+        for position in matched.into_iter().rev() {
+            let mut block = page["blocks"].as_array_mut().unwrap().remove(position);
+            block["line_index"] = block["line_indices"][0].clone();
+            block["reason"] = json!("paired_repeated_margin");
+            page["margin_lines"].as_array_mut().unwrap().push(block);
+            recovered += 1;
+        }
+    }
+    recovered
 }
 
 fn render_clean_layout_markdown(source_id:&str,pages:&[Value])->String{
@@ -1024,14 +1067,21 @@ pub fn prepare_pdf_layout(source_pdf:&Path,destination:&Path,source_id:&str,rend
     let sheet_ms=sheet_started.elapsed().as_millis();
     backend.verify()?;
     let pdf_quality_json=pdf_quality_report.as_ref().map(|r|r.to_json()).unwrap_or(Value::Null);
+    block_total -= recover_paired_margins(&mut analyzed);
     let clean_md=render_clean_layout_markdown(source_id,&analyzed);
     let clean_binding=write_atomic_new(&clean_file,clean_md.as_bytes())?;
     let engine_comparison = crate::pdf_reconcile::summarize(&analyzed, &visual_required_items);
+    let named_links = backend.named_link_evidence().unwrap_or_else(|error|
+        json!({"status":"unavailable","reason":crate::files::error_text(&error)}));
+    let first_page_uri_links=backend.first_page_uri_links().unwrap_or_else(|error|
+        json!({"status":"unavailable","reason":crate::files::error_text(&error)}));
     let layout_doc=json!({
         "schema_version":1,"backend":"pdfcraft-layout-v1","source_file":source_binding,"source_id":source_id,
         "page_count":total_pages,"render_mode":render_pages,"dpi":dpi,
         "pdf_quality":pdf_quality_json,
         "engine_comparison":engine_comparison,
+        "named_link_evidence":named_links,
+        "first_page_uri_links":first_page_uri_links,
         "visual_required_count":visual_required_items.len(),
         "visual_required_items":visual_required_items,
         "ocr_verify_sheet":verify_sheet,
@@ -1127,10 +1177,13 @@ fn load_cached_layout(layout_dir:&Path,pdf_sha:&str)->Result<Option<Value>>{
         return Ok(None);
     }
     let blocks:Value=crate::parse_json(&fs::read_to_string(&blocks_file)?)?;
-    if blocks["source_file"]["sha256"]!=pdf_sha || !complete_engine_comparison(&blocks) {
+    if blocks["source_file"]["sha256"]!=pdf_sha || blocks.get("first_page_uri_links").is_none() || !complete_engine_comparison(&blocks) {
         return Ok(None);
     }
     let regions:Value=crate::parse_json(&fs::read_to_string(&regions_file)?)?;
+    if regions["source_file"]["sha256"]!=pdf_sha || !regions["figure_candidates"].is_array() {
+        return Ok(None);
+    }
     Ok(Some(json!({
         "schema_version":1,
         "status":"cached",
@@ -1196,6 +1249,11 @@ fn supplementary_declarations(layout: &str) -> Vec<Value> {
     declarations
 }
 pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Result<Value>{
+    prepare_paper_and_crops(opt, compact, false)
+}
+
+pub(crate) fn prepare_paper_and_crops(opt:PreparePaperOptions<'_>,compact:bool,render_crops:bool)->Result<Value>{
+    ensure!(!render_crops || opt.pdf_path.is_some(), "render_crops requires pdf_path");
     let started=std::time::Instant::now();
     ensure!(opt.pdf_path.is_some()||opt.tex_target.is_some(),"Provide at least one of pdf_path or tex_target");
     ensure!(matches!(opt.render_pages,"auto"|"selective"|"all"|"none"),"render_pages must be auto, selective, all or none");
@@ -1219,9 +1277,9 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         None
     };
     let layout_key=files::digest(&serde_json::to_vec(&json!([
-        crate::ENGINE_VERSION,"three-engine-layout-v1",pdf_binding,render,opt.dpi,ocr_package,native_binding
+        crate::ENGINE_VERSION,"three-engine-layout-v3-first-page-uri",pdf_binding,render,opt.dpi,ocr_package,native_binding
     ]))?);
-    let layout_dir=evidence.join("pdf-layout").join(layout_key);
+    let layout_dir=evidence.join("pdf-layout").join(&layout_key);
     let local_tex=opt.tex_target.and_then(Value::as_str).map(str::trim).map(Path::new).filter(|p|p.is_file());
     let tex_binding=local_tex.map(check_ledger::bind_file).transpose()?;
     let tex_key=files::digest(&serde_json::to_vec(&json!([crate::ENGINE_VERSION,"tex-objects-v4-prose-styles",opt.tex_target,tex_binding,pdf_sha]))?);
@@ -1412,6 +1470,22 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
             "priority_visual_review":duplicate_index.is_some() || candidate["confidence"]!="high"
         }));
     }
+    let crop_target = if render_crops && !crop_regions.is_empty() {
+        // Existing receipts may still point at earlier source bytes or a different crop plan.
+        let plan_key = files::digest(&serde_json::to_vec(&json!([layout_key, crop_regions]))?);
+        let target = work.join("crops").join(plan_key);
+        pipeline::ensure_outside_vault(&target.join("probe.png"))?;
+        fs::create_dir_all(&target)?;
+        ensure!(files::canonical(&target)? == target, "Crop directory resolves outside its prepared path");
+        for row in &mut crop_regions {
+            let requested = crate::path(&row["destination"])?;
+            let name = requested.file_name().context("Missing crop filename")?;
+            row["destination"] = json!(path_text(&target.join(name))?);
+        }
+        Some(target)
+    } else {
+        None
+    };
     let cached=pdf_summary["status"]=="cached";
     let performed=|key:&str|if cached{0}else{pdf_summary["counts"][key].as_u64().unwrap_or(0)};
     let metrics=json!({"tex_cache_hit":tex_summary["status"]=="cached","layout_cache_hit":cached,
@@ -1420,7 +1494,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         "visual_required_count":pdf_summary["visual_required_count"]});
     let timings=json!({"tex":tex_ms,"pdf_layout":pdf_ms,"pdf_detail":pdf_summary["timings_ms"],"glossary":glossary_ms,
         "prepare_total":started.elapsed().as_millis()});
-    let report=json!({
+    let mut report=json!({
         "schema_version":1,"metrics":metrics,"timings_ms":timings,
         "status":"ok",
         "work_dir":path_text(&work)?,
@@ -1430,11 +1504,44 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         "supplementary_sources":supplementary_sources,
         "figure_candidates":figure_candidates,
         "crop_regions":crop_regions,
-        "crop_contact_sheet_destination":path_text(&work.join("crop-contact-sheet.png"))?,
+        "crop_contact_sheet_destination":if render_crops && (crop_regions.is_empty() || crop_regions.len()>32) {
+            Value::Null
+        } else {
+            json!(path_text(&crop_target.as_deref().unwrap_or(&work).join("crop-contact-sheet.png"))?)
+        },
         "matched_glossary":matched_glossary,
         "source_fidelity":"not_assessed",
         "next_action":"Read the clean source and matched glossary; pass crop_regions directly to render_page_regions_batch and visually check its contact sheet.",
     });
+    if render_crops {
+        let crops_started = std::time::Instant::now();
+        ensure!(crop_regions.len() <= 512, "Too many crop regions to render in one preparation");
+        let mut crops = Vec::new();
+        if let Some(target) = &crop_target {
+            let pdf = opt.pdf_path.context("Missing PDF for crop rendering")?;
+            let mut backend = Backend::open(pdf, pdf_sha)?;
+            for (index, batch) in crop_regions.chunks(32).enumerate() {
+                let sheet = if crop_regions.len() > 32 {
+                    target.join(format!("crop-contact-sheet-batch{}.png", index + 1))
+                } else {
+                    target.join("crop-contact-sheet.png")
+                };
+                let summary = crate::pdf_boundary::render_regions_with_backend(
+                    &mut backend, &json!(batch), crate::pdf_boundary::BatchRegionOptions {
+                        expected: pdf_sha,
+                        overwrite: false,
+                        contact_sheet_destination: Some(&sheet),
+                        contact_sheet_columns: (crop_regions.len() > 32).then_some(4),
+                    },
+                )?;
+                crops.push(summary);
+            }
+        }
+        report["crops"] = json!(crops);
+        report["timings_ms"]["render_crops"] = json!(crops_started.elapsed().as_millis());
+        report["timings_ms"]["prepare_total"] = json!(started.elapsed().as_millis());
+        report["next_action"] = json!("Check the generated crop contact sheet when review is required.");
+    }
     if !compact{return Ok(report);}
     let save=|name:&str,data:&Value|->Result<Value>{
         let bytes=serde_json::to_vec_pretty(data)?;
@@ -1444,7 +1551,7 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
     };
     // The crop API accepts up to 32 regions per call.
     let batches=crop_regions.chunks(32).map(|rows|save("crop-regions",&json!(rows))).collect::<Result<Vec<_>>>()?;
-    Ok(json!({"schema_version":1,"status":"ok","source_fidelity":"not_assessed","metrics":metrics,"timings_ms":timings,
+    let mut compact_report = json!({"schema_version":1,"status":"ok","source_fidelity":"not_assessed","metrics":metrics,"timings_ms":report["timings_ms"],
         "tex_status":tex_summary["status"],"tex_reason":tex_summary["reason"],"tex_clean_markdown":tex_summary["clean_markdown"],
         "tex_structure":tex_summary.get("tex_structure").or_else(||tex_summary.get("structure_json")),
         "pdf_clean_markdown":pdf_summary["clean_markdown"],"visual_review_regions":pdf_summary["visual_review_regions"],
@@ -1452,11 +1559,71 @@ pub fn prepare_paper_with_output(opt:PreparePaperOptions<'_>,compact:bool)->Resu
         "supplementary_sources":report["supplementary_sources"],
         "ocr_verify_sheet":pdf_summary["ocr_verify_sheet"]["contact_sheet"]["asset"],"matched_glossary":matched_glossary,
         "crop_count":crop_regions.len(),"crop_batches":batches,"crop_contact_sheet_destination":report["crop_contact_sheet_destination"],
-        "receipt":save("prepare-paper",&report)?}))
+        "receipt":save("prepare-paper",&report)?});
+    if render_crops {
+        compact_report["crops"] = json!(report["crops"].as_array().context("Missing crop reports")?
+            .iter().map(|batch| json!({
+                "count": batch["count"], "contact_sheet": batch["contact_sheet"],
+                "priority_visual_review": batch["priority_visual_review"]
+            })).collect::<Vec<_>>());
+    }
+    Ok(compact_report)
 }
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn mirrored_publication_margins_require_a_peer_and_an_independent_witness() {
+        let journal = "Atmos. Chem. Phys., 26, 8145–8158, 2026";
+        let doi = "https://doi.org/10.5194/acp-26-8145-2026";
+        let header = "S. Rhode et al.: Ray-tracing-based isolation of MWs in observations";
+        let line = |text: &str, bbox: [i32;4]| json!({"text":text,"bbox":bbox});
+        let block = |id: &str, text: &str, bbox: [i32;4]| json!({"id":id,"text":text,"bbox":bbox,
+            "line_indices":[7],"visual_required":false,"garbled":false,"kind":"paragraph"});
+        let page = |m: Vec<Value>, b: Vec<Value>| json!({"margin_lines":m,"blocks":b,"bounds":[0,0,595,785]});
+        let mut pages = vec![
+            page(vec![], vec![block("title",header,[46,39,329,48])]),
+            page(vec![line(header,[265,39,548,48]),line(journal,[46,741,227,750])],
+                vec![block("doi",doi,[374,741,548,750])]),
+            page(vec![line("8147",[527,39,548,48]),line(doi,[46,741,221,750])],
+                vec![block("header",header,[46,39,329,48]),block("journal",journal,[368,741,548,750]),
+                    block("footnote","Corresponding author: example@example.test",[46,742,251,751]),
+                    block("body",journal,[368,702,548,711])]),
+            page(vec![line(journal,[46,730,227,739])],vec![block("different-baseline",doi,[374,741,548,750])]),
+            page(vec![],vec![block("no-partner",header,[46,39,329,48])]),
+            page(vec![line(journal,[46,741,227,750])],vec![
+                block("real-reference","Rhode et al., Gravity waves, 2025.",[360,741,550,750])]),
+            page(vec![line(journal,[46,741,227,750])],vec![
+                block("unwitnessed-doi","https://doi.org/10.1029/2004JD004752",[374,741,548,750])]),
+        ];
+        // The layout labels the same DOI/journal pair as references after
+        // the bibliography has started on pages 12–14.
+        pages[2]["blocks"][1]["kind"] = json!("reference");
+        pages[5]["blocks"][0]["kind"] = json!("reference");
+        pages[6]["blocks"][0]["kind"] = json!("reference");
+        assert_eq!(recover_paired_margins(&mut pages),3);
+        assert_eq!(pages[0]["blocks"][0]["id"],"title");
+        assert_eq!(pages[1]["margin_lines"][2]["line_index"],7);
+        assert_eq!(pages[1]["margin_lines"][2]["text"],doi);
+        assert_eq!(pages[2]["blocks"][0]["id"],"footnote");
+        assert_eq!(pages[2]["blocks"][1]["id"],"body");
+        assert_eq!(pages[3]["blocks"][0]["id"],"different-baseline");
+        assert_eq!(pages[4]["blocks"][0]["id"],"no-partner");
+        assert_eq!(pages[5]["blocks"][0]["id"],"real-reference");
+        assert_eq!(pages[6]["blocks"][0]["id"],"unwitnessed-doi");
+    }
+    #[test]
+    fn crop_labels_preserve_main_supplement_and_appendix_series() {
+        for (caption, expected) in [
+            ("Figure 7. Main text", "fig7"),
+            ("Figure S1. Supplement", "figS1"),
+            ("Figure A2. Appendix", "figA2"),
+            ("Fig. b1: Appendix", "figB1"),
+            ("Figure C2. Appendix", "figC2"),
+        ] {
+            assert_eq!(super::extract_fig_id(caption).as_deref(), Some(expected));
+        }
+    }
     #[test]
     fn finds_distinct_availability_and_video_declarations() {
         let layout="<!-- main-p12-b3 --> Data availability. Observations at https://doi.org/10.5281/zenodo.17251039.\n\n<!-- main-p12-b4 --> Video supplement. Video S1 at https://doi.org/10.5281/zenodo.17275660.\n\n- <!-- main-p14-b10 --> Video Supplement in the bibliography.\n";
@@ -1616,10 +1783,10 @@ mod tests{
         assert_eq!(prep_cached["tex"]["tex_structure"], prep["tex"]["tex_structure"]);
         let expect_cache = complete_engine_comparison(&layout);
         assert_eq!(prep_cached["pdf_layout"]["status"]=="cached", expect_cache);
-        let compact=prepare_paper_with_output(PreparePaperOptions{
+        let compact=prepare_paper_and_crops(PreparePaperOptions{
             pdf_path:Some(&pdf),tex_target:Some(&tex_val),work_dir:&paper_work,
             glossary_path:Some(&gl_path),render_pages:"auto",dpi:72,expected_pdf_sha256:None,arxiv_timeout_seconds:5,
-        },true).unwrap();
+        },true,true).unwrap();
         assert_eq!(compact["metrics"]["layout_cache_hit"],expect_cache);
         if expect_cache {
             assert_eq!(compact["metrics"]["rendered_pages"],0);
@@ -1628,7 +1795,13 @@ mod tests{
         }
         assert_eq!(compact["tex_structure"],prep["tex"]["tex_structure"]);
         let receipt=crate::pipeline::read_json(Path::new(compact["receipt"]["path"].as_str().unwrap())).unwrap();
-        assert_eq!(receipt["crop_regions"],prep["crop_regions"]);
+        assert_eq!(receipt["crop_regions"][0]["label"],prep["crop_regions"][0]["label"]);
+        assert_eq!(receipt["crop_regions"][0]["bbox"],prep["crop_regions"][0]["bbox"]);
+        assert_eq!(compact["crops"][0]["count"], 1);
+        assert_eq!(receipt["crops"][0]["items"][0]["asset"],
+            check_ledger::bind_file(&crate::path(&receipt["crop_regions"][0]["destination"]).unwrap()).unwrap());
+        assert!(crate::path(&compact["crop_contact_sheet_destination"]).unwrap().is_file());
+        assert!(!paper_work.join("crops").join("fig1.png").exists());
         assert!(compact.get("figure_candidates").is_none());
         assert!(compact["pdf_clean_markdown"]["path"].is_string());
     }

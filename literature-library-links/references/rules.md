@@ -1,0 +1,56 @@
+# 规则目录
+
+- [LIB-C01] 检索排除模板。
+- [LIB-C02] 检索排除附件。
+- [LIB-C03] 检索排除备份。
+- [LIB-C04] 检索排除工作稿。
+- [LIB-C05] 缓存只保存在工作目录。
+- [LIB-C06] DOI 等稳定标识只在比对时规范化。
+- [LIB-C07] 保留原始书目。
+- [LIB-C08] 相似度只用于召回候选。
+- [LIB-C09] 相同 DOI 的候选存在题名冲突时保留歧义。
+- [LIB-C10] 相同 DOI 的候选存在版本冲突时保留歧义。
+- [LIB-C11] 无 DOI 时核对候选的完整题名。
+- [LIB-C12] 无 DOI 时核对候选的作者。
+- [LIB-C13] 无 DOI 时核对候选的年份。
+- [LIB-C14] 无 DOI 时核对候选的版本。
+- [LIB-C15] 无 DOI 时，只有上述核对共同支持唯一对应才确认匹配。
+- [LIB-C16] 不得仅凭候选正文引用的 DOI 确认身份。
+- [LIB-C17] 不得仅凭译名确认身份。
+- [LIB-C18] 不得仅凭截断文件名确认身份。
+- [LIB-C19] 不得仅凭同姓同年确认身份。
+- [LIB-C20] 不得仅凭重复副本确认身份。
+- [LIB-C21] 库内出链只写入对应参考文献条目。
+- [LIB-C22] 库内出链使用库根相对完整路径。
+- [LIB-C23] 库内出链使用完整书目作为显示文字，替换原有 `Obsidian` 短标签。列表编号和块锚点留在链接外。书目链接不附加 DOI 或 Zotero 短标签。
+- [LIB-C24] 不写入 YAML 链接索引。
+- [LIB-C25] 不更新 YAML 链接索引。
+- [LIB-C26] 发现废弃键时交[属性技能](../../literature-note-properties/SKILL.md)清理。
+- [LIB-C27] 保留原书目编号。
+- [LIB-C28] 保留原篇内锚点。
+- [LIB-C29] 不追加题名中译。
+- [LIB-C30] 正确转义显示文字。
+- [LIB-C31] 必要时采用可验证的 Markdown 链接。
+- [LIB-C32] 保留已有 DOI/URL。
+- [LIB-C45] 已有 DOI/URL 使用独立链接。
+- [LIB-C46] 已有 DOI/URL 链接位于对应库内出链旁。
+- [LIB-C33] 不嵌套链接。
+- [LIB-C34] 不重复整项书目。
+- [LIB-C35] 未匹配项保留原书目。
+- [LIB-C36] 未匹配原因标为 absent、ambiguous、unavailable 或 source_error。
+- [LIB-C37] Windows 长路径先尝试实际可读的访问方式。
+- [LIB-C38] 检索不完整时记录实际检索范围。
+- [LIB-C39] 不创建空壳笔记。
+- [LIB-C40] 不下载文献。
+- [LIB-C41] 不向目标笔记写入反向索引。
+- [LIB-C42] 提交前复查链接目标存在。
+- [LIB-C43] 提交前复查链接目标身份未变。
+- [LIB-C44] 改名后的入链处理交第 4 步。
+- [ ] [LIB-A01] 每条已建出链均可达。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A02] 每条已建出链有唯一身份证据。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A03] 每条已建出链有版本证据。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A04] 每条未链接书目都有原因。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A05] 原始书目信息完整保留。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A06] 原 DOI/URL 完整保留。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A07] 本篇锚点完整保留。 <!-- check-type: offline_outcome -->
+- [ ] [LIB-A08] YAML 属性区与输入一致。 <!-- check-type: offline_outcome -->

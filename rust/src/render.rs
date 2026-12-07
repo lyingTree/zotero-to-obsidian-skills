@@ -83,7 +83,7 @@ fn slots(u:&Value)->Value{
 pub fn content_template(plan:&Value)->R<Value>{
     Ok(Value::Object(plan_units(plan)?.iter().map(|u|(u["unit_id"].as_str().unwrap().to_owned(),slots(u))).collect()))
 }
-pub fn literal(s:&str)->String{
+pub(crate) fn inline_literal(s:&str)->String{
     let mut out=String::with_capacity(s.len());let mut run=0;
     for c in s.chars(){
         if c=='%'{run+=1;continue;}
@@ -91,6 +91,10 @@ pub fn literal(s:&str)->String{
         if "\\\x60*_[]<>$~&#^|=".contains(c){out.push('\\');}out.push(c);
     }
     if run==1{out.push('%');}else if run>1{for _ in 0..run{out.push_str("\\%");}}
+    out
+}
+pub fn literal(s:&str)->String{
+    let mut out=inline_literal(s);
     let digits=out.bytes().take_while(u8::is_ascii_digit).count();
     if digits>0&&out.as_bytes().get(digits).is_some_and(|b|*b==b'.'||*b==b')')&&out[digits+1..].chars().next().is_none_or(char::is_whitespace){out.insert(digits,'\\');}
     else if out.starts_with(['-','+','!'])&&(out[1..].chars().next().is_none_or(char::is_whitespace)||

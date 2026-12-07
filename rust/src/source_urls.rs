@@ -46,6 +46,31 @@ fn token(mut text:&str)->&str{
     }
     text
 }
+
+/// Byte spans for immutable bare targets in bilingual prose. The evidence
+/// scanner above keeps its original raw text and code-point offsets.
+pub(crate) fn translation_url_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut result = Vec::new();
+    for part in text.split(['，','。','；','：','！','？','、','（','）','【','】','“','”','《','》']) {
+        for (_, _, raw) in url_tokens(part) {
+            let target = token(raw);
+            let Some((_, authority)) = target.split_once("://").or_else(|| {
+                target.get(..4).filter(|p| p.eq_ignore_ascii_case("www.")).map(|_| ("", &target[4..]))
+            }) else { continue };
+            let host = authority.split(['/', '?', '#']).next().unwrap_or("");
+            if host.is_empty() || !host.chars().any(char::is_alphanumeric) { continue; }
+            let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+            result.push((start, start + target.len()));
+        }
+    }
+    result
+}
+#[test]
+fn translation_targets_keep_balanced_parentheses_and_prose_punctuation_outside() {
+    let text = "数据（https://doi.org/10.5281/zenodo.17251039，Rhode），see (https://example.org/a(b)), too.";
+    let targets = translation_url_spans(text).into_iter().map(|(a,b)| &text[a..b]).collect::<Vec<_>>();
+    assert_eq!(targets, ["https://doi.org/10.5281/zenodo.17251039","https://example.org/a(b)"]);
+}
 pub fn scan(inventory:&Value,excluded_blocks:&Value,excluded_pages:&Value)->Result<Value>{
     let sources=inventory.get("sources").and_then(Value::as_array).ok_or_else(||anyhow!("provide an inventory containing its actual sources"))?;
     let blocks=excluded_blocks.as_array().ok_or_else(||anyhow!("excluded_blocks must be an array"))?;

@@ -4,7 +4,7 @@
 
 ## 开箱即用（无首次安装询问）
 
-- 发行版通过 `install.ps1` / `install.sh` 与 `z2o package --ocr-bundle` 一体化安装：12 个 `literature-*` 技能装到技能根，预编译 `z2o[.exe]` 与内置 PP-OCRv6 + ONNX Runtime 发布到用户状态目录 `~/.z2o/runtime/<version>/<target>/`（OCR 位于其下 `ocr/`，含 `package.json` 与 `package.sha256`），一次落盘并通过 SHA-256 完整性校验，**不存在首次运行“是否下载可选 OCR”弹窗**。技能目录不保留 `runtime/`，以便 Magpie 正常更新技能。
+- 发行版通过 `install.ps1` / `install.sh` 与 `z2o package --ocr-bundle` 一体化安装：12 个 `literature-*` 技能装到技能根，预编译 `z2o[.exe]` 与内置 PP-OCRv6 + ONNX Runtime 发布到用户状态目录 `~/.z2o/runtime/<version>/<target>/`（OCR 位于其下 `ocr/`，含 `package.json` 与 `package.sha256`），一次落盘并通过 SHA-256 完整性校验，**不存在首次运行“是否下载可选 OCR”弹窗**。技能目录不保留 `runtime/`。
 - `z2o describe` 中的 `ocr_backend` 字段报告 `"qualification": "bundled_package"` 与实时自动发现结果 `bundled_status`（`available`、`source: "exe_adjacent" | "env" | "absent"`、`manifest_path`、`manifest_sha256`）。
 - 历史遗留的 `~/.z2o/profile.json`（或旧版技能目录 `user/profile.json`，由每次启动运行的引导脚本 `ensure-runtime` 或显式 `migrate-legacy` 迁移）中若仍存有 `formula_table_enhancement: "unasked"`，运行时自动向后兼容为开箱即用模式，不触发任何阻断或询问。
 - 所有 OCR 与表格结构识别结果均仅作**候选识别草稿**，固定携带 `"source_fidelity": "not_assessed"` 与 `"acceptance_ready": false`，绝不跳过对原页的独立视觉核对。

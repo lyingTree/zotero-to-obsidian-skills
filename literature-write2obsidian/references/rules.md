@@ -1,0 +1,77 @@
+# 规则目录
+
+- [WRITE-C01] plan 解析路径别名。
+- [WRITE-C02] plan 解析路径链接的实际目标。
+- [WRITE-C03] plan 拒绝绝对集合名。
+- [WRITE-C04] plan 拒绝含 `..` 的集合路径。
+- [WRITE-C05] plan 拒绝越出确认根目录的路径。
+- [WRITE-C06] 集合层级按[项目配置](../../literature-zotero2obsidian/references/project-profile.md)处理。
+- [WRITE-C07] 多集合选择按项目配置处理。
+- [WRITE-C08] 目录消歧按项目配置处理。
+- [WRITE-C09] 附件布局按项目配置处理。
+- [WRITE-C10] plan 只确定路径。
+- [WRITE-C11] plan 不在库内创建文件。
+- [WRITE-C12] 提取翻译前完成预检。
+- [WRITE-C13] 提取翻译前完成命名。
+- [WRITE-C14] 提取翻译前完成目录初步规划。
+- [WRITE-C15] 资源产生后在 plan 中补齐实际路径。
+- [WRITE-C16] 资源产生后在 plan 中补齐资源归属。
+- [WRITE-C17] 资源产生后在 plan 中补齐资源哈希。
+- [WRITE-C18] 不把规划占位值记为已验证资源。
+- [WRITE-C19] 保留多个副本之间的差异。
+- [WRITE-C20] 不任意覆盖已有副本。
+- [WRITE-C21] 写前发现目标占用、身份冲突或人工修改时保留候选稿。
+- [WRITE-C22] 写前发现目标占用、身份冲突或人工修改时报告差异。
+- [WRITE-C23] 相同提交已有回执且实际内容一致时只回读。
+- [WRITE-C24] 新文件采用目标已存在即失败的创建方式。
+- [WRITE-C25] 已有文件在同一文件系统可行时采用临时文件原子替换。
+- [WRITE-C26] 逐项记录整组文件操作。
+- [WRITE-C28] 重命名或移动后检查受影响入链。
+- [WRITE-C30] 长全文通过文件写入。
+- [WRITE-C31] LaTeX 内容通过文件写入。
+- [WRITE-C32] 不对长全文或 LaTeX 使用 shell 插值。
+- [WRITE-C33] 不对长全文或 LaTeX 使用 `content=` 传参。
+- [WRITE-C34] 文件以 UTF-8 编码保存。
+- [WRITE-C35] 文件以 LF 换行保存。
+- [WRITE-C36] 回执哈希按 LF 规范化后计算。
+- [WRITE-C37] 重存后哈希变化时逐行确认差异。
+- [WRITE-C38] 仅有换行差异时才按重存结果更新回执哈希。
+- [WRITE-C39] 写入超时后重试前核对目标文件状态。
+- [WRITE-C40] 部分失败时仅恢复本次写入且之后未变化的文件。
+- [WRITE-C41] 恢复时保留用户新修改。
+- [WRITE-C42] 恢复时保留未知资源。
+- [WRITE-C43] 恢复时保留共享资源。
+- [WRITE-C44] 恢复记录包含备份位置。
+- [WRITE-C45] 恢复记录包含剩余文件。
+- [WRITE-C46] 恢复记录包含恢复说明。
+- [WRITE-C47] 仅在用户明确要求时单独同步 Zotero note。
+- [WRITE-C48] Zotero note 同步后回读。
+- [WRITE-C49] 单项提交按 scope 核验。
+- [WRITE-C50] 单项提交对照输入基线核验。
+- [WRITE-C51] 登记范围外的既有问题。
+- [WRITE-C52] 在候选差异中明确标出必需的依赖修复。
+- [WRITE-C53] 在报告中明确说明必需的依赖修复。
+- [WRITE-C54] 不静默重写范围外内容。
+- [WRITE-C55] 新建笔记以全部候选为验收范围。
+- [WRITE-C56] 单独记录文件哈希核对结果。
+- [WRITE-C57] 单独记录静态源码检查结果。
+- [ ] [WRITE-A01] plan 的最终路径均位于确认的根目录内。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A02] commit 记录备份位置。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A03] commit 保存写前比较证据。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A04] 写后文件与待提交内容的哈希一致。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A05] 回读的 YAML 顶层不存在 `库内参考文献` 键。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A06] 每个嵌入目标均为实际存在的资源。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A07] 每个 SI 视频均存在。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A08] 每个 SI 视频均可读取。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A09] 范围内的 PDF 图像写前逐幅通过[裁剪视觉验收](../../literature-fulltext-extract/references/figure-crop.md)。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A10] 写后资源路径与裁剪验收记录一致。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A11] 写后资源哈希与裁剪验收记录一致。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A15] 实际文件中的书目标题源码层级与候选一致。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A16] 实际文件中的书目节序号与候选一致。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A17] 实际文件中的书目锚点已通过[第 9 步文件核对](../../literature-internal-links/SKILL.md#验收标准)。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A18] 回执保存书目锚点文件核对结果。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A19] 回执记录写入结果。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A20] 回执记录写后文件核对结果。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A21] 适用时回执记录 Zotero 同步结果。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A22] 发生部分失败时，回执状态为 partial 或 failed。 <!-- check-type: offline_outcome -->
+- [ ] [WRITE-A23] 发生部分失败时，回执可定位到恢复记录。 <!-- check-type: offline_outcome -->

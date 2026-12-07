@@ -3,6 +3,39 @@
 use regex::Regex;
 use std::{collections::BTreeMap,sync::OnceLock};
 
+#[derive(Default)]
+pub(crate) struct HeadingTargets {
+    by_name: BTreeMap<String, Option<usize>>,
+    pub(crate) headings: Vec<(usize, String, String)>,
+    parents: Vec<(usize, String)>,
+}
+
+impl HeadingTargets {
+    pub(crate) fn push(&mut self, depth: usize, title: &str) {
+        static ESCAPE: OnceLock<Regex> = OnceLock::new();
+        let escape = ESCAPE.get_or_init(|| Regex::new(r"\\([^\w\s])").unwrap());
+        let title = escape.replace_all(title, "$1").into_owned();
+        self.parents.retain(|(level, _)| *level < depth);
+        if depth > 1 {
+            self.parents.push((depth, title.clone()));
+        }
+        let path = if self.parents.len() > 1 {
+            self.parents.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join("#")
+        } else {
+            title.clone()
+        };
+        let id = self.headings.len();
+        for name in std::iter::once(&title).chain((title != path).then_some(&path)) {
+            self.by_name.entry(name.clone()).and_modify(|id| *id = None).or_insert(Some(id));
+        }
+        self.headings.push((depth, title, path));
+    }
+
+    pub(crate) fn resolve(&self, title: &str) -> Option<usize> {
+        self.by_name.get(title).copied().flatten()
+    }
+}
+
 #[derive(Clone,Copy,Debug)]
 pub struct Line { pub start:usize,pub end:usize,pub body_end:usize }
 pub fn lines(text:&str)->Vec<Line>{
@@ -36,7 +69,7 @@ pub fn balanced(text:&str,pos:usize,open:char,close:char)->Option<usize>{
 fn skip_space(text:&str,mut p:usize)->usize{while let Some(c)=ch_at(text,p){if !c.is_whitespace(){break;}p+=c.len_utf8();}p}
 fn skip_escape(text:&str,p:usize)->usize{let next=p+1;next+ch_at(text,next).map(char::len_utf8).unwrap_or(0)}
 pub struct Link{pub start:usize,pub end:usize,pub label_start:usize,pub label_end:usize,pub image:bool,pub href:String}
-pub(crate) fn image_destination_span(text:&str,link:&Link)->Option<(usize,usize,bool)>{
+pub(crate) fn link_destination_span(text:&str,link:&Link)->Option<(usize,usize,bool)>{
     let close=link.label_end;
     if ch_at(text,close+1)!=Some('('){return None;}
     let mut cursor=skip_space(text,close+2);

@@ -1,0 +1,28 @@
+# 规则目录
+
+- [PROP-C01] 外文原文版用 `type`、`year`、`keywords`，期刊论文加 `journal`，文本值使用英文。译文和中文原文用 `类型`、`年份`、`关键词`，期刊论文加 `期刊名`。
+- [PROP-C02] 新建笔记禁用 `库内参考文献` 键。
+- [PROP-C03] 修复笔记时删除整个 `库内参考文献` 键及其值，空值或人工值同样删除。
+- [PROP-C04] 库内出链保存在参考文献条目中。
+- [PROP-C05] 不新增索引字段。
+- [PROP-C06] 不新增路径字段。
+- [PROP-C07] 不新增哈希字段。
+- [PROP-C08] 不新增运行状态字段。
+- [PROP-C09] 除废弃键外，保留未知自定义键。
+- [PROP-C10] 除废弃键外，保留人工值。
+- [PROP-C11] 字段冲突时记录双方来源。
+- [PROP-C12] 年份与命名所用文献版本一致。
+- [PROP-C13] 年份使用整数或空值。
+- [PROP-C14] 关键词使用列表类型。
+- [PROP-C15] 每个关键词可追溯到原文或条目字段。
+- [PROP-C16] 未知值按模板类型采用空值、null 或省略。
+- [PROP-C17] 含 `: `、` #` 或以 `:` 结尾的字符串加引号。
+- [PROP-C18] 其他值保留原写法。
+- [ ] [PROP-A01] YAML 可成功解析。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A02] YAML 没有重复键。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A03] 全文仅有一个起始属性区。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A04] 解析后的 YAML 顶层没有 `库内参考文献` 键。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A05] 属性键集合符合本次新建或修复场景。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A06] 属性值类型符合对应模板。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A07] 属性值来源符合本次新建或修复场景。 <!-- check-type: offline_outcome -->
+- [ ] [PROP-A08] 属性区外内容与输入候选一致。 <!-- check-type: offline_outcome -->

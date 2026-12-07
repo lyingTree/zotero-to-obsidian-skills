@@ -57,6 +57,13 @@ pub mod translation_writer;
 pub mod translation_tasks;
 pub mod schema;
 pub mod pdf_layout;
+pub mod paper_item;
+mod paper_figures;
+mod paper_diagrams;
+mod paper_references;
+mod paper_tex_metadata;
+mod paper_tex_sections;
+pub mod paper_translation;
 mod pdf_native_backends;
 mod pdf_reconcile;
 mod translation_math;
@@ -1665,12 +1672,13 @@ pub fn invoke(request: Value) -> Result<Value> {
             let expected=if expected.is_null(){None}else{Some(string(&expected,"expected_pdf_sha256")?)};
             let timeout=c.option("arxiv_timeout_seconds",json!(60)).as_u64().context("arxiv_timeout_seconds must be an integer")?;
             let compact=c.option("compact",json!(false)).as_bool().context("compact must be boolean")?;
+            let render_crops=c.option("render_crops",json!(false)).as_bool().context("render_crops must be boolean")?;
             c.finish()?;
-            pdf_layout::prepare_paper_with_output(pdf_layout::PreparePaperOptions{
+            pdf_layout::prepare_paper_and_crops(pdf_layout::PreparePaperOptions{
                 pdf_path:pdf.as_deref(),tex_target:tex_opt,work_dir:&work_dir,
                 glossary_path:glossary.as_deref(),render_pages:&render,dpi,
                 expected_pdf_sha256:expected.as_deref(),arxiv_timeout_seconds:timeout,
-            },compact)?
+            },compact,render_crops)?
         }
         "vault_library.index" => {
             let root=path(&c.positional("vault_root")?)?;
@@ -1819,13 +1827,15 @@ pub fn invoke(request: Value) -> Result<Value> {
             let role=string(&c.option("publication_role",json!("standalone_markdown")),"publication_role")?;
             let source=c.option("source_publication",Value::Null);
             let previous=c.option("previous_publication",Value::Null);
+            let expected_media=c.option("expected_media_sha256",Value::Null);
             c.finish()?;
             vault_publish::publish_edition(vault_publish::PublishStandaloneOptions{
                 vault:&vault,backup_root:&backup,literature_relative:&literature,assets_relative:&assets,
                 note_relative:&note,candidate:&candidate,resource_root:&resource_root,asset_source_dir:asset_src.as_deref(),
                 expected_existing_sha:expected.as_deref(),reuse_identical_assets:reuse_identical,
                 disambiguate_conflicts:disambiguate,authorized,report_output:rep_out.as_deref(),
-            },receipt.as_deref(),&role,(!source.is_null()).then_some(&source),(!previous.is_null()).then_some(&previous),runtime_reports::progress_line)?
+            },receipt.as_deref(),&role,(!source.is_null()).then_some(&source),(!previous.is_null()).then_some(&previous),
+                (!expected_media.is_null()).then_some(&expected_media),runtime_reports::progress_line)?
         }
         "native_runtime.package" => {
             let source=path(&c.positional("source_root")?)?;let dest=path(&c.positional("destination")?)?;

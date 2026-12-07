@@ -232,7 +232,7 @@ try {
             Write-JsonFile $pairInput ([ordered]@{
                 vault_root = Get-Field $input 'vault_root'
                 source_publication = Get-Field $input 'source_publication'
-                translation_publication = Get-Field $published.summary 'publication_receipt'
+                translation_publication = $published.summary.publication_receipt
             })
             $pair = (& $PSCommandPath -Stage verify-pair -Runtime $runtimePath -ProjectRoot $project -WorkDir $workRoot -InputFile $pairInput | Out-String) | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0 -or $pair.summary.status -ne 'verified') {
@@ -301,7 +301,7 @@ try {
                 throw "prepare requires pdf_path and/or tex_target"
             }
             $kwargs = [ordered]@{ compact = $true; render_pages = 'auto' }
-            foreach ($key in 'pdf_path','tex_target','glossary_path','expected_pdf_sha256','dpi','render_pages','arxiv_timeout_seconds') {
+            foreach ($key in 'pdf_path','tex_target','glossary_path','expected_pdf_sha256','dpi','render_pages','arxiv_timeout_seconds','render_crops') {
                 $value = Get-Field $input $key
                 if ($null -ne $value) { $kwargs[$key] = $value }
             }
@@ -612,6 +612,7 @@ try {
             $summary['crop_count'] = Get-Field $r 'crop_count'
             $summary['crop_batches'] = @(@(Get-Field $r 'crop_batches') | ForEach-Object { [string](Get-Field $_ 'path') })
             $summary['crop_contact_sheet_destination'] = Get-Field $r 'crop_contact_sheet_destination'
+            if ($r.Contains('crops')) { $summary['crops'] = Get-Field $r 'crops' }
             $summary['matched_glossary'] = Get-Field (Get-Field (Get-Field $r 'matched_glossary') 'file') 'path'
             $summary['supplementary_sources'] = Get-Field $r 'supplementary_sources'
             $summary['metrics'] = Get-Field $r 'metrics'

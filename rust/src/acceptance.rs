@@ -9,7 +9,7 @@ use std::{collections::{BTreeMap,BTreeSet,HashMap},fs,path::{Path,PathBuf,Compon
 fn compile_rx(pat:&str)->Regex{Regex::new(pat).expect("acceptance regex")}
 macro_rules! rx{($pat:expr)=>{{static R:OnceLock<Regex>=OnceLock::new();R.get_or_init(||compile_rx($pat))}}}
 const KINDS:&[&str]=&["header","heading","list","metadata","paragraph","translator_note","figure","formula","table","reference","bibliography","zotero_link"];
-const FIELDS:&[&str]=&["schema_version","sources","required_units","required_anchors","counts","table_dimensions","resources","plan_sha256","tex_structure","section_delivery","table_delivery"];
+const FIELDS:&[&str]=&["schema_version","sources","required_units","required_anchors","counts","table_dimensions","resources","plan_sha256","tex_structure","section_delivery","table_delivery","diagram_context"];
 fn hash(v:&Value)->String{files::digest(&serde_json::to_vec(v).expect("JSON value"))}
 fn text(v:&Value)->bool{v.as_str().is_some_and(|s|!s.trim().is_empty())}
 fn digest(v:&Value)->bool{v.as_str().is_some_and(|s|rx!(r"^[a-f0-9]{64}$").is_match(s))}
@@ -345,7 +345,11 @@ pub(crate) fn accept_cached(path:&Path,contract:&Value,resource_root:Option<&Pat
             if let Some(binding)=structure {
                 let mut source=crate::tex_source::bound_structure(binding,path.parent().unwrap_or(Path::new(".")))?;
                 source["table_delivery"]=contract["table_delivery"].clone();
-                let (checks,prompts)=crate::tex_source::check_structure(&source,raw,inv);
+                let diagrams = match contract.get("diagram_context") {
+                    Some(context) => crate::paper_item::verified_diagram_lines(context,binding,&source,&audit.root,raw,inv)?,
+                    None => Default::default(),
+                };
+                let (checks,prompts)=crate::tex_source::check_structure_with_diagrams(&source,raw,inv,&diagrams);
                 audit.checks.extend(checks);
                 audit.checks.extend(crate::tex_source::section_checks(&source,rendering,&contract["section_delivery"],raw,inv));
                 audit.prompts.extend(prompts);

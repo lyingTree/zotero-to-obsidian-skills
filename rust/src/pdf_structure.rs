@@ -7,6 +7,9 @@ use lopdf::{Document,Object,ObjectId,Dictionary,content::Content};
 use serde_json::{json,Value};
 use std::{collections::{BTreeMap,HashSet},fs,path::{Path,PathBuf},sync::Mutex};
 
+mod destinations;
+mod uri_links;
+
 const MAX_PDF:u64=512*1024*1024;
 const MAX_OPS:usize=1_000_000;
 const MAX_FORM:usize=64;

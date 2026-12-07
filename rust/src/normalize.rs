@@ -810,7 +810,11 @@ impl<'a> Pass<'a>{
         }
         if links_only{return Ok(());}
         let spans=self.spans.clone();let mut cursor=0;
-        self.link_video_mentions(&spans, &links);
+        // A bound translation inherits the published note's link count and
+        // order. A translated sentence may use additional video synonyms.
+        if !self.options.translated_footer {
+            self.link_video_mentions(&spans, &links);
+        }
         let mut seen_headings = HashSet::new();
         let mut repeated_headings = HashSet::new();
         let check_wrapper_spaces=|edits:&mut Vec<Edit>,ga:usize,gb:usize|{
@@ -864,7 +868,7 @@ impl<'a> Pass<'a>{
                     if !l.image && l.href.starts_with('#') && !l.href.starts_with("#^"){
                         let decoded=percent_encoding::percent_decode_str(&l.href[1..]).decode_utf8_lossy();
                         if let Some(new_h)=renames.get(decoded.as_ref()){
-                            if let Some((ds,de,angle))=syntax::image_destination_span(text,l){
+                            if let Some((ds,de,angle))=syntax::link_destination_span(text,l){
                                 let target = crate::render::fragment(new_h);
                                 let target = if angle { target } else {
                                     target.replace(' ', "%20").replace('(', "%28").replace(')', "%29")
@@ -1220,6 +1224,13 @@ mod tests{
         let linked = report["text"].as_str().unwrap();
         assert!(linked.contains("snapshots of [the video supplement](<#^mov-s1>)"));
         assert!(linked.contains("[视频截图](<#^mov-s1>)"));
+        let bound = normalize_with_options(note, Options { translated_footer: true, preserve_math:true,
+            ..Default::default() }).unwrap();
+        let bound_text = bound["text"].as_str().unwrap();
+        assert!(bound_text.contains("[补充视频S1](<#^mov-s1>)给出视频截图。"));
+        assert_eq!(bound_text.matches("(<#^mov-s1>)").count(), note.matches("(<#^mov-s1>)").count());
+        let math_only = normalize_with_options(note, Options { preserve_math:true, ..Default::default() }).unwrap();
+        assert!(math_only["text"].as_str().unwrap().contains("[视频截图](<#^mov-s1>)"));
         assert!(linked.contains("[Video Supplement S1](<#^mov-s1>) and [Video Supplement S2](<#^mov-s2>) show the video supplement"));
         assert!(linked.contains("[Video Supplement S2](<#^mov-s2>) show the supplementary video."));
         assert!(linked.contains("shows a close-up of [the video supplement](<#^mov-s1>)."));

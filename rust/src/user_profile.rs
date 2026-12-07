@@ -1,6 +1,4 @@
-//! User state lives under the per-user runtime root `~/.z2o`, never beside the
-//! skill tree (which Magpie keeps pristine for updates) and never in a generic
-//! home-directory config location.
+//! User state lives under the per-user runtime root `~/.z2o`.
 #[cfg(not(windows))]
 use crate::acceptance;
 use crate::{check_write, files, path_text, pipeline, zotero_local};
@@ -80,7 +78,7 @@ fn skill_root(explicit:Option<&Path>)->Result<PathBuf>{
 }
 /// One-time, idempotent migration of a legacy skill-local profile into
 /// `~/.z2o`. Called by the installer before replacing an old skill and by the
-/// runtime after Magpie hands over a new executable. Never overwrites an
+/// runtime after an executable update. Never overwrites an
 /// existing `~/.z2o/profile.json` and never writes inside the skill tree.
 pub fn migrate_legacy(skill_root:Option<&Path>)->Result<Value>{
     migrate_legacy_in(skill_root,None)
@@ -976,7 +974,7 @@ pub fn stage_workspace(project: &Path, run: &str, existing: Option<&Path>) -> Re
     stage_workspace_paths(project, run, existing, None)
 }
 
-pub fn create_paper_stage_workspace(project: &Path, run: &str, year: &str, author: &str, bucket: &str) -> Result<Value> {
+fn paper_stage_relative(run: &str, year: &str, author: &str, bucket: &str) -> Result<PathBuf> {
     let year = extract_year(year).unwrap_or_else(|| "无年份".into());
     let author = if author.trim().is_empty() { "未知作者" } else { author };
     let safe_component = |value: &str| {
@@ -987,7 +985,11 @@ pub fn create_paper_stage_workspace(project: &Path, run: &str, year: &str, autho
                 "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
     };
     ensure!(safe_component(author) && safe_component(bucket), "Invalid attachment workspace component");
-    let relative = PathBuf::from(year).join(author).join(bucket).join(run);
+    Ok(PathBuf::from(year).join(author).join(bucket).join(run))
+}
+
+pub fn create_paper_stage_workspace(project: &Path, run: &str, year: &str, author: &str, bucket: &str) -> Result<Value> {
+    let relative = paper_stage_relative(run, year, author, bucket)?;
     let paths = stage_workspace_paths(project, run, None, Some(&relative))?;
     let work = crate::path(&paths["work_dir"])?;
     let parent = work.parent().context("Stage workspace parent")?;
@@ -996,6 +998,29 @@ pub fn create_paper_stage_workspace(project: &Path, run: &str, year: &str, autho
     reject_stage_links(parent)?;
     fs::create_dir(&work).with_context(|| format!("Create paper workspace {}", work.display()))?;
     stage_workspace(project, run, Some(&work))
+}
+
+pub(crate) fn prepare_stage_workspace(project: &Path, run: &str, year: &str, author: &str, bucket: &str,
+    intent: &Value) -> Result<(Value, crate::check_write::TargetLock)> {
+    let relative = paper_stage_relative(run, year, author, bucket)?;
+    let paths = stage_workspace_paths(project, run, None, Some(&relative))?;
+    let work = crate::path(&paths["work_dir"])?;
+    let parent = work.parent().context("Stage workspace parent")?;
+    reject_stage_links(parent)?;
+    fs::create_dir_all(parent)?;
+    reject_stage_links(parent)?;
+    let lock = crate::check_write::lock_target(&work)?;
+    let identity = "prepare-intent.json";
+    if !work.try_exists()? {
+        let temp = tempfile::Builder::new().prefix(".prepare-").tempdir_in(parent)?;
+        pipeline::publish(&temp.path().join(identity), &serde_json::to_vec(intent)?)?;
+        fs::rename(temp.path(), &work).context("Install bound paper workspace")?;
+    }
+    let workspace = stage_workspace(project, run, Some(&work))?;
+    let record = work.join(identity);
+    reject_stage_links(&record)?;
+    ensure!(pipeline::read_json(&record)? == *intent, "This run ID already belongs to a different preparation");
+    Ok((workspace, lock))
 }
 
 fn stage_workspace_paths(project: &Path, run: &str, existing: Option<&Path>, name: Option<&Path>) -> Result<Value> {

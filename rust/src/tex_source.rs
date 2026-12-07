@@ -8,7 +8,7 @@ use serde_json::{json,Value};
 use std::{
     collections::{BTreeMap,BTreeSet},
     fs,
-    io::{Cursor,Read,Write},
+    io::{Cursor,Read},
     path::{Path,PathBuf},
     process::Command,
     sync::OnceLock,
@@ -22,7 +22,8 @@ pub(crate) use objects::redundant_correspondence;
 const MAX_ARCHIVE:u64=64*1024*1024;
 const MAX_MEMBER:u64=32*1024*1024;
 const MAX_FILES:usize=4096;
-const TEXT_EXT:&[&str]=&["tex","ltx","bbl","bib","sty","cls","clo"];
+const TEX_STYLE_EXT: &[&str] = &["sty", "cls", "clo", "cfg", "def", "fd", "ldf", "aux", "toc", "out"];
+const TEXT_EXT:&[&str]=&["tex","ltx","bbl","bib"];
 const MATH_ENVS:&[&str]=&["equation","equation*","align","align*","gather","gather*","multline","multline*","eqnarray","eqnarray*","displaymath","tikzcd"];
 const TABLE_ENVS:&[&str]=&["table","table*","longtable","tabular","tabular*","tabularx","tabulary","array"];
 const FIGURE_ENVS:&[&str]=&["figure","figure*","wrapfigure","subfigure","subfigure*"];
@@ -57,11 +58,26 @@ fn safe_name(name:&str)->Result<String>{
     Ok(parts.join("/"))
 }
 fn text_extension(name:&str)->bool{
-    name.rsplit_once('.').is_some_and(|(_,e)|TEXT_EXT.contains(&e.to_ascii_lowercase().as_str()))
+    name.rsplit_once('.').is_some_and(|(_,e)| {
+        let ext = e.to_ascii_lowercase();
+        TEXT_EXT.contains(&ext.as_str()) || TEX_STYLE_EXT.contains(&ext.as_str())
+    })
 }
 fn zip_files(raw:&[u8])->Result<BTreeMap<String,String>>{
     let mut archive=zip::ZipArchive::new(Cursor::new(raw)).context("Read arXiv ZIP source")?;
     ensure!(archive.len()<=MAX_FILES,"TeX archive exceeds file-count budget");
+    // ZipArchive indexes by name and may hide literal duplicate members.
+    let mut cursor = usize::try_from(archive.central_directory_start())?;
+    let mut count = 0;
+    while raw.get(cursor..).is_some_and(|tail| tail.starts_with(b"PK\x01\x02")) {
+        let header = raw[cursor..].get(..46).context("Truncated ZIP directory entry")?;
+        let extra_length: usize = [28, 30, 32].into_iter()
+            .map(|start| usize::from(u16::from_le_bytes([header[start], header[start + 1]]))).sum();
+        cursor += 46 + extra_length;
+        count += 1;
+        ensure!(cursor <= raw.len() && count <= MAX_FILES, "Invalid ZIP directory bounds");
+    }
+    ensure!(count == archive.len(), "Duplicate or inconsistent TeX ZIP directory entries");
     let mut out=BTreeMap::new();
     for i in 0..archive.len(){
         let mut f=archive.by_index(i)?;
@@ -72,6 +88,7 @@ fn zip_files(raw:&[u8])->Result<BTreeMap<String,String>>{
         f.read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64<=MAX_MEMBER,"TeX archive member exceeds size budget: {name}");
         let text=decode_tex_text(&bytes,&name)?;
+        ensure!(!out.contains_key(&name), "Duplicate TeX archive member: {name}");
         out.insert(name,text);
     }
     Ok(out)
@@ -103,6 +120,7 @@ fn tar_files(raw:&[u8])->Result<BTreeMap<String,String>>{
         let full=safe_name(&full)?;
         ensure!(out.len()<MAX_FILES,"TeX archive exceeds file-count budget");
         let text=decode_tex_text(data,&full)?;
+        ensure!(!out.contains_key(&full), "Duplicate TeX archive member: {full}");
         out.insert(full,text);
     }
     Ok(out)
@@ -150,15 +168,16 @@ fn join_relative(base:&str,include:&str)->Option<String>{
     }
     (!parts.is_empty()).then(||parts.join("/"))
 }
-fn expand_inputs(name:&str,text:&str,files:&BTreeMap<String,String>,seen:&mut BTreeSet<String>,depth:usize)->Result<String>{
+fn expand_inputs(name:&str,text:&str,files:&BTreeMap<String,String>,seen:&mut BTreeSet<String>,depth:usize,include_bbl:bool)->Result<String>{
     ensure!(depth<=12,"TeX input nesting exceeds depth budget");
     if !seen.insert(name.to_owned()){return Ok(String::new());}
     let bbl_files:Vec<&String>=files.keys().filter(|k|k.to_ascii_lowercase().ends_with(".bbl")).collect();
     let main_bbl=name.rsplit_once('.').map(|(stem,_)|format!("{stem}.bbl"));
     let mut out=String::with_capacity(text.len());
-    for line in text.lines(){
-        let uncommented=strip_comment(line);
-        if let Some(arg)=command_arg(&uncommented,"\\bibliography"){
+    let active = scan_bibliography_commands(text, include_bbl);
+    for (index, line) in text.lines().enumerate(){
+        let bibliography = active.bibliography_positions.range((index, 0)..=(index, usize::MAX)).next();
+        if let Some(arg)=include_bbl.then(|| bibliography.and_then(|(_, at)| command_arg(&line[*at..],"\\bibliography"))).flatten(){
             let mut candidates=Vec::new();
             for item in arg.split(',').map(str::trim).filter(|s|!s.is_empty()){
                 if let Some(rel)=join_relative(name,&format!("{item}.bbl")){candidates.push(rel);}
@@ -168,17 +187,16 @@ fn expand_inputs(name:&str,text:&str,files:&BTreeMap<String,String>,seen:&mut BT
             if let Some(resolved)=candidates.into_iter().find(|c|files.contains_key(c)&&!seen.contains(c)){
                 out.push_str(line);
                 out.push('\n');
-                out.push_str(&expand_inputs(&resolved,&files[&resolved],files,seen,depth+1)?);
+                out.push_str(&expand_inputs(&resolved,&files[&resolved],files,seen,depth+1,include_bbl)?);
                 out.push('\n');
                 continue;
             }
         }
         let mut cursor=0usize;
         loop{
-            let active=&uncommented[cursor.min(uncommented.len())..];
-            let next=["\\input{","\\include{"].into_iter()
-                .filter_map(|marker|active.find(marker).map(|at|(cursor+at,marker)))
-                .min_by_key(|(at,_)|*at);
+            let next=active.input_positions.range((index, cursor)..=(index, usize::MAX))
+                .find_map(|(_, at)| ["\\input{","\\include{"].into_iter()
+                    .find(|marker| line[*at..].starts_with(*marker)).map(|marker| (*at, marker)));
             let Some((at,marker))=next else{out.push_str(&line[cursor..]);break;};
             out.push_str(&line[cursor..at]);
             let rest=&line[at+marker.len()..];
@@ -188,7 +206,9 @@ fn expand_inputs(name:&str,text:&str,files:&BTreeMap<String,String>,seen:&mut BT
             let resolved=[relative.clone(),format!("{relative}.tex")].into_iter()
                 .find(|candidate|files.contains_key(candidate));
             if let Some(resolved)=resolved{
-                out.push_str(&expand_inputs(&resolved,&files[&resolved],files,seen,depth+1)?);
+                if include_bbl || !resolved.to_ascii_lowercase().ends_with(".bbl") {
+                    out.push_str(&expand_inputs(&resolved,&files[&resolved],files,seen,depth+1,include_bbl)?);
+                }
             }else{
                 out.push_str(&line[at..at+marker.len()+end+1]);
             }
@@ -208,12 +228,37 @@ fn strip_comment(line:&str)->String{
     line.to_owned()
 }
 fn env_name(line:&str,prefix:&str)->Option<String>{
-    let at=line.find(prefix)?+prefix.len();
+    let at=line.match_indices(prefix).find(|(at, _)| !crate::syntax::escaped(line, *at))?.0+prefix.len();
     let rest=&line[at..];
     let end=rest.find('}')?;
     let name=rest[..end].trim();
     (!name.is_empty()&&name.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'*'|'-')))
         .then(||name.to_owned())
+}
+
+fn mask_verb(line: &str) -> std::borrow::Cow<'_, str> {
+    let mut masked = None;
+    let mut cursor = 0;
+    for (start, _) in line.match_indices("\\verb") {
+        if start < cursor || crate::syntax::escaped(line, start) { continue; }
+        let command = start + "\\verb".len();
+        let starred = line[command..].starts_with('*');
+        let delimiter_start = command + usize::from(starred);
+        let Some(delimiter) = line[delimiter_start..].chars().next() else { continue };
+        if delimiter.is_whitespace() || (!starred && delimiter.is_ascii_alphabetic()) { continue; }
+        let content = delimiter_start + delimiter.len_utf8();
+        let end = line[content..].find(delimiter).map_or(line.len(), |at| content + at + delimiter.len_utf8());
+        let out = masked.get_or_insert_with(|| String::with_capacity(line.len()));
+        out.push_str(&line[cursor..start]);
+        out.extend(std::iter::repeat_n(' ', end - start));
+        cursor = end;
+    }
+    if let Some(mut out) = masked {
+        out.push_str(&line[cursor..]);
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    }
 }
 fn command_arg<'a>(line:&'a str,command:&str)->Option<&'a str>{
     let at=line.find(command)?+command.len();
@@ -225,6 +270,143 @@ fn command_arg<'a>(line:&'a str,command:&str)->Option<&'a str>{
     let rest=rest.strip_prefix('{')?;
     let end=rest.find('}')?;
     Some(rest[..end].trim())
+}
+
+/// Accept graphic-only floats. Every visible command must be accounted for
+/// before replacing the source block with the corresponding PDF crop.
+fn simple_math_or_array_declaration(line:&str) -> bool {
+    static SIMPLE:OnceLock<Regex> = OnceLock::new();
+    SIMPLE.get_or_init(|| Regex::new(r"^(?:\\newcommand\{\\[A-Z]\}\{\\mathbb\{[A-Z]\}\}|\\renewcommand\{\\arraystretch\}\{[0-9]+(?:\.[0-9]+)?\})$").unwrap()).is_match(line)
+}
+
+fn standard_preamble_line(line:&str) -> bool {
+    static PREAMBLE:OnceLock<Regex> = OnceLock::new();
+    PREAMBLE.get_or_init(|| Regex::new(r"^(?:\\(?:documentclass|usepackage)(?:\[[A-Za-z0-9,= .-]+\])?\{[A-Za-z0-9,-]+\}|\\theoremstyle\{[A-Za-z]+\}|\\newtheorem\{[A-Za-z]+\}(?:\[[A-Za-z]+\])?\{[A-Za-z ]+\}(?:\[[A-Za-z]+\])?)$").unwrap()).is_match(line)
+        || simple_math_or_array_declaration(line)
+}
+
+fn preamble_package(preamble:&str, allowed:&[&str]) -> bool {
+    preamble.lines().map(str::trim).filter(|line| line.starts_with(r"\usepackage"))
+        .filter_map(|line|command_arg(line,r"\usepackage"))
+        .any(|packages|packages.split(',').map(str::trim).any(|p|allowed.contains(&p)))
+}
+
+fn math_aliases(source:&str,controls:&Value) -> Value {
+    static DECL: OnceLock<Regex> = OnceLock::new();
+    let Some((preamble,body))=source.split_once(r"\begin{document}") else {return Value::Null};
+    if !controls.as_array().is_some_and(|a| a.iter().any(|v|v=="mathbb"))
+        || !preamble_package(preamble,&["amsfonts","amssymb"]) {return Value::Null;}
+    let definition=DECL.get_or_init(||Regex::new(r"^\\newcommand\{\\([A-Z])\}\{\\mathbb\{([A-Z])\}\}$").unwrap());
+    let mut aliases=BTreeMap::new();
+    for line in preamble.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if !standard_preamble_line(line) {return Value::Null;}
+        if let Some(hit)=definition.captures(line) {
+            if aliases.insert(hit[1].to_owned(),hit[2].to_owned()).is_some() {return Value::Null;}
+        }
+    }
+    static CHANGE:OnceLock<Regex>=OnceLock::new();
+    let change=CHANGE.get_or_init(||Regex::new(r"\\(?:[A-Za-z@]*(?:command|Command|Declare|provide|alloc)[A-Za-z@]*|font|new[a-zA-Z@]+|futurelet|global|gdef|edef|xdef|def|let|countdef|dimendef|skipdef|toksdef|atopwithdelims|begingroup|endgroup)\b").unwrap());
+    if body.lines().any(|s| change.is_match(s) && !(s.trim_start().starts_with(r"\renewcommand{\arraystretch}") && simple_math_or_array_declaration(s.trim()))) {
+        return Value::Null;
+    }
+    json!(aliases)
+}
+
+fn standard_figure_numbering(source: &str, figures: usize) -> bool {
+    static CONTROL: OnceLock<Regex> = OnceLock::new();
+    static FLOAT: OnceLock<Regex> = OnceLock::new();
+    let control = CONTROL.get_or_init(|| Regex::new(r"\\(?:[A-Za-z@]*(?:counter|figure|caption)[A-Za-z@]*|appendix|includeonly|numberwithin|ContinuedFloat|setkeys|[A-Za-z]*[Hh]ook[A-Za-z]*|AtBeginDocument|AtEndDocument|newfloat|DeclareFloatingEnvironment)\b").unwrap());
+    let Some((before, body)) = source.split_once(r"\begin{document}") else { return false };
+    if before.contains("figure") || before.contains("{caption}") || before.lines().map(str::trim).filter(|s| !s.is_empty())
+        .any(|s| !standard_preamble_line(s)) { return false; }
+    if body.lines().filter(|s| s.contains(r"\newcommand") || s.contains(r"\renewcommand") || s.contains(r"\providecommand"))
+        .any(|s| !simple_math_or_array_declaration(s.trim())) { return false; }
+    !control.find_iter(source).any(|m| m.as_str() != r"\caption")
+        && FLOAT.get_or_init(|| Regex::new(r"\\begin\s*\{figure\*?\}").unwrap()).find_iter(body).count() == figures
+}
+
+pub(crate) struct FigureCaption {
+    pub text: String,
+    pub panels: Vec<String>,
+    pub graphics: usize,
+    pub label: Option<String>,
+}
+
+pub(crate) fn figure_captions(raw: &str) -> Option<FigureCaption> {
+    let visible = raw.lines().map(strip_comment).collect::<Vec<_>>().join("\n");
+    let mut rest = visible.trim();
+    let mut stack = Vec::new();
+    let mut caption = None;
+    let mut panels = Vec::new();
+    let mut graphics = 0;
+    let mut outer_graphics = 0;
+    let mut panel_graphics = 0;
+    let mut panel_caption = None;
+    let mut label = None;
+    let mut closed = false;
+    while !rest.is_empty() {
+        if closed { return None; }
+        let command = rest.strip_prefix('\\')?;
+        let length = command.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let name = &command[..length];
+        rest = command[length..].trim_start();
+        match name {
+            "begin" => {
+                let (env, tail) = objects::group(rest)?;
+                match (stack.as_slice(), env) {
+                    ([], "figure" | "figure*") | (["figure" | "figure*"], "subfigure") => {}
+                    _ => return None,
+                }
+                stack.push(env);
+                rest = tail.trim_start();
+                if rest.starts_with('[') {
+                    rest = &rest[crate::syntax::balanced(rest, 0, '[', ']')?..];
+                }
+                if env == "subfigure" { rest = objects::group(rest)?.1; }
+            }
+            "end" => {
+                let (env, tail) = objects::group(rest)?;
+                if stack.pop() != Some(env) { return None; }
+                if env == "subfigure" {
+                    if panel_graphics != 1 { return None; }
+                    panels.push(panel_caption.take()?);
+                    panel_graphics = 0;
+                }
+                rest = tail;
+                closed = stack.is_empty();
+            }
+            _ if stack.is_empty() => return None,
+            "centering" | "hfill" => {}
+            "caption" | "includegraphics" => {
+                if rest.starts_with('[') {
+                    rest = &rest[crate::syntax::balanced(rest, 0, '[', ']')?..];
+                }
+                let (value, tail) = objects::group(rest)?;
+                if value.trim().is_empty() { return None; }
+                rest = tail;
+                if name == "includegraphics" {
+                    graphics += 1;
+                    if stack.len() == 2 { panel_graphics += 1; } else { outer_graphics += 1; }
+                } else {
+                    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if value.contains("<!--") || value.contains("-->") || value.contains("%%") { return None; }
+                    let slot = if stack.len() == 2 { &mut panel_caption } else { &mut caption };
+                    if slot.replace(value).is_some() { return None; }
+                }
+            }
+            "label" => {
+                let (key, tail) = objects::group(rest)?;
+                if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || " :_-.".contains(c)) { return None; }
+                if stack.len() == 1 && (caption.is_none() || label.replace(key.to_owned()).is_some()) { return None; }
+                rest = tail;
+            }
+            _ => return None,
+        }
+        rest = rest.trim_start();
+    }
+    if !closed || graphics == 0 { return None; }
+    if !(panels.is_empty() && outer_graphics == 1 || !panels.is_empty() && outer_graphics == 0 && panels.len() <= 26) { return None; }
+    Some(FigureCaption { text: caption?, panels, graphics, label })
 }
 fn plain_text(latex:&str)->String{
     let mut out=String::new();let mut i=0usize;let bytes=latex.as_bytes();
@@ -264,7 +446,7 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
     let text=text.trim_start_matches('\u{feff}').replace("\r\n","\n").replace('\r',"\n");
     let mut blocks=Vec::new();let mut equations=Vec::new();let mut tables=Vec::new();let mut figures=Vec::new();
     let mut references=Vec::new();
-    let mut citations=BTreeSet::new();let mut labels=BTreeSet::new();let mut graphics=BTreeSet::new();
+    let mut labels=BTreeSet::new();let mut graphics=BTreeSet::new();
     let mut env:Option<(String,usize,String)>=None;let mut math_at:Option<(String,usize,String)>=None;
     let mut paragraph=String::new();let mut paragraph_start=1usize;
     let mut bib_entry:Option<(String,usize,String)>=None;
@@ -297,7 +479,7 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
     }
     let body_start_line=text[..body_start].lines().count().max(1);
     for (index,raw) in text[body_start..body_end].lines().enumerate(){
-        let line_no=body_start_line+index;let line=strip_comment(raw);let trimmed=line.trim();
+        let line_no=body_start_line+index;let line=strip_comment(&mask_verb(raw));let trimmed=line.trim();
         if trimmed.starts_with("\\begin{thebibliography}"){
             if !paragraph.trim().is_empty(){push("paragraph",&paragraph,paragraph_start,line_no.saturating_sub(1),"",&mut blocks);paragraph.clear();}
             in_bib=true;paragraph_start=line_no+1;continue;
@@ -307,7 +489,8 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
             in_bib=false;paragraph_start=line_no+1;continue;
         }
         if let Some(name)=env_name(trimmed,"\\begin{"){
-            if env.is_none()&&math_at.is_none()&&!trimmed.starts_with("\\[")&&!trimmed.starts_with("$$")&&(name=="abstract"||MATH_ENVS.contains(&name.as_str())||TABLE_ENVS.contains(&name.as_str())||FIGURE_ENVS.contains(&name.as_str())){
+            let math = MATH_ENVS.contains(&name.as_str());
+            if env.is_none()&&math_at.is_none()&&!trimmed.starts_with("\\[")&&!trimmed.starts_with("$$")&&(name=="abstract"||math||TABLE_ENVS.contains(&name.as_str())||FIGURE_ENVS.contains(&name.as_str())){
                 if !paragraph.trim().is_empty(){push("paragraph",&paragraph,paragraph_start,line_no.saturating_sub(1),"",&mut blocks);paragraph.clear();}
                 flush_bib(&mut bib_entry,line_no.saturating_sub(1),&mut blocks,&mut references);
                 env=Some((name.clone(),line_no,String::new()));
@@ -322,7 +505,8 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
         }
         if let Some((name,start,body))=env.as_mut(){
             body.push_str(raw);body.push('\n');
-            if trimmed.contains(&format!("\\end{{{name}}}")){
+            let end_marker = format!("\\end{{{name}}}");
+            if trimmed.match_indices(end_marker.as_str()).any(|(at, _)| !crate::syntax::escaped(trimmed, at)){
                 let env_name=name.clone();let start=*start;let body=std::mem::take(body);env=None;
                 let k=if env_name=="abstract"{"abstract"}else if env_name=="array" && objects::diagram(&body).is_some(){"equation"}else{kind(&env_name,"")};
                 push(k,&body,start,line_no,&env_name,&mut blocks);
@@ -344,9 +528,9 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
             body.push_str(raw);body.push('\n');
             let close=marker.split('@').next().unwrap();
             let end_marker=if close=="dollar"{"$$"}else{"\\]"};
-            let closes=if line_no==*start{
-                trimmed.get(2..).is_some_and(|rest|rest.contains(end_marker))
-            }else{trimmed.contains(end_marker)};
+            let opening = if line_no == *start { 2 } else { 0 };
+            let closes = trimmed.char_indices().any(|(at, _)| at >= opening
+                && trimmed[at..].starts_with(end_marker) && !crate::syntax::escaped(trimmed, at));
             if closes{
                 let marker=marker.clone();let start=*start;let body=std::mem::take(body);math_at=None;
                 push("equation",&body,start,line_no,&marker,&mut blocks);
@@ -379,11 +563,6 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
             if !paragraph.trim().is_empty(){push("paragraph",&paragraph,paragraph_start,line_no.saturating_sub(1),"",&mut blocks);paragraph.clear();}
             push("section",raw,line_no,line_no,"",&mut blocks);paragraph_start=line_no+1;continue;
         }
-        for command in ["\\cite","\\citep","\\citet","\\parencite"]{
-            if let Some(arg)=command_arg(&line,command){
-                for key in arg.split(','){let key=key.trim();if !key.is_empty(){citations.insert(key.to_owned());}}
-            }
-        }
         if let Some(arg)=command_arg(&line,"\\label"){labels.insert(arg.to_owned());}
         if let Some(arg)=command_arg(&line,"\\includegraphics"){graphics.insert(arg.to_owned());}
         if paragraph.is_empty(){paragraph_start=line_no;}
@@ -391,6 +570,11 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
     }
     flush_bib(&mut bib_entry,text.lines().count(),&mut blocks,&mut references);
     if !paragraph.trim().is_empty(){push("paragraph",&paragraph,paragraph_start,text.lines().count(),"",&mut blocks);}
+    if let Some((marker, start, body)) = math_at {
+        push("equation", &body, start, start + body.lines().count().saturating_sub(1), &marker, &mut blocks);
+    } else if let Some((name, start, body)) = env.filter(|(name, _, _)| MATH_ENVS.contains(&name.as_str())) {
+        push("equation", &body, start, start + body.lines().count().saturating_sub(1), &name, &mut blocks);
+    }
     for rows in [&mut equations,&mut tables] {
         for (idx,record) in rows.iter_mut().enumerate() { objects::annotate(record,idx+1); }
     }
@@ -415,9 +599,18 @@ pub fn parse(name:&str,text:&str)->Result<Value>{
         uncommented.contains(r"\numberwithin{table}")||uncommented.contains(r"\counterwithin{table}");
     let correspondence=objects::correspondence(&uncommented);
     let section_calls=objects::section_calls(&blocks)?;
+    let citation_scan = bibliography_commands(&text);
+    let display_math_controls = display_math_controls(&text);
+    let figure_numbering = display_math_controls.is_array() && standard_figure_numbering(&uncommented, figures.len());
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let mut label_counts = BTreeMap::new();
+    for m in LABEL.get_or_init(|| Regex::new(r"\\label\s*\{([^{}]+)\}").unwrap()).captures_iter(&uncommented) {
+        *label_counts.entry(m[1].to_owned()).or_insert(0usize) += 1;
+    }
     Ok(json!({"schema_version":1,"structure_version":2,"format":"tex","part":name,"blocks":blocks,"section_calls":section_calls,"correspondence_notes":correspondence,
         "equations":equations,"tables":tables,"custom_table_numbers":custom_table_numbers,"figures":figures,"references":references,
-        "citations":citations,"labels":labels,"graphics":graphics,
+        "citations":citation_scan.keys,"pending_citation_commands":citation_scan.pending,"labels":labels,"graphics":graphics,
+        "math_aliases":math_aliases(&uncommented,&display_math_controls),"display_math_controls":display_math_controls,"figure_numbering":figure_numbering,"label_counts":label_counts,
         "source_fidelity":"not_assessed",
         "boundary":"TeX text is source-authored evidence for equations, tables and references. It does not prove the compiled PDF layout, figure graphics, page order or that the archive is the version of record."}))
 }
@@ -442,18 +635,303 @@ fn adapt_ids(mut parsed:Value,id:&str)->Value{
     }
     parsed
 }
+#[derive(Default)]
+struct BibliographyCommands {
+    declarations: Vec<String>,
+    keys: BTreeSet<String>,
+    pending: Vec<String>,
+    document_class: bool,
+    input_positions: BTreeSet<(usize, usize)>,
+    bibliography_positions: BTreeSet<(usize, usize)>,
+    citation_positions: BTreeSet<(usize, usize)>,
+}
+
+pub(crate) fn visible_tex_line(raw: &str, html_comment: &mut bool) -> String {
+    let line = mask_verb(raw);
+    let mut visible = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while cursor < line.len() {
+        if *html_comment {
+            let end = raw[cursor..].find("-->").map(|relative| cursor + relative + "-->".len());
+            let stop = end.unwrap_or(line.len());
+            visible.extend(std::iter::repeat_n(' ', stop - cursor));
+            cursor = stop;
+            *html_comment = end.is_none();
+            continue;
+        }
+        let next = line[cursor..].char_indices().find_map(|(offset, ch)| {
+            let at = cursor + offset;
+            ((ch == '%' && !crate::syntax::escaped(&line, at)) || (ch == '<' && line[at..].starts_with("<!--"))).then_some((at, ch))
+        });
+        let Some((at, marker)) = next else {
+            visible.push_str(&line[cursor..]);
+            break;
+        };
+        visible.push_str(&line[cursor..at]);
+        if marker == '%' {
+            visible.extend(std::iter::repeat_n(' ', line.len() - at));
+            break;
+        }
+        cursor = at;
+        *html_comment = true;
+    }
+    visible
+}
+
+fn bibliography_commands(source: &str) -> BibliographyCommands {
+    scan_bibliography_commands(source, false)
+}
+
+pub(crate) fn visible_citation_positions(source: &str) -> Result<BTreeSet<(usize, usize)>> {
+    let scan = bibliography_commands(source);
+    ensure!(scan.pending.is_empty(), "Source scaffold contains an unresolved TeX citation context");
+    Ok(scan.citation_positions)
+}
+
+fn scan_bibliography_commands(source: &str, include_bibliography_inputs: bool) -> BibliographyCommands {
+    static COMMAND: OnceLock<Regex> = OnceLock::new();
+    let command = COMMAND.get_or_init(|| Regex::new(r"\\([A-Za-z]+)\*?").unwrap());
+    let mut parsed = BibliographyCommands::default();
+    let mut html_comment = false;
+    let mut visible = String::new();
+    let mut starts = Vec::new();
+    for raw in source.lines() {
+        starts.push(visible.len());
+        visible.push_str(&visible_tex_line(raw, &mut html_comment));
+        visible.push('\n');
+    }
+    if html_comment { parsed.pending.push("unclosed_html_comment".to_owned()); }
+    let mut literal_environment = None;
+    let mut ignore_until = 0;
+    let mut conditional_depth = 0;
+    let mut deferred_macros = BTreeSet::new();
+    for captures in command.captures_iter(&visible) {
+        let entire = captures.get(0).unwrap();
+        if entire.start() < ignore_until || crate::syntax::escaped(&visible, entire.start()) { continue; }
+        let original = captures.get(1).unwrap().as_str();
+        let name = original.to_ascii_lowercase();
+        let tail = &visible[entire.end()..];
+        let argument = objects::group(tail).map(|(arg, _)| arg.trim());
+        if let Some(literal) = literal_environment {
+            if original == "end" && argument == Some(literal) { literal_environment = None; }
+            continue;
+        }
+        if conditional_depth > 0 {
+            if original.starts_with("if") { conditional_depth += 1; }
+            if original == "fi" { conditional_depth -= 1; }
+            if conditional_depth == 1 && matches!(original, "else" | "or") {
+                parsed.pending.push(original.to_owned());
+            }
+            continue;
+        }
+        if original.starts_with("if") {
+            conditional_depth = 1;
+            if original != "iffalse" { parsed.pending.push(original.to_owned()); }
+            continue;
+        }
+        if original == "begin" && argument.is_some_and(|arg|
+            matches!(arg, "comment" | "verbatim" | "verbatim*" | "Verbatim" | "lstlisting" | "minted")
+                || (arg == "thebibliography" && !include_bibliography_inputs))
+        {
+            literal_environment = argument;
+            continue;
+        }
+        if original == "end" && argument == Some("document") {
+            break;
+        }
+        if original == "documentclass" { parsed.document_class = true; }
+        if matches!(original, "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand") {
+            let Some((target, mut rest)) = objects::group(tail) else {
+                parsed.pending.push(original.to_owned());
+                continue;
+            };
+            rest = rest.trim_start();
+            while rest.starts_with('[') {
+                let Some(end) = crate::syntax::balanced(rest, 0, '[', ']') else { break };
+                rest = rest[end..].trim_start();
+            }
+            if let Some((body, after)) = objects::group(rest) {
+                ignore_until = visible.len() - after.len();
+                if command.captures_iter(body).any(|nested| {
+                    let nested = nested.get(1).unwrap().as_str();
+                    nested.to_ascii_lowercase().contains("cite") || deferred_macros.contains(nested)
+                        || matches!(nested, "bibliography" | "addbibresource" | "input" | "include" | "subfile" | "import")
+                }) {
+                    deferred_macros.insert(target.trim().trim_start_matches('\\').to_owned());
+                }
+            }
+            else { parsed.pending.push(original.to_owned()); }
+            if ["cite", "bibliography", "bibresource", "\\input", "\\include"].iter().any(|token| target.contains(*token)) {
+                parsed.pending.push(original.to_owned());
+            }
+            continue;
+        }
+        if matches!(original, "def" | "gdef" | "edef" | "xdef" | "input" | "include" | "subfile" | "import") {
+            if matches!(original, "input" | "include") {
+                let line = starts.partition_point(|start| *start <= entire.start()) - 1;
+                parsed.input_positions.insert((line, entire.start() - starts[line]));
+            }
+            parsed.pending.push(original.to_owned());
+            continue;
+        }
+        if deferred_macros.contains(original) {
+            parsed.pending.push(original.to_owned());
+            continue;
+        }
+        let bibliography = original == "bibliography";
+        if bibliography {
+            let line = starts.partition_point(|start| *start <= entire.start()) - 1;
+            parsed.bibliography_positions.insert((line, entire.start() - starts[line]));
+        }
+        if name == "bibliography" && !bibliography {
+            parsed.pending.push(original.to_owned());
+            continue;
+        }
+        let citation = matches!(original, "cite" | "citep" | "citet" | "citealt" | "citealp" | "Citep" | "Citet" |
+            "parencite" | "textcite" | "autocite" | "Parencite" | "Textcite" | "Autocite" |
+            "nocite" | "citeauthor" | "citeyear" | "citeyearpar" | "Citeauthor");
+        if !bibliography && !citation {
+            if name == "addbibresource" || (name.contains("cite") && name != "citestyle") {
+                parsed.pending.push(original.to_owned());
+            }
+            continue;
+        }
+        let mut argument = tail.trim_start();
+        while argument.starts_with('[') {
+            let Some(end) = crate::syntax::balanced(argument, 0, '[', ']') else { break };
+            argument = argument[end..].trim_start();
+        }
+        let Some((argument, _)) = objects::group(argument) else {
+            parsed.pending.push(original.to_owned());
+            continue;
+        };
+        if citation {
+            let line = starts.partition_point(|start| *start <= entire.start()) - 1;
+            parsed.citation_positions.insert((line, entire.start() - starts[line]));
+        }
+        for value in argument.split(',').map(str::trim) {
+            if bibliography {
+                parsed.declarations.push(value.to_owned());
+            } else if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_:-./+".contains(&byte)) {
+                parsed.keys.insert(value.to_owned());
+            } else {
+                parsed.pending.push(original.to_owned());
+            }
+        }
+    }
+    if conditional_depth != 0 { parsed.pending.push("unclosed_conditional".to_owned()); }
+    if literal_environment.is_some() { parsed.pending.push("unclosed_literal_environment".to_owned()); }
+    parsed
+}
+
+fn cited_bibtex(main: &str, files: &BTreeMap<String, String>) -> Value {
+    static ENTRY: OnceLock<Regex> = OnceLock::new();
+    let entry = ENTRY.get_or_init(|| Regex::new(r"@([A-Za-z]+)").unwrap());
+    let mut selected = BTreeSet::new();
+    let commands = bibliography_commands(&files[main]);
+    let mut pending_declarations = Vec::new();
+    let candidates: Vec<_> = files.iter().filter(|(name, contents)|
+        name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tex") || ext.eq_ignore_ascii_case("ltx"))
+            && bibliography_commands(contents).document_class).map(|(name, _)| name.as_str()).collect();
+    if candidates.as_slice() != &[main] {
+        pending_declarations.push(json!({"reason":"unconfirmed_main_member","candidates":candidates}));
+    }
+    for name in &commands.declarations {
+        if name.is_empty() || name.starts_with('/')
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_- .".contains(&byte))
+        {
+            pending_declarations.push(json!({"name":name,"reason":"unsupported_bibliography_path"}));
+            continue;
+        }
+        let file = if name.to_ascii_lowercase().ends_with(".bib") { name.to_owned() } else { format!("{name}.bib") };
+        if join_relative(main, &file).is_none() {
+            pending_declarations.push(json!({"name":name,"reason":"unsupported_bibliography_path"}));
+            continue;
+        }
+        if let Some(path) = join_relative(main, &file).filter(|path| files.contains_key(path)) {
+            selected.insert(path);
+        } else {
+            pending_declarations.push(json!({"name":name,"reason":"missing_bibliography_member"}));
+        }
+    }
+    let keys = &commands.keys;
+    let mut found = BTreeMap::<&str, Vec<Value>>::new();
+    let mut unsupported_members = Vec::new();
+    for path in &selected {
+        let file = &files[path];
+        let mut end = 0;
+        for captures in entry.captures_iter(file) {
+            let start = captures.get(0).unwrap().start();
+            if start < end { continue; }
+            let line_start = file[..start].rfind('\n').map_or(0, |at| at + 1);
+            if file[line_start..start].trim_start().starts_with('%') { continue; }
+            let after_type = captures.get(0).unwrap().end();
+            let delimiter = file[after_type..].trim_start();
+            let opening = file.len() - delimiter.len();
+            // Brace records have a direct, unambiguous source range. Other
+            // storage forms stay unresolved instead of guessing at a boundary.
+            let Some(close) = delimiter.starts_with('{').then(||
+                crate::syntax::balanced(file, opening, '{', '}')).flatten() else {
+                unsupported_members.push(path);
+                break;
+            };
+            end = close;
+            let kind = captures.get(1).unwrap().as_str();
+            if ["comment", "string", "preamble"].iter().any(|name| kind.eq_ignore_ascii_case(name)) { continue; }
+            let Some((key, _)) = file[opening + 1..end - 1].split_once(',') else {
+                unsupported_members.push(path);
+                break;
+            };
+            let key = key.trim();
+            if keys.contains(key) {
+                found.entry(key).or_default().push(json!({"member":path,"decoded_byte_start":start,"decoded_byte_end":end,"raw":&file[start..end]}));
+            }
+        }
+    }
+    let mut entries = serde_json::Map::new();
+    let mut pending = Vec::new();
+    for key in keys {
+        match found.remove(key.as_str()) {
+            Some(mut matches) if matches.len() == 1 && unsupported_members.is_empty() && pending_declarations.is_empty() && commands.pending.is_empty() => {
+                entries.insert(key.clone(), matches.pop().unwrap());
+            }
+            Some(matches) if matches.len() > 1 => pending.push(json!({"key":key,"reason":"ambiguous_entry"})),
+            _ if !unsupported_members.is_empty() => pending.push(json!({"key":key,"reason":"unsupported_bibtex_member"})),
+            _ if !pending_declarations.is_empty() || !commands.pending.is_empty() => pending.push(json!({"key":key,"reason":"bibliography_not_fully_resolved"})),
+            _ => pending.push(json!({"key":key,"reason":"entry_not_resolved"})),
+        }
+    }
+    json!({"members":selected,"unsupported_members":unsupported_members,"pending_declarations":pending_declarations,
+        "pending_commands":commands.pending,"entries":entries,"pending":pending})
+}
+
 pub fn inspect(source:&Path,id:&str,expected:Option<&str>)->Result<Value>{
     ensure!(id.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)&&
         id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"Invalid source ID");
     let (p,raw,binding)=read_bound(source,expected)?;
-    let mut files=source_files(p.file_name().and_then(|s|s.to_str()).context("TeX filename")?,&raw)?;
+    let files=source_files(p.file_name().and_then(|s|s.to_str()).context("TeX filename")?,&raw)?;
     ensure!(!files.is_empty(),"TeX source contains no readable text files");
     let main=main_file(&files)?;
     let mut seen=BTreeSet::new();
-    let expanded=expand_inputs(&main,&files[&main],&files,&mut seen,0)?;
-    files.insert(main.clone(),expanded.clone());
+    let expanded=expand_inputs(&main,&files[&main],&files,&mut seen,0,true)?;
     let mut parsed=parse(&main,&expanded)?;
     parsed=adapt_ids(parsed,id);
+    if files.keys().any(|name| name.to_ascii_lowercase().ends_with(".code.tex")
+        || name.rsplit_once('.').is_some_and(|(_, ext)| TEX_STYLE_EXT.iter().any(|known| ext.eq_ignore_ascii_case(known))))
+    {
+        parsed["display_math_controls"] = Value::Null;
+        parsed["math_aliases"] = Value::Null;
+        parsed["figure_numbering"] = json!(false);
+    }
+    if seen.iter().any(|name| name.to_ascii_lowercase().ends_with(".bbl")) {
+        let without_bbl = expand_inputs(&main, &files[&main], &files, &mut BTreeSet::new(), 0, false)?;
+        let scan = bibliography_commands(&without_bbl);
+        parsed["citations"] = json!(scan.keys);
+        parsed["pending_citation_commands"] = json!(scan.pending);
+    }
+    if parsed["references"].as_array().is_some_and(Vec::is_empty) {
+        parsed["bibtex_evidence"] = cited_bibtex(&main, &files);
+    }
     parsed["source_file"]=binding;
     parsed["archive_files"]=json!(files.keys().collect::<Vec<_>>());
     parsed["main_file"]=json!(main);
@@ -499,11 +977,72 @@ fn unfolds_item_text_without_merging_the_next_item() {
     );
 }
 
-fn render_prose_styles(mut text: &str, depth: usize) -> String {
+#[derive(Default)]
+struct SourceMath<'a> {
+    controls:BTreeSet<&'a str>,
+    aliases:BTreeMap<&'a str,&'a str>,
+}
+
+impl<'a> SourceMath<'a> {
+    fn new(structure:&'a Value)->Self {
+        let controls:BTreeSet<_>=structure["display_math_controls"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|s| DISPLAY_COMMANDS.contains(s) || DISPLAY_MATRICES.contains(s) || matches!(*s,SINGLE_ALIGNMENT|ARROW_ARRAY)).collect();
+        let mut aliases=BTreeMap::new();
+        if controls.contains("mathbb") {
+            for (k,v) in structure["math_aliases"].as_object().into_iter().flatten() {
+                let Some(v)=v.as_str() else {return Self{controls,aliases:BTreeMap::new()};};
+                if k.len()!=1 || !k.as_bytes()[0].is_ascii_uppercase() || v.len()!=1 || !v.as_bytes()[0].is_ascii_uppercase() {
+                    return Self{controls,aliases:BTreeMap::new()};
+                }
+                aliases.insert(k.as_str(),v);
+            }
+        }
+        Self{controls,aliases}
+    }
+
+    fn expand(&self,raw:&str)->Option<String> {
+        if self.aliases.is_empty() {return None;}
+        static TOKEN:OnceLock<Regex>=OnceLock::new();
+        let token=TOKEN.get_or_init(||Regex::new(r"\\[A-Za-z]+").unwrap());
+        let mut out=String::new();
+        let mut end=0;
+        for hit in token.find_iter(raw) {
+            if crate::syntax::escaped(raw,hit.start()) {continue;}
+            if let Some(glyph)=self.aliases.get(&hit.as_str()[1..]) {
+                out.push_str(&raw[end..hit.start()]);
+                out.push_str(&format!(r"\mathbb{{{glyph}}}"));
+                end=hit.end();
+            }
+        }
+        if end==0 {return None;}
+        out.push_str(&raw[end..]);
+        Some(out)
+    }
+
+    fn inline(&self,body:&str)->Option<String> {
+        let expanded=self.expand(body)?;
+        display_body(&format!(r"\[{expanded}\]"),&self.controls)?;
+        Some(expanded)
+    }
+
+    fn display<'b>(&self,raw:&'b str)->Option<std::borrow::Cow<'b,str>> {
+        if let Some(expanded)=self.expand(raw) {
+            return display_body(&expanded,&self.controls).map(|s|s.into_owned().into());
+        }
+        display_body(raw,&self.controls)
+    }
+}
+
+fn render_prose_styles(mut text: &str, depth: usize, math:&SourceMath) -> String {
     if depth == 32 {
         return text.to_owned();
     }
     let mut output = String::with_capacity(text.len());
+    let inactive = SourceMath::default();
+    let math = if [r"\verb", r"\lstinline", r"\url", r"\href", "<!--", "\x60", "%"].iter().any(|marker| text.contains(*marker)) {
+        &inactive
+    } else {math};
+    let mut group_depth=0isize;
     while !text.is_empty() {
         if let Some((open, close)) = [
             ("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]"),
@@ -514,8 +1053,10 @@ fn render_prose_styles(mut text: &str, depth: usize) -> String {
                 output.push_str(text);
                 break;
             };
+            let expanded=(group_depth==0).then(||math.inline(&rest[..end])).flatten();
             let end = open.len() + end + close.len();
-            output.push_str(&text[..end]);
+            if let Some(body)=expanded {output.push_str(open);output.push_str(&body);output.push_str(close);}
+            else {output.push_str(&text[..end]);}
             text = &text[end..];
             continue;
         }
@@ -526,13 +1067,15 @@ fn render_prose_styles(mut text: &str, depth: usize) -> String {
             });
         if let Some((body, rest, marker)) = style {
             output.push_str(marker);
-            output.push_str(&render_prose_styles(body, depth + 1));
+            output.push_str(&render_prose_styles(body, depth + 1, math));
             output.push_str(marker);
             text = rest;
         } else {
             let mut chars = text.chars();
             let first = chars.next().unwrap();
             output.push(first);
+            if first=='{' {group_depth+=1;}
+            if first=='}' {group_depth-=1;}
             if first == '\\' {
                 // Keep escaped delimiters and the backslash of a control symbol together.
                 if let Some(ch) = chars.next() {
@@ -578,6 +1121,12 @@ step & 8 \\
 }
 
 fn render_clean_markdown(parsed:&Value)->String{
+    render_source_markdown(parsed, &Value::Null, &BTreeMap::new(), &SourceMath::default())
+}
+
+fn render_source_markdown(parsed:&Value, tables:&Value, equations:&BTreeMap<&str, std::borrow::Cow<'_, str>>,math:&SourceMath)->String{
+    let tables: BTreeMap<_,_> = tables["fragments"].as_array().into_iter().flatten()
+        .filter_map(|fragment| Some((fragment["line_start"].as_u64()?, fragment["markdown"].as_str()?))).collect();
     let mut out=String::from("<!-- Derived from TeX source for reading/translation aid. Verify visible page order, headers & figures against PDF renders. -->\n\n");
     let mut refs_header=false;
     let mut blocks = parsed["blocks"].as_array().into_iter().flatten().peekable();
@@ -597,7 +1146,7 @@ fn render_clean_markdown(parsed:&Value)->String{
             "abstract"=>{
                 let prose = text.strip_prefix("\\begin{abstract}")
                     .and_then(|raw| raw.strip_suffix("\\end{abstract}")).unwrap_or(text);
-                out.push_str(&format!("## Abstract <!-- {id} -->\n\n{}\n\n", render_prose_styles(&unfold_prose(prose.trim()), 0)));
+                out.push_str(&format!("## Abstract <!-- {id} -->\n\n{}\n\n", render_prose_styles(&unfold_prose(prose.trim()), 0,math)));
             }
             "section"=>{
                 let prefix=if text.starts_with("\\subsubsection"){"####"}
@@ -615,6 +1164,16 @@ fn render_clean_markdown(parsed:&Value)->String{
                 out.push_str(&format!("{prefix} {heading} <!-- {id} -->\n\n"));
             }
             "equation"|"table"|"figure"=>{
+                if let Some(body) = (kind == "equation").then(|| equations.get(id)).flatten() {
+                    out.push_str(&format!("<!-- {id} ({kind}) -->\n$$\n{body}\n$$\n\n"));
+                    continue;
+                }
+                if let Some(markdown) = (kind == "table").then(|| {
+                    tables.get(&b["locator"]["line_start"].as_u64()?).copied()
+                }).flatten() {
+                    out.push_str(&format!("<!-- {id} ({kind}) -->\n{markdown}\n"));
+                    continue;
+                }
                 out.push_str(&format!("<!-- {id} ({kind}) -->\n{text}\n\n"));
             }
             "reference"=>{
@@ -635,7 +1194,7 @@ fn render_clean_markdown(parsed:&Value)->String{
                     out.push_str(&format!("<!-- {id} -->\n\n"));
                     continue;
                 }
-                let joined = render_prose_styles(&unfold_prose(text), 0);
+                let joined = render_prose_styles(&unfold_prose(text), 0,math);
                 out.push_str(&format!("<!-- {id} --> {joined}\n\n"));
             }
         }
@@ -842,7 +1401,280 @@ pub fn draft_from_tex(binding: &Value, properties: &Value, item_type: &str, outp
     }))
 }
 
-pub(crate) use objects::check_structure;
+pub(crate) fn source_table_fragments(structure: &Value) -> Value {
+    let mut fragments = Vec::new();
+    let mut pending = Vec::new();
+    let mut delivery = serde_json::Map::new();
+    let mut numbered = 0;
+    let math=SourceMath::new(structure);
+    for table in structure["tables"].as_array().into_iter().flatten() {
+        let result = if matches!(table["numbering"].as_str(), Some("automatic" | "explicit")) {
+            numbered += 1;
+            if let Some(number) = table["original_number"].as_str() {
+                objects::render_source_table(table, Some(number),&math)
+            } else if structure["custom_table_numbers"] == true {
+                Err(anyhow::anyhow!("Verify custom table numbering against the source"))
+            } else {
+                objects::render_source_table(table, Some(&numbered.to_string()),&math)
+            }
+        } else {
+            objects::render_source_table(table, None,&math)
+        };
+        match result {
+            Ok(fragment) => {
+                let anchor = fragment["anchor"].as_str().expect("renderer supplies the table anchor");
+                delivery.insert(anchor.to_owned(), json!({"source_tables":[fragment["source_table"]]}));
+                fragments.push(fragment);
+            }
+            Err(error) => pending.push(json!({"kind":"table","source_table":table["navigation_index"],
+                "line_start":table["line_start"],"line_end":table["line_end"],"reason":error.to_string()})),
+        }
+    }
+    json!({"fragments":fragments,"table_delivery":delivery,"pending":pending})
+}
+
+const DISPLAY_COMMANDS: &[&str] = &[
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "eta", "theta", "kappa", "lambda", "xi", "pi", "rho",
+    "sigma", "tau", "phi", "varphi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda", "Pi", "Sigma", "Phi", "Psi", "Omega",
+    "partial", "nabla", "infty", "frac", "dfrac", "tfrac", "sqrt", "sum", "prod", "int", "lim", "min", "max", "dim", "ker",
+    "text", "textit", "textbf", "operatorname", "rm", "mathrm", "mathbf", "mathbb", "mathcal", "mathsf", "mathtt", "vec", "overline", "underline", "hat", "widehat", "bar",
+    "le", "leq", "ge", "geq", "ne", "neq", "in", "notin", "subset", "subseteq", "supseteq", "cup", "cap", "bigcap", "bigcup", "sqcup",
+    "times", "cdot", "circ", "oplus", "pm", "mp", "cong", "simeq", "sim", "approx", "equiv", "perp", "mid", "sharp",
+    "to", "rightarrow", "leftarrow", "leftrightarrow", "longleftrightarrow", "longrightarrow", "xrightarrow", "mapsto", "downarrow",
+    "langle", "rangle", "lvert", "rvert", "left", "right", "big", "bigl", "bigr", "Big", "Bigl", "Bigr", "bigg", "biggl", "biggr",
+    "cdots", "ldots", "dots", "vdots", "ddots", "quad", "qquad", "colon", "sin", "cos", "tan", "log", "ln", "exp",
+];
+const DISPLAY_MATRICES: &[&str] = &["matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix"];
+const ARROW_ARRAY:&str="arrow_array";
+const SINGLE_ALIGNMENT: &str = "single_pair_alignment";
+
+fn display_math_controls(source: &str) -> Value {
+    static COMMAND: OnceLock<Regex> = OnceLock::new();
+    static DEFINITION: OnceLock<Regex> = OnceLock::new();
+    let command = COMMAND.get_or_init(|| Regex::new(r"\\([A-Za-z]+)|\^\^").unwrap());
+    let definition = DEFINITION.get_or_init(|| Regex::new(r"^\*?\s*\{\s*\\([A-Za-z]+)\s*\}").unwrap());
+    let mut visible = String::new();
+    for raw in source.lines() {
+        visible.push_str(&strip_comment(&mask_verb(raw)));
+        visible.push('\n');
+    }
+    let mut literal = None;
+    let mut conditional_depth = 0;
+    let mut brace_depth = 0isize;
+    let mut cursor = 0;
+    let mut in_document = false;
+    let mut overridden = BTreeSet::new();
+    for hit in command.captures_iter(&visible) {
+        let entire = hit.get(0).unwrap();
+        let start = entire.start();
+        if literal.is_none() && conditional_depth == 0 {
+            for (offset, symbol) in visible[cursor..start].char_indices() {
+                if matches!(symbol, '{' | '}') && !crate::syntax::escaped(&visible, cursor + offset) {
+                    brace_depth += if symbol == '{' { 1 } else { -1 };
+                }
+            }
+        }
+        cursor = entire.end();
+        let Some(name) = hit.get(1).map(|name| name.as_str()) else {
+            if literal.is_none() { return Value::Null; }
+            continue;
+        };
+        if crate::syntax::escaped(&visible, start) { continue; }
+        let rest = &visible[cursor..];
+        let argument = objects::group(rest).map(|(arg, _)| arg.trim());
+        if let Some(environment) = literal {
+            if name == "end" && argument == Some(environment) { literal = None; }
+            continue;
+        }
+        if name == "begin" && argument.is_some_and(|arg| matches!(arg,
+            "comment" | "verbatim" | "verbatim*" | "Verbatim" | "lstlisting" | "minted"))
+        {
+            if brace_depth != 0 { return Value::Null; }
+            literal = argument;
+            continue;
+        }
+        if conditional_depth > 0 {
+            if name.starts_with("if") { conditional_depth += 1; }
+            if name == "fi" { conditional_depth -= 1; }
+            if conditional_depth == 1 && matches!(name, "else" | "or") { return Value::Null; }
+            continue;
+        }
+        if name == "iffalse" { conditional_depth = 1; continue; }
+        if name.starts_with("if") || name.ends_with("CommandCopy") || name.starts_with("DeclareMath") { return Value::Null; }
+        if brace_depth == 0 && argument == Some("document") {
+            if name == "begin" { in_document = true; }
+            if name == "end" && in_document { break; }
+        }
+        match name {
+            "newcommand" | "renewcommand" | "providecommand" => {
+                let Some(target) = definition.captures(rest).and_then(|hit| hit.get(1)) else { return Value::Null; };
+                if matches!(target.as_str(), "begin" | "end" | "displaymath" | "enddisplaymath" | "equation" | "endequation" | "math" | "endmath") {
+                    return Value::Null;
+                }
+                overridden.insert(target.as_str());
+            }
+            "def" | "gdef" | "edef" | "xdef" | "let" | "futurelet" | "catcode" | "csname" | "input" | "include" |
+            "RequirePackage" | "DeclareRobustCommand" | "DeclareTextFontCommand" | "DeclareOldFontCommand" | "DeclareFontShape" |
+            "DeclareMathOperator" | "DeclareMathSymbol" | "DeclareMathDelimiter" |
+            "DeclareMathAlphabet" | "DeclareSymbolFont" | "SetMathAlphabet" | "newenvironment" | "renewenvironment" |
+            "mathcode" | "Umathcode" | "delcode" | "lccode" | "uccode" | "endlinechar" | "escapechar" | "expandafter" |
+            "scantokens" | "ExplSyntaxOn" | "makeatletter" | "directlua" | "InputIfFileExists" |
+            "NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand" | "DeclareDocumentCommand" |
+            "NewDocumentEnvironment" | "RenewDocumentEnvironment" | "ProvideDocumentEnvironment" | "DeclareDocumentEnvironment" |
+            "chardef" | "mathchardef" | "Umathchardef" | "everymath" | "everydisplay" | "afterassignment" | "aftergroup" |
+            "AddToHook" | "AddToHookNext" => return Value::Null,
+            "documentclass" => {
+                if !matches!(command_arg(&visible[start..], "\\documentclass"), Some("article" | "book" | "report")) { return Value::Null; }
+            }
+            "usepackage" => {
+                let Some(packages) = command_arg(&visible[start..], "\\usepackage") else { return Value::Null; };
+                if packages.split(',').map(str::trim).any(|name| !matches!(name,
+                    "amsmath" | "amssymb" | "amsfonts" | "amsthm" | "blindtext" | "geometry" | "graphicx" | "tikz" | "tikz-cd" |
+                    "float" | "booktabs" | "wrapfig" | "authblk" | "hyperref" | "orcidlink" | "multirow" | "listings" |
+                    "subcaption" | "babel" | "titlesec" | "xy")) { return Value::Null; }
+            }
+            _ => {}
+        }
+    }
+    if literal.is_some() || conditional_depth != 0 { return Value::Null; }
+    let matrix_redefined = overridden.iter().any(|name| {
+        let environment = name.strip_prefix("end").unwrap_or(name);
+        environment == "array" || DISPLAY_MATRICES.contains(&environment)
+            || matches!(*name, "left" | "right" | "lvert" | "rvert" | "lVert" | "rVert" | "lbrace" | "rbrace")
+    });
+    let matrices = DISPLAY_MATRICES.iter().filter(|_| !matrix_redefined);
+    let align = !matrix_redefined && !["align", "endalign", "aligned", "endaligned", "tag", "notag", "nonumber"]
+        .iter().any(|name| overridden.contains(name));
+    let italic_changed = ["itshape", "itdefault", "fontshape", "selectfont"].iter().any(|name| overridden.contains(name));
+    let bold_changed = ["bfseries", "bfdefault", "fontseries", "selectfont"].iter().any(|name| overridden.contains(name));
+    let arrow_array=!matrix_redefined && visible.split_once(r"\begin{document}").is_some_and(|(preamble,_)|
+        preamble_package(preamble,&["amsmath"]) && preamble.lines().map(str::trim).filter(|s|!s.is_empty()).all(standard_preamble_line));
+    json!(DISPLAY_COMMANDS.iter().chain(matrices).copied().filter(|name| !overridden.contains(name) && !(*name == "textit" && italic_changed) && !(*name == "textbf" && bold_changed))
+        .chain(align.then_some(SINGLE_ALIGNMENT)).chain(arrow_array.then_some(ARROW_ARRAY)).collect::<Vec<_>>())
+}
+
+fn display_body<'a>(raw: &'a str, controls: &BTreeSet<&str>) -> Option<std::borrow::Cow<'a, str>> {
+    let raw = raw.trim();
+    let alignment = raw.starts_with("\\begin{align*}");
+    if alignment && !controls.contains(SINGLE_ALIGNMENT) { return None; }
+    let body = [("\\[", "\\]"), ("$$", "$$"),
+        ("\\begin{displaymath}", "\\end{displaymath}"), ("\\begin{equation*}", "\\end{equation*}"),
+        ("\\begin{align*}", "\\end{align*}")]
+        .into_iter().find_map(|(opening, closing)| {
+            let body = raw.strip_prefix(opening)?.strip_suffix(closing)?;
+            (!crate::syntax::escaped(raw, raw.len() - closing.len())).then_some(body)
+        })?;
+    if !alignment && body.trim_start().starts_with(r"\begin{array}") && controls.contains(ARROW_ARRAY) {
+        let array=body.trim();
+        if objects::diagram(array)!=Some(array) {return None;}
+        let (columns, tail)=objects::group(array.strip_prefix(r"\begin{array}")?)?;
+        if !(2..=32).contains(&columns.len()) || !columns.bytes().all(|c|matches!(c,b'l'|b'c'|b'r')) {return None;}
+        let cells=tail.strip_suffix(r"\end{array}")?.trim();
+        let cells=cells.strip_suffix(r"\\").unwrap_or(cells);
+        if cells.contains(r"\begin") || cells.contains(r"\end") || cells.contains(r"\&") {return None;}
+        let rows:Vec<_>=cells.split(r"\\").collect();
+        if !(2..=64).contains(&rows.len()) || !cells.contains(r"\downarrow")
+            || !(cells.contains(r"\xrightarrow") || cells.contains(r"\rightarrow")) {return None;}
+        for row in rows {
+            let values:Vec<_>=row.split('&').collect();
+            if !(2..=columns.len()).contains(&values.len()) || values.iter().all(|s|s.trim().is_empty()) {return None;}
+            for cell in values.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+                if cell.contains(['#','~','@']) || cell.starts_with(['[','*']) {return None;}
+                display_body(&format!("\\[{cell}\\]"),controls)?;
+            }
+        }
+        return Some(body.lines().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n").into());
+    }
+    let body = if alignment { body } else { body.trim() };
+    if body.trim().is_empty() || (alignment && body.trim_start().starts_with('['))
+        || body.contains("<!--") || body.contains("-->") || body.contains("^^") {
+        return None;
+    }
+    static CONTROL: OnceLock<Regex> = OnceLock::new();
+    let control = CONTROL.get_or_init(|| Regex::new(r"^\\([A-Za-z]+|[,;:! {}|\\])").unwrap());
+    let mut depth = 0usize;
+    let mut matrices = Vec::new();
+    let mut alignment_column = false;
+    let mut rest = body;
+    while let Some(symbol) = rest.chars().next() {
+        if symbol == '\\' {
+            let token = control.captures(rest)?;
+            if controls.is_empty() { return None; }
+            rest = &rest[token.get(0)?.end()..];
+            let in_matrix = matrices.last().is_some_and(|&(_, at)| at == depth);
+            match &token[1] {
+                "begin" | "end" => {
+                    let (env, tail) = objects::group(rest)?;
+                    if !DISPLAY_MATRICES.contains(&env) || !controls.contains(env) { return None; }
+                    if &token[1] == "begin" {
+                        matrices.push((env, depth));
+                    } else if matrices.pop() != Some((env, depth)) {
+                        return None;
+                    }
+                    rest = tail;
+                }
+                "\\" if in_matrix && !rest.trim_start().starts_with(['[', '*']) => {}
+                "\\" if alignment && matrices.is_empty() && depth == 0 && alignment_column
+                    && !rest.trim_start().starts_with(['[', '*']) => alignment_column = false,
+                "," | ";" | ":" | "!" | " " | "{" | "}" | "|" => {}
+                name @ ("textit"|"textbf") => {
+                    let (text, tail) = objects::group(rest)?;
+                    if !controls.contains(name) || text.trim().is_empty()
+                        || !text.bytes().all(|c| c.is_ascii_alphabetic() || c == b' ') { return None; }
+                    rest = tail;
+                }
+                name if DISPLAY_COMMANDS.contains(&name) && controls.contains(name) => {}
+                _ => return None,
+            }
+            continue;
+        }
+        match symbol {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if matrices.last().is_some_and(|&(_, at)| depth < at) { return None; }
+            }
+            '$' | '%' => return None,
+            '&' if matrices.last().is_some_and(|&(_, at)| at == depth) => {}
+            '&' if alignment && matrices.is_empty() && depth == 0 && !alignment_column => alignment_column = true,
+            '&' => return None,
+            _ => {}
+        }
+        rest = &rest[symbol.len_utf8()..];
+    }
+    if depth != 0 || !matrices.is_empty() || (alignment && !alignment_column) { return None; }
+    if alignment {
+        Some(format!("\\begin{{aligned}}{body}\\end{{aligned}}").into())
+    } else {
+        Some(body.into())
+    }
+}
+
+pub(crate) fn source_assembly_scaffold(structure: &Value, tables: &Value) -> (String, Value) {
+    let control_evidence = structure.get("display_math_controls");
+    let ambiguous = control_evidence.is_some_and(|value| !value.is_array());
+    let math=SourceMath::new(structure);
+    let mut equations = BTreeMap::new();
+    let mut pending = Vec::new();
+    for block in structure["blocks"].as_array().into_iter().flatten().filter(|block| block["kind"] == "equation") {
+        if let Some((id, body)) = (!ambiguous).then(|| block["id"].as_str()
+            .zip(block["text"].as_str().and_then(|raw| math.display(raw)))).flatten()
+        {
+            equations.insert(id, body);
+        } else {
+            pending.push(json!({"id":block["id"],"locator":block["locator"],
+                "reason":if ambiguous {"unresolved_math_context"} else {"unsupported_display_math"}}));
+        }
+    }
+    let bibtex = &structure["bibtex_evidence"];
+    (render_source_markdown(structure, tables, &equations,&math),
+        json!({"converted_display_math":equations.len(),"pending_display_math":pending,
+            "bibtex_evidence_count":bibtex["entries"].as_object().map(serde_json::Map::len),
+            "pending_bibtex":bibtex["pending"],"pending_bibtex_commands":bibtex["pending_commands"],
+            "pending_bibliography_declarations":bibtex["pending_declarations"],"unsupported_bibtex_members":bibtex["unsupported_members"]}))
+}
+
+pub(crate) use objects::check_structure_with_diagrams;
 pub(crate) fn section_checks(source:&Value,rendering:&Value,delivery:&Value,raw:&str,inv:&crate::inventory::Inventory)->Vec<Value>{
     objects::check_section_calls(source,rendering,delivery,raw,inv)
 }
@@ -851,17 +1683,54 @@ fn path_text_source(binding:&Value)->Result<PathBuf>{
 }
 fn write_new(directory:&Path,name:&str,bytes:&[u8])->Result<Value>{
     let p=directory.join(name);
-    ensure!(!p.exists()&&!p.is_symlink(),"Keep existing TeX evidence: {}",p.display());
-    let mut t=tempfile::Builder::new().prefix(".pending-tex-").tempfile_in(directory)?;
-    t.write_all(bytes)?;t.as_file().sync_all()?;
-    t.persist_noclobber(&p).map_err(|e|anyhow!("Cannot publish {}: {}",p.display(),e.error))?;
+    crate::pipeline::publish(&p, bytes)?;
     let b=check_ledger::bind_file(&p)?;
     ensure!(b["sha256"]==files::digest(bytes),"TeX evidence changed after publication");Ok(b)
 }
 
 #[cfg(test)]
 mod tests{
+    use std::io::Write;
     use super::*;
+    #[test]
+    fn simple_italic_text_preserves_formula_bytes() {
+        let controls = BTreeSet::from(["textit"]);
+        let raw = r"\[x\textit{ is regular}\]";
+        assert_eq!(display_body(raw, &controls).unwrap(), r"x\textit{ is regular}");
+        assert!(display_body(raw, &BTreeSet::new()).is_none());
+        assert!(display_body(r"\[x\textit{\bf text}\]", &controls).is_none());
+        let edited = "\\documentclass{article}\n\\DeclareTextFontCommand{\\textit}{\\bfseries}\n\\begin{document}\n\\[x\\textit{regular}\\]\n\\end{document}";
+        assert_eq!(source_assembly_scaffold(&parse("main.tex", edited).unwrap(), &Value::Null).1["converted_display_math"], 0);
+        let edited = edited.replace(r"\DeclareTextFontCommand{\textit}{\bfseries}", r"\renewcommand{\itshape}{\upshape}");
+        assert_eq!(source_assembly_scaffold(&parse("main.tex", &edited).unwrap(), &Value::Null).1["converted_display_math"], 0);
+    }
+    #[test]
+    fn source_table_fragments_preserve_merged_headers_and_values() {
+        let raw = r"\caption{Results}
+\begin{tabular}{lcc}
+Label & \multicolumn{2}{c}{Original values}\\*[2pt]
+Scale & 1 & $2^3$\\
+\end{tabular}";
+        let mut table = json!({"kind":"table","raw":raw,"environment":"tabular","line_start":2,"line_end":5});
+        objects::annotate(&mut table, 1);
+        let report = source_table_fragments(&json!({"tables":[table]}));
+        assert_eq!(report["pending"], json!([]));
+        assert_eq!(report["table_delivery"]["tbl-1"]["source_tables"], json!([1]));
+        let markdown = report["fragments"][0]["markdown"].as_str().unwrap();
+        let book = crate::inventory::inspect(markdown).unwrap();
+        assert_eq!(book.rich_tables.len(), 1);
+        let data = &book.rich_tables[0].1;
+        assert_eq!(data["title"], "Table 1. Results");
+        assert_eq!(data["columns"][1]["name"], "Original values");
+        assert_eq!(data["merges"][0]["end"], "header.c_000003");
+        assert_eq!(data["rows"][0]["cells"]["c_000001"], "Scale");
+        assert_eq!(data["rows"][0]["cells"]["c_000003"], "$2^3$");
+        table["raw"] = json!(format!("{raw}\n{raw}"));
+        let report = source_table_fragments(&json!({"tables":[table]}));
+        assert_eq!(report["fragments"], json!([]));
+        assert_eq!(report["pending"].as_array().unwrap().len(), 1);
+    }
+
     #[test]
     fn wraps_mayer_style_tex_prose_without_removing_real_boundaries() {
         let source = "The functorial\nconstruction of the\npath complex.\n\nA new paragraph.";
@@ -900,8 +1769,9 @@ See \ref{sec:waves}, then \ref{sec:waves}. % \ref{sec:waves}
         let calls=source["section_calls"].as_array().unwrap();
         assert_eq!(calls.len(),2);
         assert_ne!(calls[0]["id"],calls[1]["id"]);
+        let origin=calls[0]["origin_block"].as_str().unwrap();
         for title in ["1 Waves","1 波浪"] {
-            let note=format!("## {title}\n[§1](<#{title}>) and [§1](<#{title}>)\n");
+            let note=format!("## {title}\n<!-- {origin} --> [§1](<#{title}>) and [§1](<#{title}>)\n");
             let mut delivery=json!({"headings":{},"calls":{}});
             for c in calls {
                 delivery["headings"][c["target_block"].as_str().unwrap()]=json!(1);
@@ -917,6 +1787,53 @@ See \ref{sec:waves}, then \ref{sec:waves}. % \ref{sec:waves}
                 .iter().all(|r|r["status"]=="pass"));
             assert!(check(&note.replacen(&format!("[§1](<#{title}>)"),"§1",1)).iter().any(|r|r["status"]=="fail"));
         }
+    }
+
+    #[test]
+    fn repeated_link_selectors_resolve_within_their_source_blocks() {
+        let source = json!({
+            "blocks": [{"id":"b1","kind":"paragraph"},{"id":"b2","kind":"paragraph"}],
+            "section_calls": [
+                {"id":"first","origin_block":"b1","target_block":"b3"},
+                {"id":"second","origin_block":"b2","target_block":"b3"}
+            ]
+        });
+        let delivery = json!({"calls":{
+            "first":{"contains":"[Section 3](#Waves)"},
+            "second":{"contains":"[Section 3](#Waves)"}
+        }});
+        let draft = "<!-- b1 --> See [Section 3](#Waves).\n\n<!-- b2 --> See [Section 3](#Waves).\n\n## Waves <!-- b3 -->\n";
+        let check = |text| section_checks(&source, &Value::Null, &delivery, text,
+            &crate::inventory::inspect(text).unwrap());
+        assert!(check(draft).iter().all(|row| row["status"] == "pass"));
+        let missing = draft.replacen("[Section 3](#Waves)", "Section 3", 1);
+        let rows = check(&missing);
+        assert_eq!(rows[0]["status"], "fail");
+        assert_eq!(rows[1]["status"], "pass");
+        assert_eq!(check(&draft.replace("<!-- b1 --> ", ""))[0]["status"], "fail");
+        let mut lines = delivery.clone();
+        lines["calls"]["first"] = json!(1);
+        let no_marker = draft.replace("<!-- b1 --> ", "");
+        assert_eq!(section_checks(&source, &Value::Null, &lines, &no_marker,
+            &crate::inventory::inspect(&no_marker).unwrap())[0]["status"], "fail");
+        lines["calls"]["first"] = json!(3);
+        assert_eq!(section_checks(&source, &Value::Null, &lines, draft,
+            &crate::inventory::inspect(draft).unwrap())[0]["status"], "fail");
+    }
+    #[test]
+    fn section_calls_resolve_the_actual_marked_heading_with_repeated_leaf_names() {
+        let source=json!({"section_calls":[{"id":"left","origin_block":"intro","target_block":"first-leaf"},
+            {"id":"right","origin_block":"intro","target_block":"second-leaf"}]});
+        let draft="<!-- intro --> [[#Alpha#Results|first]] and [[#Beta#Results|second]].\n\n## Alpha\n\n### Results <!-- first-leaf -->\n\n## Beta\n\n### Results <!-- second-leaf -->\n";
+        let check=|s:&str,delivery:&Value|section_checks(&source,&Value::Null,delivery,s,&crate::inventory::inspect(s).unwrap());
+        assert!(check(draft,&Value::Null).iter().all(|row|row["status"]=="pass"));
+        for replacement in ["Beta#Results","Results","Missing#Results"] {
+            let broken=draft.replace("[[#Alpha#Results|first]]",&format!("[[#{replacement}|first]]"));
+            assert_eq!(check(&broken,&Value::Null)[0]["status"],"fail");
+        }
+        let unique=draft.replace("Alpha#Results|first","Unique|first").replace("Results <!-- first-leaf","Unique <!-- first-leaf");
+        assert!(check(&unique,&Value::Null).iter().all(|row|row["status"]=="pass"));
+        assert_eq!(check(draft,&json!({"headings":{"first-leaf":9}}))[0]["status"],"fail");
     }
     #[test]
     fn parses_sections_equations_tables_and_references(){
@@ -954,12 +1871,350 @@ a & b \\
         assert_eq!(p["blocks"][1]["locator"]["part"],"main.tex");
     }
     #[test]
-    fn diagram_grid_numbering_and_correspondence_roundtrip(){
-        let tex=r"\documentclass{article}
-\author{Writer\footnote{Corresponding author: \href{mailto:a@example.org}{a@example.org}}}
+    fn scaffold_converts_only_supported_unnumbered_display_wrappers() {
+        let tex = r"\begin{document}
+\section{Introduction}
+\[a+b\]
+
+$$
+c+d
+$$
+
+\begin{equation*}
+e=f
+\end{equation*}
+
+\begin{displaymath}
+g=h
+\end{displaymath}
+
+\begin{equation}
+x=y
+\end{equation}
+
+\[z\tag{7}\]
+\end{document}
+";
+        let structure = parse("main.tex", tex).unwrap();
+        let (scaffold, report) = source_assembly_scaffold(&structure, &Value::Null);
+        assert_eq!(report["converted_display_math"], 4);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 2);
+        for formula in ["a+b", "c+d", "e=f", "g=h"] {
+            assert!(scaffold.contains(&format!("$$\n{formula}\n$$")));
+        }
+        assert!(scaffold.contains("\\begin{equation}\nx=y\n\\end{equation}"));
+        assert!(scaffold.contains("\\[z\\tag{7}\\]"));
+        assert!(render_clean_markdown(&structure).contains("\\[a+b\\]"));
+        for raw in [r"$$x=y \eqno(7)$$", r"\[x\label{eq:x}\]", r"\[\begin{tikzcd}x\end{tikzcd}\]", r"\[x\\]", r"\[x % \]", r"\[x^{2\]", r"\[x\(y\)\]"] {
+            assert!(display_body(raw, &BTreeSet::new()).is_none(), "{raw}");
+        }
+        let (draft, report) = source_assembly_scaffold(&parse("main.tex", "\\begin{document}\n\\[ unfinished\n").unwrap(), &Value::Null);
+        assert!(draft.contains("\\[ unfinished"));
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 1);
+        let broken = "\\begin{document}\n\\[x^{2\\]\n\\[x\\(y\\)\\]\n\\end{document}\n";
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", broken).unwrap(), &Value::Null);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 2);
+        let macros = "\\renewcommand{\\vec}[1]{\\mathbf{#1}}\n\\begin{document}\n\\[\\vec{x}=x\\]\n\\[x=y\\refstepcounter{equation}\\]\n\\end{document}\n";
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", macros).unwrap(), &Value::Null);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 2);
+        let escaped_close = "\\begin{document}\n\\[\na\\\\]\n+b\n\\]\n\\end{document}\n";
+        let parsed = parse("main.tex", escaped_close).unwrap();
+        assert_eq!(parsed["equations"].as_array().unwrap().len(), 1);
+        let (scaffold, report) = source_assembly_scaffold(&parsed, &Value::Null);
+        assert!(scaffold.contains("\\[\na\\\\]\n+b\n\\]"));
+        assert_eq!(report["pending_display_math"][0]["locator"]["line_end"], 5);
+        let dollar_overlap = "\\begin{document}\n$$100\\$$$\nNext paragraph.\n\\end{document}\n";
+        let parsed = parse("main.tex", dollar_overlap).unwrap();
+        assert_eq!(parsed["equations"][0]["line_end"], 2);
+        assert!(parsed["blocks"].as_array().unwrap().iter()
+            .any(|block| block["kind"] == "paragraph" && block["text"] == "Next paragraph."));
+        let real_inline = "\\begin{document}\nWe have \\begin{equation}\nx=y\n\\end{equation}\n\\end{document}\n";
+        let parsed = parse("main.tex", real_inline).unwrap();
+        assert_eq!(parsed["equations"].as_array().unwrap().len(), 1);
+        let (_, report) = source_assembly_scaffold(&parsed, &Value::Null);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 1);
+        let inline_example = "\\begin{document}\nExample: \\verb|\\begin{equation*}|\n\nNext paragraph.\n\\end{document}\n";
+        let parsed = parse("main.tex", inline_example).unwrap();
+        assert!(parsed["equations"].as_array().unwrap().is_empty());
+        assert!(parsed["blocks"].as_array().unwrap().iter()
+            .any(|block| block["kind"] == "paragraph" && block["text"] == "Next paragraph."));
+    }
+
+    #[test]
+    fn scaffold_preserves_standard_math_commands_and_reports_overridden_or_unknown_commands() {
+        let tex = r"\documentclass{article}
+\usepackage{amsmath,amssymb}
+\renewcommand{\vec}[1]{\mathbf{#1}}
+\begin{document}
+\[ \frac{\partial x}{\partial t} \in \Omega \]
+\[ \left\{\alpha\right\} \]
+\[ \vec{x} \]
+\[ \custom{x} \]
+\end{document}
+";
+        let structure = parse("main.tex", tex).unwrap();
+        let (scaffold, report) = source_assembly_scaffold(&structure, &Value::Null);
+        assert_eq!(report["converted_display_math"], 2);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 2);
+        assert!(scaffold.contains("$$\n\\frac{\\partial x}{\\partial t} \\in \\Omega\n$$"));
+        assert!(scaffold.contains("$$\n\\left\\{\\alpha\\right\\}\n$$"));
+        assert!(scaffold.contains("\\[ \\vec{x} \\]"));
+        let ambiguous = tex.replace("\\usepackage{amsmath,amssymb}", "\\usepackage{customstyle}");
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", &ambiguous).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+        let dynamic = tex.replace("\\renewcommand{\\vec}[1]{\\mathbf{#1}}", "\\let\\frac\\sqrt");
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", &dynamic).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+        let numbered_alias = r"\renewcommand{\displaymath}{\equation}
+\renewcommand{\enddisplaymath}{\endequation}
+\begin{document}
+\begin{displaymath}x=y\end{displaymath}
+\end{document}
+";
+        let (scaffold, report) = source_assembly_scaffold(&parse("main.tex", numbered_alias).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+        assert!(scaffold.contains(r"\begin{displaymath}x=y\end{displaymath}"));
+        for override_source in [r"\RenewDocumentCommand{\vec}{m}{\mathbf{#1}}", r"\RenewCommandCopy{\alpha}{\hat}",
+            r#"\DeclareMathAccent{\foo}{\mathalpha}{operators}{"10}"#, r"\mathchardef\alpha=1", r"\everydisplay{\eqno(7)}",
+            r"\renewenvironment{equation*}{\[}{\]}", r"^^5cdef^^5calpha{X}"]
+        {
+            let source = format!("{override_source}\n\\begin{{document}}\n\\[\\alpha\\]\n\\begin{{equation*}}\nx=y\n\\end{{equation*}}\n\\end{{document}}\n");
+            let (_, report) = source_assembly_scaffold(&parse("main.tex", &source).unwrap(), &Value::Null);
+            assert_eq!(report["converted_display_math"], 0);
+            assert_eq!(report["pending_display_math"][0]["reason"], "unresolved_math_context");
+        }
+        let invisible = r"% \def\alpha{X}
+\begin{document}
+\verb|\def\alpha{Y}|
+\begin{verbatim}
+\def\alpha{Z}
+\end{verbatim}
+\[\alpha\]
+\end{document}
+\def\alpha{trailer}
+";
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", invisible).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 1);
+        let macro_with_end = r"\newcommand{\finishpaper}{\end{document}}
+\iffalse\end{document}\fi
+\renewcommand{\vec}[1]{\mathbf{#1}}
+\begin{document}
+\[\vec{x}\]
+\[\alpha\]
+\end{document}
+";
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", macro_with_end).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 1);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 1);
+        let html_redefinition = tex.replace(r"\renewcommand{\vec}[1]{\mathbf{#1}}", r"<!-- \renewcommand{\vec}[1]{\mathbf{#1}} -->");
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", &html_redefinition).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 2);
+        let macro_literal = tex.replace(r"\renewcommand{\vec}[1]{\mathbf{#1}}", r"\newcommand{\showbegin}{\begin{verbatim}}
+\renewcommand{\vec}[1]{\mathbf{#1}}
+\newcommand{\showend}{\end{verbatim}}");
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", &macro_literal).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+        let mut fake = parse("main.tex", "\\[x\\tag{1}\\]\n").unwrap();
+        fake["display_math_controls"] = json!(["tag"]);
+        let (_, report) = source_assembly_scaffold(&fake, &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+        assert!(display_body(r"\[^^5ctag{7}\]", &BTreeSet::from(["alpha"])).is_none());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let work = tempfile::tempdir_in(root).unwrap();
+        for member in ["graphics.cfg", "tikzlibrarycustom.code.tex"] {
+            let archive = work.path().join(format!("{member}.zip"));
+            let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            for (name, body) in [("main.tex",tex),(member,r"\renewcommand{\alpha}{X}")] {
+                writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                writer.write_all(body.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap();
+            let inspected = inspect(&archive,"main",None).unwrap();
+            assert_eq!(inspected["display_math_controls"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn scaffold_keeps_matrix_cells_and_delimiters_without_accepting_ambiguous_math() {
+        let matrix = r"\widehat{T}=\begin{pmatrix}3&\bar\xi\\1+\xi&\kappa\end{pmatrix}\sqcup S";
+        let tex = format!(r"\documentclass{{article}}
+\usepackage{{amsmath}}
+\begin{{document}}
+\[{matrix}\]
+\[\begin{{pmatrix}}a&b\end{{matrix}}\]
+\[a\\b\]
+\[\begin{{array}}{{cc}}a&b\end{{array}}\]
+\[{{\begin{{matrix}}a}}{{b\end{{matrix}}}}\]
+\[\begin{{matrix}}a\\[2pt b\end{{matrix}}\]
+\end{{document}}");
+        let structure = parse("main.tex", &tex).unwrap();
+        let (scaffold, report) = source_assembly_scaffold(&structure, &Value::Null);
+        assert_eq!(report["converted_display_math"], 1);
+        assert_eq!(report["pending_display_math"].as_array().unwrap().len(), 5);
+        assert!(scaffold.contains(&format!("$$\n{matrix}\n$$")));
+        for pending in [r"\[\begin{pmatrix}a&b\end{matrix}\]", r"\[a\\b\]", r"\[\begin{array}{cc}a&b\end{array}\]"] {
+            assert!(scaffold.contains(pending));
+        }
+        for command in [r"\renewcommand{\pmatrix}{\matrix}", r"\renewcommand{\endpmatrix}{\endmatrix\right]}",
+            r"\renewcommand{\endmatrix}{\endarray}"]
+        {
+            let changed = tex.replacen(r"\usepackage{amsmath}", &format!("\\usepackage{{amsmath}}\n{command}"), 1);
+            let (_, report) = source_assembly_scaffold(&parse("main.tex", &changed).unwrap(), &Value::Null);
+            assert_eq!(report["converted_display_math"], 0);
+        }
+        let changed_delimiter = r"\usepackage{amsmath}
+\renewcommand{\rvert}{]}
+\begin{document}
+\[\begin{vmatrix}a\end{vmatrix}\]
+\end{document}";
+        let (scaffold, report) = source_assembly_scaffold(&parse("main.tex", changed_delimiter).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+        assert!(scaffold.contains(r"\[\begin{vmatrix}a\end{vmatrix}\]"));
+    }
+
+    #[test]
+    fn scaffold_preserves_single_pair_unnumbered_alignment_rows() {
+        let raw = r"\begin{align*}
+  a &= \frac{b}{c},\\
+    &= d.
+\end{align*}";
+        let source = format!("\\documentclass{{article}}\n\\usepackage{{amsmath}}\n\\begin{{document}}\n{raw}\n\\end{{document}}\n");
+        let (scaffold, report) = source_assembly_scaffold(&parse("main.tex", &source).unwrap(), &Value::Null);
+        let body = raw.strip_prefix(r"\begin{align*}").unwrap().strip_suffix(r"\end{align*}").unwrap();
+        assert!(scaffold.contains(&format!("$$\n\\begin{{aligned}}{body}\\end{{aligned}}\n$$")));
+        assert_eq!(report["converted_display_math"], 1);
+        for candidate in [raw.replace("a &=", "a &= b & c &="), raw.replace("d.", r"d. \tag{3}"),
+            raw.replace(r"\\", r"\\[2pt]"), raw.replace("align*", "align"), raw.replace("a &=", "[t] &=")]
+        {
+            let original = source.replace(raw, &candidate);
+            let (scaffold, report) = source_assembly_scaffold(&parse("main.tex", &original).unwrap(), &Value::Null);
+            assert_eq!(report["converted_display_math"], 0);
+            assert!(scaffold.contains(&candidate));
+        }
+        let changed = source.replace(r"\usepackage{amsmath}", "\\usepackage{amsmath}\n\\renewcommand{\\endalign}{\\endequation}");
+        let (_, report) = source_assembly_scaffold(&parse("main.tex", &changed).unwrap(), &Value::Null);
+        assert_eq!(report["converted_display_math"], 0);
+    }
+
+    #[test]
+    fn source_arrow_array_preserves_nonempty_lines_only_with_proven_controls() {
+        let array=r"    \begin{array}{ccc}
+  A & \xrightarrow{d} & B \\
+
+   & \downarrow{i} & \\
+  C & \rightarrow & D \\
+    \end{array}";
+        let paper=format!("\\documentclass{{article}}\n\\usepackage{{amsmath}}\n\\begin{{document}}\n\\[\n{array}\n\\]\n\\end{{document}}");
+        let parsed=parse("main.tex",&paper).unwrap();
+        let (scaffold,report)=source_assembly_scaffold(&parsed,&Value::Null);
+        assert_eq!(report["converted_display_math"],1);
+        assert!(scaffold.contains(&array.replace("\n\n","\n")));
+        for bad in [paper.replace("{ccc}","{c|c}"),paper.replace("{ccc}","{cc}"),paper.replace(r"\downarrow{i}","i"),
+            paper.replace(r"\begin{document}",r"\renewcommand{\endarray}{x}\begin{document}"),
+            paper.replace(r"\xrightarrow{d}",r"\custom{d}")] {
+            let (_,r)=source_assembly_scaffold(&parse("main.tex",&bad).unwrap(),&Value::Null);
+            assert_eq!(r["converted_display_math"],0,"{bad}");
+        }
+        let mut legacy=parsed; legacy["display_math_controls"].as_array_mut().unwrap().retain(|v| v!=ARROW_ARRAY);
+        assert_eq!(source_assembly_scaffold(&legacy,&Value::Null).1["converted_display_math"],0);
+    }
+
+    #[test]
+    fn simple_math_aliases_are_source_bound_and_apply_only_inside_math() {
+        let doc=r"\documentclass{article}
+\usepackage{amsmath,amsfonts}
+\newcommand{\K}{\mathbb{K}}
+\begin{document}
+Literal \K and field $\textbf{Vec}_{\K}$.
+\[
+ T:\K \to \K^2
+\]
+\end{document}";
+        let parsed=parse("main.tex",doc).unwrap();
+        let (scaffold,r)=source_assembly_scaffold(&parsed,&Value::Null);
+        assert_eq!(r["converted_display_math"],1);
+        assert!(scaffold.contains(r"Literal \K and field $\textbf{Vec}_{\mathbb{K}}$"));
+        assert!(scaffold.contains(r"T:\mathbb{K} \to \mathbb{K}^2"));
+        let math=SourceMath::new(&parsed);
+        assert!(math.inline(r"\Kappa").is_none());
+        assert!(render_prose_styles(r"\verb|$\K$|",0,&math).contains(r"$\K$"));
+        let table=parse("main.tex",&doc.replace(r"\end{document}",r"\begin{table}
+\begin{tabular}{cc}
+Field & Values \\
+K & $\K^4$ \\
+\end{tabular}
+\end{table}
+\end{document}")).unwrap();
+        let fragments=source_table_fragments(&table);
+        assert!(fragments["fragments"][0]["markdown"].as_str().unwrap().contains(r"\mathbb{K}^4"));
+        for bad in [doc.replace("amsmath,amsfonts","amsmath"),doc.replace(r"\newcommand{\K}",r"\newcommand{\K}[1]"),
+            doc.replace(r"\begin{document}","\\newcommand{\\K}{\\mathbb{Q}}\n\\begin{document}"),
+            doc.replace(r"\begin{document}","\\begin{document}\n\\renewcommand{\\K}{\\mathbb{Z}}"),
+            doc.replace(r"\newcommand{\K}{\mathbb{K}}",r"{\newcommand{\K}{\mathbb{K}}}"),
+            doc.replace("amsmath,amsfonts","amsmath,amsfonts,customstyle")] {
+            assert_eq!(source_assembly_scaffold(&parse("main.tex",&bad).unwrap(),&Value::Null).1["converted_display_math"],0,"{bad}");
+        }
+        let mut old=parsed; old.as_object_mut().unwrap().remove("math_aliases");
+        assert_eq!(source_assembly_scaffold(&old,&Value::Null).1["converted_display_math"],0);
+    }
+
+    #[test]
+    fn arrow_array_alias_uses_same_rendered_display_in_acceptance() {
+        let paper=r"\documentclass{article}
+\usepackage{amsmath,amsfonts}
+\newcommand{\K}{\mathbb{K}}
 \begin{document}
 \[
-\begin{array}{ccc} A & \xrightarrow{d} & B \end{array}
+    \begin{array}{ccc}
+    \K & \xrightarrow{d} & B \\
+
+    & \downarrow{i} & \\
+    C & \rightarrow & D
+    \end{array}
+\]
+\end{document}";
+        let source=parse("main.tex",paper).unwrap();
+        let (note,report)=source_assembly_scaffold(&source,&Value::Null);
+        let pass=|s:&Value,n:&str| {
+            let (checks,_)=objects::check_structure(s,n,&crate::inventory::inspect(n).unwrap());
+            checks.iter().any(|v|v["code"]=="TEX_DIAGRAM" && v["status"]=="pass")
+        };
+        assert_eq!(report["converted_display_math"],1);
+        assert!(note.contains(r"\mathbb{K}"));assert!(pass(&source,&note));
+        for changed in [note.replace(r"\mathbb{K}",r"\mathbb{Q}"),note.replace(r"\rightarrow",r"\leftarrow"),
+            note.replace(r"\xrightarrow{d}",r"\xrightarrow{d} & E"),note.replace(r"\end{array}",r"\end{array} + 1")] {
+            assert!(!pass(&source,&changed));
+        }
+        let mut unsupported=source;unsupported.as_object_mut().unwrap().remove("math_aliases");
+        assert!(!pass(&unsupported,&note));assert!(!pass(&unsupported,&note.replace(r"\mathbb{K}",r"\K")));
+    }
+
+    #[test]
+    fn confirmed_tikzcd_rejects_active_raw_indented_displays_only() {
+        let source=json!({"equations":[{"line_start":8,"numbering":"unnumbered",
+            "diagram_tex":r"\begin{tikzcd}A \arrow[r] & B\end{tikzcd}"}]});
+        let pass=|raw:&str|{
+            let (checks,_)=objects::check_structure_with_diagrams(&source,raw,&crate::inventory::inspect(raw).unwrap(),&[8].into_iter().collect());
+            checks.iter().any(|v|v["code"]=="TEX_DIAGRAM" && v["status"]=="pass")
+        };
+        for active in [r"\begin{tikzcd}X\end{tikzcd}", "$$\n    \\begin{tikzcd}X\\end{tikzcd}\n$$",
+            r"Accuracy 95% before \begin{tikzcd}X\end{tikzcd}",r"Accuracy 95% before $\begin{tikzcd}X\end{tikzcd}$",
+            "\\[\n\t\\begin{tikzcd}X\\end{tikzcd}\n    \\]", "$$\n    <!-- note --> \\begin{tikzcd}X\\end{tikzcd}\n$$",
+            "$$\n    \\begin\n    {tikzcd}X\\end{tikzcd}\n$$"] {assert!(!pass(active),"{active}");}
+        for hidden in ["$$\n    % \\begin{tikzcd}X\\end{tikzcd}\n$$","$$\n    <!-- \\begin{tikzcd} -->\n$$",
+            "$$\n    \x60\\begin{tikzcd}\x60\n$$","$$\n    \\\\begin{tikzcd}\n$$",
+            "~~~\r\n$$\r\n    \\begin{tikzcd}\r\n$$\r\n~~~\r\n",
+            "    \\begin{tikzcd} outside any display"] {assert!(pass(hidden),"{hidden}");}
+    }
+
+    #[test]
+    fn diagram_grid_numbering_and_correspondence_roundtrip(){
+        let tex=r"\documentclass{article}
+\usepackage{amsmath}
+\begin{document}
+\author{Writer\footnote{Corresponding author: \href{mailto:a@example.org}{a@example.org}}}
+\[
+\begin{array}{ccc} A & \xrightarrow{d} & B \\ C & \downarrow & D \end{array}
 \]
 \begin{tabular}{lccc}
  & \multicolumn{3}{c}{Group} \\
@@ -1038,9 +2293,10 @@ a & b \\
         assert!(md.contains("## Code Availability")&&!md.contains("\\section*{Code Availability}"),"{md}");
 
         // .tar.gz with .bbl expansion & multi-line \bibitem
-        let bbl="\\begin{thebibliography}{1}\n\\bibitem[1]{refA} Author A.\nJournal 2025.\n\\end{thebibliography}\n";
+        let bbl="\\cite{outside_bibliography}\n\\begin{thebibliography}{1}\n\\input{refs-part}\n\\end{thebibliography}\n";
+        let entry = "\\bibitem[1]{refA} Author A.\nJournal 2025. See \\cite{bibliography_only}.\n";
         let mut tar=Vec::new();
-        for (name,body) in [("main.tex",tex.as_bytes()),("main.bbl",bbl.as_bytes())]{
+        for (name,body) in [("main.tex",tex.as_bytes()),("main.bbl",bbl.as_bytes()),("refs-part.tex",entry.as_bytes())]{
             let mut h=[0u8;512];h[..name.len()].copy_from_slice(name.as_bytes());
             let sz=format!("{:011o}",body.len());h[124..124+sz.len()].copy_from_slice(sz.as_bytes());h[156]=b'0';
             tar.extend_from_slice(&h);tar.extend_from_slice(body);tar.resize(tar.len().div_ceil(512)*512,0);
@@ -1054,12 +2310,113 @@ a & b \\
         let prep2=prepare(&p2,"main",&out2,None).unwrap();
         assert_eq!(prep2["references"].as_array().unwrap().len(),1);
         assert!(prep2["references"][0]["raw"].as_str().unwrap().contains("Journal 2025"));
+        assert_eq!(prep2["citations"], json!(["refA"]));
 
         // Idempotent offline fetch reuse when already prepared
         let cached=fetch_and_prepare(&json!("2611.26982"),&out2,"main",None,10,true).unwrap();
         assert_eq!(cached["status"],"ok");
         assert_eq!(cached["counts"]["references"],1);
     }
+    #[test]
+    fn citation_expansion_ignores_literal_and_commented_inputs() {
+        let main = r"\begin{document}
+\verb|\input{ghost}|
+\\input{ghost}
+<!-- 考查 \input{ghost}
+still a comment -->
+% \input{ghost}
+\begin{verbatim}
+\input{section}
+\end{verbatim}
+\iffalse\input{section}\fi
+\input{section}
+\input{main.bbl}
+\end{document}
+";
+        let files = BTreeMap::from([("main.tex".to_owned(), main.to_owned()),
+            ("section.tex".to_owned(), r"\section{Visible \cite{kept}}".to_owned()),
+            ("ghost.tex".to_owned(), "example\n\\section{Hidden \\cite{ghost}}".to_owned()),
+            ("main.bbl".to_owned(), r"\cite{bibliography_only}".to_owned())]);
+        let mut seen = BTreeSet::new();
+        let expanded = expand_inputs("main.tex", main, &files, &mut seen, 0, false).unwrap();
+        assert!(!seen.contains("ghost.tex"));
+        let parsed = parse("main.tex", &expanded).unwrap();
+        assert_eq!(parsed["citations"], json!(["kept"]));
+        assert_eq!(parsed["pending_citation_commands"], json!([]));
+    }
+
+    #[test]
+    fn archive_bibliography_preserves_only_unambiguous_cited_entry_evidence() {
+        use zip::write::SimpleFileOptions;
+        let tex = "\\documentclass{article}\n\\title{Paper \\citep[see]{title_only}}\n\\begin{document}\n\\cite{unique} and \\cite{duplicate,absent}\n\\bibliography{refs,more}\n\\end{document}\n";
+        let entry = "@article{unique,\n  title={A {Nested} Title},\n}\n";
+        let refs = format!("% 非 ASCII\n{entry}@article\n{{duplicate,title={{First}}}}\n@comment{{\n@article{{absent,title={{Ignored}}}}\n}}\n");
+        let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()).unwrap();
+        let archive = dir.path().join("paper.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        for (path, text) in [("main.tex", tex), ("refs.bib", refs.as_str()),
+            ("more.bib", "@article{duplicate,title={Second}}\n"), ("unselected.bib", "@article{absent,title={Third}}\n")]
+        {
+            writer.start_file(path, SimpleFileOptions::default()).unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let inspected = inspect(&archive, "main", None).unwrap();
+        assert_eq!(inspected["citations"], json!(["absent", "duplicate", "title_only", "unique"]));
+        assert_eq!(inspected["pending_citation_commands"], json!([]));
+        let evidence = &inspected["bibtex_evidence"];
+        assert_eq!(evidence["entries"]["unique"]["raw"], entry.trim_end());
+        assert_eq!(evidence["entries"]["unique"]["member"], "refs.bib");
+        let row = &evidence["entries"]["unique"];
+        let start = row["decoded_byte_start"].as_u64().unwrap() as usize;
+        let end = row["decoded_byte_end"].as_u64().unwrap() as usize;
+        assert_eq!(&refs[start..end], entry.trim_end());
+        assert_eq!(evidence["pending"], json!([
+            {"key":"absent","reason":"entry_not_resolved"}, {"key":"duplicate","reason":"ambiguous_entry"},
+            {"key":"title_only","reason":"entry_not_resolved"}
+        ]));
+        assert!(inspected["references"].as_array().unwrap().is_empty());
+        let (_, report) = source_assembly_scaffold(&inspected, &Value::Null);
+        assert_eq!(report["bibtex_evidence_count"], 1);
+        let scan = bibliography_commands(r"\documentclass{article}
+\title{Paper \citep[see][p. 5]{title}}
+\newcommand{\demo}{\cite{uninvoked}}
+\cite{a} and \cite{b}
+\footcite{needs_review}
+% \cite{comment}
+% <!--
+<!-- coverage 80% --> \cite{after_html}
+<!-- \cite{html} \bibliography{html} -->
+\verb|\cite{verb}| \\cite{escaped}
+\begin{verbatim}
+\cite{verbatim}
+\end{verbatim}
+\begin{comment}
+\cite{comment_environment}
+\end{comment}
+\iffalse\cite{false_branch}\fi
+\demo
+\CITE{uppercase}
+\bibliography{refs,missing,/refs}
+\end{document}
+\cite{trailer}
+");
+        assert_eq!(scan.keys.into_iter().collect::<Vec<_>>(), ["a", "after_html", "b", "title"]);
+        assert_eq!(scan.pending, ["footcite", "demo", "CITE"]);
+        let tex = tex.replace("refs,more", "refs,missing,/refs");
+        let files = BTreeMap::from([("main.tex".to_owned(), tex.clone()), ("refs.bib".to_owned(), refs)]);
+        let evidence = cited_bibtex("main.tex", &files);
+        assert_eq!(evidence["entries"], json!({}));
+        assert_eq!(evidence["pending_declarations"].as_array().unwrap().len(), 2);
+        let mut duplicate = fs::read(&archive).unwrap();
+        for index in 0..=duplicate.len() - "more.bib".len() {
+            if &duplicate[index..index + 8] == b"more.bib" {
+                duplicate[index..index + 8].copy_from_slice(b"refs.bib");
+            }
+        }
+        assert!(zip_files(&duplicate).unwrap_err().to_string().contains("Duplicate"));
+    }
+
     #[test]
     fn decodes_gbk_tex_and_zip_sources_without_mojibake(){
         use zip::write::SimpleFileOptions;

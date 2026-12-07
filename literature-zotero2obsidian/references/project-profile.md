@@ -2,7 +2,7 @@
 
 项目路径在运行时确认。用户级配置保存于用户状态目录 `~/.z2o/profile.json`，任务记录保存本次实际使用的路径。
 
-## Magpie 首次运行
+## 首次运行
 
 各技能共用[运行器入口](rust-entrypoints.md#启动)。
 
@@ -53,7 +53,7 @@
 
 ### OCR 与视觉核对
 
-整包安装时已包含 PP-OCRv6、版面和表格模型。Magpie 首次运行时由后台补齐，同样使用 `~/.z2o/runtime/<version>/<target>/ocr/`。
+整包安装时已包含 PP-OCRv6、版面和表格模型。首次运行时由引导程序补齐，同样使用 `~/.z2o/runtime/<version>/<target>/ocr/`。
 
 - 文本质量正常的原生 PDF 直接使用纯 Rust `pdf-inspector` + PdfCraft 几何聚类与 arXiv TeX 辅助；遇到扫描页、缺字/Type 3 字体或乱码块时自动调用内置 PP-OCRv6（置信度阈值 `>= 0.92`）。
 - 对 2D 复杂公式、第 1 页作者/单位块及低置信/无法修复的乱码区域，自动生成 300 DPI `ocr-verify-sheet.png` 并在 `clean-layout.md` 中插入 `<!-- VISUAL_REQUIRED: ... -->` 标记，由宿主直接看图核对；未消解标记或任何乱码字符在写库校验阶段将被硬阻断。

@@ -1,0 +1,71 @@
+# 规则目录
+
+- [HDR-C01] 原文与条目不一致时保留差异证据。
+- [HDR-C02] 不跨文献版本拼凑题头。
+- [HDR-C03] 主全文完整原题使用 Markdown H1。
+- [HDR-C04] 不以截断文件名代替原题。
+- [HDR-C05] 原文笔记只保留原题；译文笔记的外文题名中译紧接原题。
+- [HDR-C06] 中文原题不生成同义译名。
+- [HDR-C07] 题名区与作者之间留一个空行。
+- [HDR-C08] 作者与单位之间留一个空行。
+- [HDR-C09] 题头不添加对齐样式。
+- [HDR-C10] 不使用 HTML 包装题头。
+- [HDR-C11] 作者姓名照录原文。
+- [HDR-C12] 转义作者姓名中的字面语法字符。
+- [HDR-C13] 所属单位名称照录原文。
+- [HDR-C14] 转义单位名称中的字面语法字符。
+- [HDR-C15] 作者顺序依原文。
+- [HDR-C16] 作者之间使用分号分隔。
+- [HDR-C17] 作者邮箱链接使用 `[姓名](../mailto:…)` 格式。
+- [HDR-C18] 作者邮箱只采用本篇对应邮箱。
+- [HDR-C19] 单位编号使用行内 LaTeX 上标，如 `${}^{1}$`。
+- [HDR-C20] 通讯星号使用行内 LaTeX 上标，如 `${}^{1,\ast}$`。
+- [HDR-C21] 单位行以对应编号起首，如 `${}^{1}$`。
+- [HDR-C22] 多个单位逐行列出。
+- [HDR-C23] 相邻单位行之间使用行尾两个空格硬换行。
+- [HDR-C24] 无证据时不新增题头标记。
+- [HDR-C25] 旧标记缺少证据时保留原标记。
+- [HDR-C26] 旧标记缺少证据时登记待核。
+- [HDR-C27] 不在作者行之外新增独立的通讯作者名单。
+- [HDR-C28] 不添加开头引文行。
+- [HDR-C29] 单位后的 DOI、日期、版权、基金、通讯说明、地址及引用格式归入同一 `> ` 引用块。
+- [HDR-C30] 元信息引用块中的各项信息逐行排列。
+- [HDR-C31] 元信息引用块内不留空行。
+- [HDR-C32] 元信息引用块前留一空行。
+- [HDR-C33] 元信息引用块后留一空行。
+- [HDR-C34] 原文没有元信息时省略元信息引用块。
+- [HDR-C35] 摘要交正文步骤处理。
+- [HDR-C36] 关键词交属性步骤处理。
+- [HDR-C37] 对未核实的单位记录待核状态。
+- [HDR-C38] 对原文未提供的单位记录缺失状态。
+- [HDR-C39] 可辨认的作者单位上标须写入候选作者行。
+- [HDR-C40] 每个作者的单位上标只能来自该来源的题头。
+- [HDR-C41] 题头中可辨认的每条单位须在候选中完整保留。
+- [HDR-C42] 日期字段采用该来源可见页面的实际日期。
+- [HDR-C43] 日期记录保留原文的日期类别，如接收、接受或在线发表。
+- [HDR-C44] 题名相近的另一附件不能替代本来源的题头核验。
+- [HDR-C45] 每条单位后元信息独立登记为来源单元。
+- [HDR-C46] 作者行已有对应星号与邮箱时省略纯重复的通讯说明；其他说明保留在引用块。
+- [HDR-C47] 每份 SI 的元信息归入该 SI 自己的题头引用块。
+- [ ] [HDR-A01] 每份来源的题头原题只出现一次。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A02] 原题内容完整。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A03] 中文译名位于规定位置。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A04] 作者顺序有原文依据或待核记录。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A05] 作者邮箱有本篇依据或待核记录。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A06] 作者与单位的映射有依据或待核记录。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A07] 通讯标记有依据或待核记录。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A08] 多单位之间的硬换行符合规定。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A09] 元信息归入同一引用块。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A10] 元信息逐行排列。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A11] 元信息引用块内没有空行。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A12] 元信息引用块前恰有一空行。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A13] 元信息引用块后恰有一空行。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A14] 逐段比较确认属性未被改动。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A15] 逐段比较确认正文未被改动。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A17] 每个可辨认的作者单位上标均已交付。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A18] 每个作者的单位编号与该来源一致。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A19] 每条可辨认的单位名称与该来源一致。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A20] 每个日期值与该来源可见页面一致。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A21] 每个日期标签与该来源的日期类别一致。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A22] 来源中的每条通讯说明均在对应来源的题头引用块中。 <!-- check-type: offline_outcome -->
+- [ ] [HDR-A23] 每条单位后元信息具有独立交付映射。 <!-- check-type: offline_outcome -->

@@ -2,12 +2,10 @@
 
 ## 启动
 
-从同组的 `literature-zotero2obsidian` 目录执行对应命令，将占位符替换为**当前调用技能**的 `SKILL.md` 绝对路径。
+直接调用已安装并经启动器校验的同版 z2o。首次安装、版本不符或运行器损坏时，从主技能目录运行一次对应启动器，记下返回的程序路径。正常阶段复用该路径。
 
-- Windows：`& ./scripts/ensure-runtime.ps1 -SkillFile "<当前 SKILL.md 绝对路径>" -Run @('--version')`
+- Windows：`& ./scripts/ensure-runtime.ps1 -SkillFile "<当前 SKILL.md 绝对路径>"`
 - macOS/Linux：`bash ./scripts/ensure-runtime.sh "<当前 SKILL.md 绝对路径>"`
-
-脚本按该文件声明的版本在 `~/.z2o` 校验或更新运行器。Windows 的 `-Run` 返回子命令标准输出，退出码见 `$LASTEXITCODE`。例如传 `-Run @('invoke', $requestFile)` 执行 UTF-8 请求文件。单次子进程的默认超时为 120 秒，可用 `-TimeoutSeconds` 调整。省略 `-Run` 时仅返回已安装程序的普通绝对路径。macOS/Linux 用返回的路径执行。
 
 ## 统一协议
 
@@ -31,46 +29,54 @@
 }
 ```
 
-Windows 启动器支持 `$requestJson | & $bootstrap -SkillFile $skill -Run @('invoke','-')`，也可用 `-InputText $requestJson`。多行管道输入按行拼接为 UTF-8。使用 `2> errors.txt` 保存诊断，使用 `$LASTEXITCODE` 读取退出码。需要保留子进程的原始字节或末尾换行时，传入 `-StderrFile $path`；PowerShell 5.1 的 `2>` 使用宿主的文本编码和行结束符。错误流中的诊断也会进入 `$Error`。指定 `-StderrFile` 后，本次调用的 stderr 只写该文件。启动器以 `Continue` 转发诊断，调用方使用 `-ErrorAction Stop` 或 `Continue` 均可获取 stdout 与原退出码。
-
-`-Run $null` 与 `-Run @()` 都传零个参数；`-Run @('')` 传一个空字符串。数组内的 `$null` 元素也各传一个空字符串。
-
-子进程只读取显式提供的 UTF-8 输入。管道忽略 `$null` 元素。省略管道或管道没有非 `$null` 元素（例如 `@() |`、`$() |`、`$null |`、`@($null) |`）时，采用显式的 `-InputText`，以保留调用方提供的文本；若也省略 `-InputText`，则传零字节，即使宿主 stdin 已重定向。管道含非 `$null` 元素（包括空字符串）时，使用管道文本；若同时指定 `-InputText`，启动器在启动子进程前将 `$LASTEXITCODE` 设为 1 并抛出终止错误。`-ErrorAction Continue` 和 `Stop` 均如此。
-
-主进程正常退出后，后台后代可继续运行。继承了 stdout、stderr 的后代会继续持有对应文件；默认的两个临时输出文件在最后一个句柄关闭后删除。
-
 通过 `z2o invoke request.json [--output response.json]`（或 `-o <file>`，也支持 `z2o invoke -` 从标准输入读取）执行（使用已确认的实际可执行文件、请求文件路径）。传入 `--output` 时完整美化 JSON 写入 `<file>`，标准输出只打印紧凑 `saved_output` 回执，避免大 JSON 挤占对话上下文；非终端管道上标准错误自动抑制中间进度刷新。上例只演示虚构姓名接口。非零退出、未注册操作、字段错误、未完成证据或工作流门禁都保持阻断或待核；不从退出码为零推断来源语义通过。路径用实际 Unicode 路径字符串或协议规定的路径对象。所有文件、来源定位、哈希、范围和决定必须来自本次任务，不复制示例值。
 
-## 五阶段驱动脚本
+## 原生单篇阶段
 
-原文 `finish` 使用 `publication_role=source_note`，传入对源核实的 `source_title` 并回读保存 `summary.source_publication`。译前向 `start-translation` 传 `vault_root`、`source_publication`，按返回的 `translation_input` 哈希读取快照。译文 `finish` 传 `publication_role=translated_note` 及同一凭证。更新已发布版本时，同时传该版 `previous_publication`（前次的 `publication_receipt`）与前次回执的 `expected_existing_sha256`。
+直接启动已确认的程序，传 UTF-8 请求文件。接受 JSON 请求的 `stage` 和 `invoke` 都支持标准输入 `-` 与 `--output <路径>`。指定输出路径时，程序落盘并返回文件 SHA，无需用 shell 重定向或解析 JSON。
 
-单篇新任务使用 `scripts/run-paper-stage.ps1`。首轮 preflight 确认 Zotero 条目后，在项目根的 `.z2o_work` 下创建 `<年份>/<第一作者>/<附件资源桶>/<UTC 时间戳及随机后缀>`。年份或作者缺失时使用 `无年份` 或 `未知作者`。条目待确认时返回空 `work_dir` 和检索结果，确定条目后再传 `item_key`。已有工作目录通过 `-WorkDir` 复用。脚本校验 `-Runtime --version`，在工作目录的 `work/stage-runs` 为每次调用保存独立请求和结果，失败时返回诊断。
-
-```powershell
-$skill = '<已安装主技能绝对目录>'
-$exe   = '<ensure-runtime 返回的 z2o.exe 绝对路径>'
-$preflight = & "$skill/scripts/run-paper-stage.ps1" -Stage preflight -Runtime $exe -InputFile '<本次预检输入.json>' | ConvertFrom-Json
-$work = $preflight.work_dir
-& "$skill/scripts/run-paper-stage.ps1" -Stage prepare   -Runtime $exe -WorkDir $work -InputFile "$work/input-prepare.json"
-& "$skill/scripts/run-paper-stage.ps1" -Stage crop      -Runtime $exe -WorkDir $work -InputFile "$work/input-crop.json"
-& "$skill/scripts/run-paper-stage.ps1" -Stage finish    -Runtime $exe -WorkDir $work -InputFile "$work/input-finish.json" -Authorized
+```text
+z2o stage prepare-item prepare.json --output prepare-reply.json
+z2o stage assemble-source assemble.json
+z2o stage finish-item finish-source.json --output source-publication.json
+z2o stage translation-request translation.json
+z2o stage apply-translations apply.json
+z2o stage finish-item finish-translation.json
 ```
 
-各阶段输入（`input-*.json`）：
+`z2o stage prepare-item <request.json>` 一次完成单篇预检、来源准备和裁图。请求包含 `schema_version:1`、`project_root`、`skill_root`、`run_id` 及 `item_key` 或 `query`。多 PDF 用 `attachment_key` 指定主文。可选 `storage_root`、`local_tex`。收到 `prepared` 后沿用 `work_dir`、`pdf.path` 和 `prepare_result.path`。TeX 草稿回执列出未决公式与引文。PDF 草稿只放入有唯一图注或补充视频声明的已绑定媒体，并报告未决项。状态要求选择时按返回的候选处理。
 
-| Stage | 必需字段 | 说明 |
-|---|---|---|
-| finish | 合并 check、publish 输入，省略 acceptance_receipt。传 `link_bibliography: true` 时可选 `references_path` | 自动传递书目链接稿、规范化稿及检查回执 |
-| preflight | 无（可带 `query`/`item_key`） | 确认条目后返回 `work_dir`；重跑传原 `-WorkDir`。检查模板、附件目录和 `supplementary_candidates` |
-| prepare | `pdf_path` 和/或 `tex_target` | 返回 `crop_batches`、`tex_structure`、`supplementary_sources` 和 `receipt`。PDF 另返回 `engine_comparison` 和 `visual_review_regions` |
-| crop | `pdf_path`、`prepare_result` | 先在渲染前验证 prepare 证据回执自身 SHA-256，并按回执 `pdf_layout.source_file.sha256` 核对输入 PDF；再把全部批次文件中的区域逐项对回执 `crop_regions`，最后核对批次声明 SHA-256。任一不一致即停。多批各生成独立拼图 |
-| check | `candidate_path`、`prepare_result` | 本次 prepare 有 `tex_structure` 时核对 `path`/`sha256` 并构造 `contract.schema_version=1`；`tex_status` 表示有 TeX 但缺少绑定则停止，不降级为 PDF-only；固定 `compact`、`preflight_resources`、`resource_root`、`write_normalized_to`、`force_lf`、`convert_markdown_tables`、`strip_display_trailing_punctuation` |
-| publish | `vault_root`、`candidate_path`、`literature_relative`、`assets_relative`、`note_relative` | 需显式 `-Authorized`；可选 `acceptance_receipt`、`backup_root`、`asset_source_dir`、`report_output`、`expected_existing_sha256` |
+`staged_media` 是已暂存图片的库相对路径和 SHA 绑定，保留优先目检标记。TeX 可用时，`source_scaffold` 已插入可确定的 Rich Table；`tex_table_fragments` 提供对应的 `table_delivery` 和待处理表的源行及原因。题头、尚未组装的对象与链接仍需完成候选。
 
-`prepare_result` 传本篇 prepare 的 `results` 所列文件，驱动自动解包。check 的 `summary.failed_checks` 给出机械检查代码和位置，`unresolved_items` 指向规范化阶段，`issues` 列出资源问题。候选路径和完整回执见 `summary.candidate` 与 `summary.receipt`。finish 的 `CHECK_BLOCKED`、`PUBLISH_BLOCKED` 在 `detail` 保留对应阶段结果。按诊断修复后再重跑。
+`z2o stage assemble-source <request.json>` 接受 `schema_version:1` 和当前 `context` 绑定，从清稿装入已核对的原题名、原文属性和 Zotero 页尾，返回库外候选与待完成项。旧工作区缺原文属性快照时需以新 run ID 准备。
+
+人工对照 PDF 首页图确认单位或通讯原文后，可给 `assemble-source` 传 `visual_confirmations`，每项含 `block_id`、`page_sha256`（准备回执中的首页图）和 `scaffold_sha256`。Rust 核对文件绑定，只清除对应清稿标记，并返回确认记录。
+
+用 `local_tex_sha256` 固定 `local_tex` 的预期哈希。对已确认归属的本地 MP4，传 `video_attachment_key` 从当前 Zotero 条目暂存。确认所有暂存媒体均须嵌入时传 `require_staged_media:true`；有同号备选图时先裁决。
+
+`z2o stage finish-item <request.json>` 一次完成书目匹配、检查、发布及回读。传 `schema_version:1`、prepare-item 的 `context` 绑定、库外 `candidate_path` 和实际授权 `authorized:true`。原文媒体从 `work_dir/output/assets` 按库相对路径取用。译文另传 `source_publication` 绑定；原文回执来自 `publication.commit.receipt`。可选字段为 `section_delivery`、`table_delivery`，更新既有稿附 `previous_publication` 和 `expected_existing_sha256`。返回 `pair_readback_failed` 时沿用已写回执续验。
+
+`z2o stage link-bibliography <request.json>` 使用 `vault_library.match_zotero_catalogs` 请求做单独书目匹配。完整发布时由 `finish-item` 调用。
+
+`z2o stage start-translation <request.json>` 使用 `vault_publish.start_translation` 请求，从原文发布回执取得保护稿。
+
+`z2o stage translation-request <request.json>` 从已发布原文回执生成一份本地全文分槽文件。传 `schema_version:1`、`source_publication` 和库外 `work_dir`。读取 `artifact`，一次翻译全部 `text`，保留每个 `slot_id`，按原顺序各保留一次 `{{z2o-inline:N}}`。`protected` 提供占位符对应的原文。
+
+在同一 `work_dir` 保存完整响应 JSON。顶层 `source_sha256` 取自分槽文件，各译文项使用对应槽位的 `slot_id`、`source_sha256` 和译后的 `text`。
+
+```json
+{"source_sha256":"源稿摘要","translations":[{"slot_id":1,"source_sha256":"第 1 槽原文摘要","text":"中文译文"}]}
+```
+
+用 `apply-translations` 提交相同的 `schema_version`、`source_publication`、`work_dir`，以及 `response: {path, sha256}` 的响应文件绑定。本地运行器核对源稿、全部槽位和占位符，组装 `translation_scaffold`。有未覆盖项时按回执补齐；无法一次容纳全文时报告容量不足。
+
+规则按各 skill 的 `references/rules.md` 定位。旧完整工作目录按原版规则文件、路径与 SHA 恢复；原件缺失时要求原版规则树，重新生成台账须重新核对本篇证据。
 
 publish 要点：候选必须仍是 check 验收时的字节（check 后不得再改）；`acceptance_receipt` 取该次 check 的 `summary.receipt`，驱动会在发布前核对回执中的候选 SHA，不一致直接停止。嵌入链接按库根相对书写（如 `![[文献/attachments/fig1.png]]`），并在 `resource_root` 下放置同相对路径的镜像文件；只写文件名会被拒绝。目标笔记已存在时传 `expected_existing_sha256`；`backup_root` 默认在工作目录 `work/backups`（库外），相对路径统一用 `/`。驱动默认 `disambiguate_conflicts: false`，同名异内容资产会以 `ASSET_CONFLICT` 拒绝且不改候选；只有显式传 `true` 才按 Rust 默认策略自动改名，此时须对改写后的候选重新 check。
+
+## 旧阶段兼容
+
+已使用旧版目录和回执布局的任务，可按[旧阶段驱动](complete-workflow.md#旧阶段-powershell-驱动)续做。
 
 ## 正文组装与机械验收
 

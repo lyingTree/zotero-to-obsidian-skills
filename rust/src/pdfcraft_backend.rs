@@ -14,6 +14,18 @@ const MAX_INPUT:u64=512*1024*1024;
 const MAX_TILE:u32=4096;
 const MAX_GLYPHS:usize=1_000_000;
 const BOUNDARY:&str="PdfCraft native rendering and extracted glyph evidence. Raster/text parity, missing fonts, image decoding, reading order and full figure completeness require independent qualification; no visual or semantic acceptance is inferred.";
+
+pub(crate) struct RasterPixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: pdfcraft_render::Pixels,
+}
+
+pub(crate) fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes).write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
+    Ok(bytes)
+}
 fn coordinates()->Value{
     json!({"space":"pdf_page","unit":"pt","origin":"top_left","x_axis":"right","y_axis":"down","rotation":"unrotated"})
 }
@@ -104,6 +116,12 @@ impl Backend{
     pub fn is_empty(&self)->bool{self.pages.is_empty()}
     pub(crate) fn source_bytes(&self)->&[u8]{self.bytes.as_slice()}
     pub(crate) fn source_binding(&self)->&Value{&self.source}
+    pub(crate) fn named_link_evidence(&self) -> Result<Value> {
+        self.structural.named_link_evidence()
+    }
+    pub(crate) fn first_page_uri_links(&self) -> Result<Value> {
+        self.structural.first_page_uri_links()
+    }
     pub(crate) fn structure(&self,page:u64)->Result<Value>{
         let mut result=self.structural.index(page)?;
         self.verify()?;
@@ -182,6 +200,10 @@ impl Backend{
         self.verify()
     }
     pub(crate) fn raster(&mut self,page:u64,region:Option<[f64;4]>,dpi:u64,transparent:bool)->Result<(Vec<u8>,Value)>{
+        let (pixels, metadata) = self.raster_pixels(page, region, dpi, transparent)?;
+        Ok((encode_rgba_png(pixels.rgba.as_ref(), pixels.width, pixels.height)?, metadata))
+    }
+    pub(crate) fn raster_pixels(&mut self,page:u64,region:Option<[f64;4]>,dpi:u64,transparent:bool)->Result<(RasterPixels,Value)>{
         ensure!((72..=1200).contains(&dpi),"dpi must be an integer between 72 and 1200");
         let (index,geometry,bounds,m)=self.geometry(page)?;
         let scale=dpi as f32/72.;
@@ -234,8 +256,6 @@ impl Backend{
             }
         }
         let pixel_sha256=format!("{:x}",hash.finalize());
-        let mut bytes=Vec::new();
-        PngEncoder::new(&mut bytes).write_image(rgba,result.width,result.height,ExtendedColorType::Rgba8)?;
         let warnings:Vec<_>=result.warnings.iter().map(|w|format!("{w:?}")).collect();
         let f=f64::from(scale);
         let pixel_matrix=[m[0]*f,m[1]*f,m[2]*f,m[3]*f,m[4]*f-f64::from(px[0]),m[5]*f-f64::from(px[1])];
@@ -249,7 +269,7 @@ impl Backend{
             "warnings":warnings,"inspection_warnings":self.inspection_warnings,
             "visual_review":{"status":"pending","figure_completeness":"not_assessed"},"source_fidelity":"not_assessed",
             "evidence_boundary":BOUNDARY});
-        Ok((bytes,value))
+        Ok((RasterPixels {width:result.width,height:result.height,rgba:result.rgba},value))
     }
     pub fn render(&mut self,page:u64,region:Option<[f64;4]>,dpi:u64,destination:&Path)->Result<Value>{
         self.render_with_options(page,region,dpi,destination,false,false)

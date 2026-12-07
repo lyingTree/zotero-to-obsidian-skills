@@ -9,6 +9,44 @@ fn read_stdin(max_bytes:usize)->Result<String>{
     ensure!(buf.len()<=max_bytes,"stdin request exceeds {} byte budget",max_bytes);
     Ok(String::from_utf8(buf)?)
 }
+
+fn request_paths(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(PathBuf, Option<PathBuf>)> {
+    let mut args = args;
+    let mut request = None;
+    let mut output = None;
+    while let Some(arg) = args.next() {
+        let output_flag = matches!(arg.to_str(), Some("--output" | "-o"));
+        let inline_output = arg.to_str().and_then(|value| value.strip_prefix("--output="));
+        if output_flag || inline_output.is_some() {
+            ensure!(output.is_none(), "duplicate --output flag");
+            let path = if let Some(value) = inline_output {
+                PathBuf::from(value)
+            } else {
+                PathBuf::from(args.next().ok_or_else(|| anyhow!("--output requires a destination file path"))?)
+            };
+            ensure!(!path.as_os_str().is_empty(), "--output requires a nonempty destination file path");
+            output = Some(path);
+        } else {
+            ensure!(arg.to_str().is_none_or(|value| value == "-" || !value.starts_with('-')), "unexpected option; run `z2o --help` for usage");
+            ensure!(request.is_none(), "unexpected positional argument; run `z2o --help` for usage");
+            request = Some(PathBuf::from(arg));
+        }
+    }
+    Ok((request.ok_or_else(|| anyhow!("request file or '-' (stdin) required; run `z2o --help`"))?, output))
+}
+
+fn request_output(result: serde_json::Value, output: Option<PathBuf>) -> Result<serde_json::Value> {
+    let Some(path) = output else { return Ok(result) };
+    let name = path.file_name().ok_or_else(|| anyhow!("--output requires a file name"))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let dest = files::canonical(parent)?.join(name);
+    let mut bytes = serde_json::to_vec_pretty(&result)?;
+    bytes.push(b'\n');
+    pipeline::publish_replace(&dest, &bytes)?;
+    Ok(json!({"schema_version":1,"status":"saved_output","output":{
+        "path":path_text(&dest)?,"sha256":files::digest(&bytes),"bytes":bytes.len()}}))
+}
 fn usage_json()->serde_json::Value{
     json!({
         "schema_version":1,
@@ -18,7 +56,8 @@ fn usage_json()->serde_json::Value{
             "describe":"z2o describe                  List runtime identity and all registered operation names",
             "describe_op":"z2o describe <operation>      Show positional args, kwargs, and request_template for one operation",
             "describe_all":"z2o describe --all            Include schemas for every registered operation",
-            "stage":"z2o stage <workspace|preflight|prepare|draft-from-tex|check|link-bibliography|verify-pair|clean-pages> ...",
+            "stage":"z2o stage <workspace|preflight|prepare|prepare-item|assemble-source|finish-item|draft-from-tex|check|start-translation|translation-request|translation-batches|apply-translations|link-bibliography|verify-pair|clean-pages> ...",
+            "stage_request":"z2o stage <request-stage> <request.json | -> [--output <response.json>]",
             "invoke_file":"z2o invoke <request.json> [--output <response.json>]     Execute an operation from a UTF-8 JSON file",
             "invoke_stdin":"z2o invoke - [--output <response.json>]                  Execute an operation reading UTF-8 JSON from stdin",
             "package":"z2o package <source_root> <destination> [--ocr-bundle <ocr_dir>]",
@@ -110,19 +149,38 @@ fn run()->Result<serde_json::Value>{
                 return z2o_native::user_profile::stage_workspace(&project, run, existing.as_deref());
             }
             let operation = match stage {
-                "preflight" => "user_profile.preflight",
-                "prepare" => "prepare_source_inventory.prepare_paper",
-                "draft-from-tex" => "prepare_source_inventory.draft_from_tex",
-                "check" => "note_pipeline.process_markdown",
-                "link-bibliography" => "vault_library.match_zotero_catalogs",
-                "verify-pair" => "vault_publish.verify_bilingual_pair",
+                "prepare-item" | "assemble-source" | "finish-item" | "translation-request" | "translation-batches" | "apply-translations" => None,
+                "preflight" => Some("user_profile.preflight"),
+                "prepare" => Some("prepare_source_inventory.prepare_paper"),
+                "draft-from-tex" => Some("prepare_source_inventory.draft_from_tex"),
+                "check" => Some("note_pipeline.process_markdown"),
+                "start-translation" => Some("vault_publish.start_translation"),
+                "link-bibliography" => Some("vault_library.match_zotero_catalogs"),
+                "verify-pair" => Some("vault_publish.verify_bilingual_pair"),
                 _ => return Err(anyhow!("Unknown stage: {stage}")),
             };
-            let file = PathBuf::from(args.next().ok_or_else(|| anyhow!("Stage request file required"))?);
-            ensure!(args.next().is_none(), "Unexpected stage argument");
-            let request = pipeline::read_json(&file)?;
-            ensure!(request["operation"] == operation, "Request operation does not match stage");
-            invoke(request)
+            let (file, output) = request_paths(args)?;
+            let request = if file.as_os_str() == "-" {
+                let request = parse_json(&read_stdin(64 * 1024 * 1024)?)?;
+                ensure!(request.is_object(), "Expected a JSON object from stdin");
+                request
+            } else { pipeline::read_json(&file)? };
+            let result = if let Some(operation) = operation {
+                ensure!(request["operation"] == operation, "Request operation does not match stage");
+                invoke(request)
+            } else {
+                match stage {
+                    "prepare-item" => z2o_native::paper_item::prepare(&request),
+                    "assemble-source" => z2o_native::paper_item::assemble_source(&request),
+                    "finish-item" => z2o_native::paper_item::finish(&request),
+                    "translation-request" => {
+                        ensure!(request["schema_version"] == 1, "translation-request requires schema version 1");
+                        z2o_native::paper_translation::run(&request, false)
+                    }
+                    _ => z2o_native::paper_translation::run(&request, stage == "apply-translations"),
+                }
+            }?;
+            request_output(result, output)
         }
         Some("--version")=>{ensure!(args.next().is_none(),"unexpected argument");Ok(json!({"engine":"rust","version":format!("v{ENGINE_VERSION}"),"engine_version":ENGINE_VERSION}))}
         Some("verify-ocr-package")=>{
@@ -186,50 +244,14 @@ fn run()->Result<serde_json::Value>{
             if rest.len()==1 && matches!(rest[0].to_str(),Some("--help"|"-h")){
                 return Ok(invoke_help_json());
             }
-            let mut target:Option<std::ffi::OsString>=None;
-            let mut output_path:Option<PathBuf>=None;
-            let mut i=0usize;
-            while i<rest.len(){
-                let cur=&rest[i];
-                if matches!(cur.to_str(),Some("--output"|"-o")){
-                    ensure!(output_path.is_none(),"duplicate --output flag");
-                    let val=rest.get(i+1).ok_or_else(||anyhow!("--output requires a destination file path"))?;
-                    output_path=Some(PathBuf::from(val));
-                    i+=2;
-                    continue;
-                }
-                if let Some(val)=cur.to_str().and_then(|s|s.strip_prefix("--output=")){
-                    ensure!(output_path.is_none(),"duplicate --output flag");
-                    ensure!(!val.is_empty(),"--output requires a nonempty destination file path");
-                    output_path=Some(PathBuf::from(val));
-                    i+=1;
-                    continue;
-                }
-                ensure!(cur.to_str().is_none_or(|s|s=="-"||!s.starts_with('-')),"unexpected option in invoke; usage: z2o invoke <request.json | -> [--output <response.json>]");
-                ensure!(target.is_none(),"unexpected positional argument; usage: z2o invoke <request.json | -> [--output <response.json>]");
-                target=Some(cur.clone());
-                i+=1;
-            }
-            let target=target.ok_or_else(||anyhow!("request file or '-' (stdin) required; run `z2o invoke --help`"))?;
-            let text=if target.to_str()==Some("-"){
+            let (target, output_path) = request_paths(rest.into_iter())?;
+            let text=if target.as_os_str()=="-"{
                 read_stdin(64*1024*1024)?
             }else{
-                fs::read_to_string(PathBuf::from(&target))?
+                fs::read_to_string(target)?
             };
             let result=invoke(parse_json(&text)?)?;
-            if let Some(out_p)=output_path{
-                let name=out_p.file_name().ok_or_else(||anyhow!("--output requires a file name"))?;
-                let parent=out_p.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||std::path::Path::new("."));
-                fs::create_dir_all(parent)?;
-                let dest=files::canonical(parent)?.join(name);
-                let mut bytes=serde_json::to_vec_pretty(&result)?;
-                bytes.push(b'\n');
-                pipeline::publish_replace(&dest,&bytes)?;
-                let snap=files::snapshot(&dest)?;
-                Ok(json!({"schema_version":1,"status":"saved_output","output":{"path":path_text(&dest)?,"sha256":snap["sha256"],"bytes":snap["size"]}}))
-            }else{
-                Ok(result)
-            }
+            request_output(result, output_path)
         }
         _=>Err(anyhow!("unsupported command; run `z2o --help` for usage"))
     }

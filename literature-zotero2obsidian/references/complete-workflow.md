@@ -268,3 +268,42 @@ PDF 来源含实际页图和文字块；DOCX 来源含 `native_blocks`、`media_
 第一次自动检查就保存该次报告与被检查的候选版本。每次修复后，为旧报告的每个发现保留一条处置：原发现的 code 和位置、原文件绑定、实际处理理由、修改后文件绑定与复核定位。修复项用 `fixed` 描述实际修正；确属非问题项用 `not_an_issue` 解释依据。将这些历史处置与当前候选的非问题项分开保存。最终零提示只能说明当前扫描没有发现，不能替代已出现问题的处置记录。
 
 `records_ready` 只表示当前检查所需记录与源码条件已满足。`source_fidelity` 始终为 `not_assessed`，程序不认证译义、原文身份、图件完整性或记录者声明的真实性。执行者完成自己的实际对源核对后，才据各项证据报告文件结果。独立评审是复核，不承担补做执行者尚能完成的文件目标。
+
+## 旧阶段 PowerShell 驱动
+
+原文 `finish` 使用 `publication_role=source_note`，传入对源核实的 `source_title` 并回读保存 `summary.source_publication`。译前向 `start-translation` 传 `vault_root`、`source_publication`，按返回的 `translation_input` 哈希读取快照。译文 `finish` 传 `publication_role=translated_note` 及同一凭证。更新已发布版本时，同时传该版 `previous_publication`（前次的 `publication_receipt`）与前次回执的 `expected_existing_sha256`。
+
+在旧格式工作目录中使用 `scripts/run-paper-stage.ps1`。首轮 preflight 确认 Zotero 条目后，在项目根的 `.z2o_work` 下创建 `<年份>/<第一作者>/<附件资源桶>/<UTC 时间戳及随机后缀>`。年份或作者缺失时使用 `无年份` 或 `未知作者`。条目待确认时返回空 `work_dir` 和检索结果，确定条目后再传 `item_key`。已有工作目录通过 `-WorkDir` 复用。脚本校验 `-Runtime --version`，在工作目录的 `work/stage-runs` 为每次调用保存独立请求和结果，失败时返回诊断。
+
+```powershell
+$skill = '<已安装主技能绝对目录>'
+$exe   = '<ensure-runtime 返回的 z2o.exe 绝对路径>'
+$preflight = & "$skill/scripts/run-paper-stage.ps1" -Stage preflight -Runtime $exe -InputFile '<本次预检输入.json>' | ConvertFrom-Json
+$work = $preflight.work_dir
+& "$skill/scripts/run-paper-stage.ps1" -Stage prepare   -Runtime $exe -WorkDir $work -InputFile "$work/input-prepare.json"
+& "$skill/scripts/run-paper-stage.ps1" -Stage crop      -Runtime $exe -WorkDir $work -InputFile "$work/input-crop.json"
+& "$skill/scripts/run-paper-stage.ps1" -Stage finish    -Runtime $exe -WorkDir $work -InputFile "$work/input-finish.json" -Authorized
+```
+
+各阶段输入（`input-*.json`）：
+
+| Stage | 必需字段 | 说明 |
+|---|---|---|
+| finish | 合并 check、publish 输入，省略 acceptance_receipt。传 `link_bibliography: true` 时可选 `references_path` | 自动传递书目链接稿、规范化稿及检查回执 |
+| preflight | 无（可带 `query`/`item_key`） | 确认条目后返回 `work_dir`；重跑传原 `-WorkDir`。检查模板、附件目录和 `supplementary_candidates` |
+| prepare | `pdf_path` 和/或 `tex_target`，有 PDF 时可传 `render_crops:true` | 返回清稿、来源回执及裁区。启用裁图时，`crops` 返回拼图和优先核对项，完整媒体绑定在 `receipt` |
+| crop | `pdf_path`、`prepare_result` | 先在渲染前验证 prepare 证据回执自身 SHA-256，并按回执 `pdf_layout.source_file.sha256` 核对输入 PDF；再把全部批次文件中的区域逐项对回执 `crop_regions`，最后核对批次声明 SHA-256。任一不一致即停。多批各生成独立拼图 |
+| check | `candidate_path`、`prepare_result` | 本次 prepare 有 `tex_structure` 时核对 `path`/`sha256` 并构造 `contract.schema_version=1`；`tex_status` 表示有 TeX 但缺少绑定则停止，不降级为 PDF-only；固定 `compact`、`preflight_resources`、`resource_root`、`write_normalized_to`、`force_lf`、`convert_markdown_tables`、`strip_display_trailing_punctuation` |
+| publish | `vault_root`、`candidate_path`、`literature_relative`、`assets_relative`、`note_relative` | 需显式 `-Authorized`；可选 `acceptance_receipt`、`backup_root`、`asset_source_dir`、`report_output`、`expected_existing_sha256` |
+
+`prepare_result` 传本篇 prepare 的 `results` 所列文件，驱动自动解包。check 的 `summary.failed_checks` 给出机械检查代码和位置，`unresolved_items` 指向规范化阶段，`issues` 列出资源问题。候选路径和完整回执见 `summary.candidate` 与 `summary.receipt`。finish 的 `CHECK_BLOCKED`、`PUBLISH_BLOCKED` 在 `detail` 保留对应阶段结果。按诊断修复后再重跑。
+
+### Windows 启动器兼容参数
+
+Windows 启动器支持 `$requestJson | & $bootstrap -SkillFile $skill -Run @('invoke','-')`，也可用 `-InputText $requestJson`。多行管道输入按行拼接为 UTF-8。使用 `2> errors.txt` 保存诊断，使用 `$LASTEXITCODE` 读取退出码。需要保留子进程的原始字节或末尾换行时，传入 `-StderrFile $path`；PowerShell 5.1 的 `2>` 使用宿主的文本编码和行结束符。错误流中的诊断也会进入 `$Error`。指定 `-StderrFile` 后，本次调用的 stderr 只写该文件。启动器以 `Continue` 转发诊断，调用方使用 `-ErrorAction Stop` 或 `Continue` 均可获取 stdout 与原退出码。
+
+`-Run $null` 与 `-Run @()` 都传零个参数；`-Run @('')` 传一个空字符串。数组内的 `$null` 元素也各传一个空字符串。
+
+子进程只读取显式提供的 UTF-8 输入。管道忽略 `$null` 元素。省略管道或管道没有非 `$null` 元素（例如 `@() |`、`$() |`、`$null |`、`@($null) |`）时，采用显式的 `-InputText`，以保留调用方提供的文本；若也省略 `-InputText`，则传零字节，即使宿主 stdin 已重定向。管道含非 `$null` 元素（包括空字符串）时，使用管道文本；若同时指定 `-InputText`，启动器在启动子进程前将 `$LASTEXITCODE` 设为 1 并抛出终止错误。`-ErrorAction Continue` 和 `Stop` 均如此。
+
+主进程正常退出后，后台后代可继续运行。继承了 stdout、stderr 的后代会继续持有对应文件；默认的两个临时输出文件在最后一个句柄关闭后删除。

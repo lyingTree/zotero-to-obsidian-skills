@@ -80,6 +80,85 @@ fn inline_json(value:&Value)->Result<String>{
     Ok(serde_json::to_string(value)?)
 }
 fn newline(data:&[u8])->&[u8]{if data.windows(2).any(|w|w==b"\r\n"){b"\r\n"}else{b"\n"}}
+pub(crate) fn source_keywords(data: &[u8]) -> Result<Option<Vec<String>>> {
+    let parts = split(data)?;
+    let Some(payload) = parts.payload else { return Ok(None) };
+    let fields = mapping(Some(payload))?;
+    if !fields.contains_key("type") {
+        return Ok(None);
+    }
+    let words = fields.get("keywords").and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Source keywords must be a YAML list"))?;
+    words.iter().map(|word| word.as_str().map(str::to_owned)
+        .ok_or_else(|| anyhow!("Source keywords must be strings"))).collect::<Result<Vec<_>>>().map(Some)
+}
+
+/// Replace only literal, top-level entries generated for a source edition.
+/// Preserve the journal's confirmed name and every unmanaged YAML line.
+pub(crate) fn translate_managed(data: &[u8], keywords: &[String]) -> Result<Vec<u8>> {
+    let parts = split(data)?;
+    let payload = parts.payload.ok_or_else(|| anyhow!("Missing source properties"))?;
+    let mut expected = mapping(Some(payload))?;
+    let label = match expected.get("type").and_then(Value::as_str) {
+        Some("Journal Article") => "期刊论文",
+        Some("Conference Paper") => "会议论文",
+        Some("Thesis") => "学位论文",
+        Some("Preprint") => "预印本",
+        _ => bail!("Unsupported source property type"),
+    };
+    let mut replacements = [ ("type", "类型", json!(label)), ("year", "年份", Value::Null),
+        ("keywords", "关键词", json!(keywords)) ].to_vec();
+    if label == "期刊论文" {
+        replacements.push(("journal", "期刊名", Value::Null));
+    }
+    let mut source_values = Map::new();
+    for (key, localized, value) in &mut replacements {
+        let source = expected.remove(*key).ok_or_else(|| anyhow!("Missing source property {key}"))?;
+        match *key {
+            "year" => {
+                ensure!(source.is_null() || source.as_u64().is_some_and(|year| (1..=9999).contains(&year)), "Invalid source year");
+                *value = source.clone();
+            }
+            "keywords" => ensure!(source.as_array().is_some_and(|words| words.len() == keywords.len()), "Keyword count changed"),
+            "journal" => {
+                ensure!(source.is_null() || source.is_string(), "Invalid source journal");
+                *value = source.clone();
+            }
+            _ => {}
+        }
+        ensure!(expected.insert((*localized).into(), value.clone()).is_none(), "Conflicting source property {localized}");
+        source_values.insert((*key).into(), source);
+    }
+    let payload_start = payload.as_ptr() as usize - data.as_ptr() as usize;
+    let mut result = data[..payload_start].to_vec();
+    for row in lines(payload) {
+        let line = std::str::from_utf8(trimmed(row))?;
+        let entry = line.split_once(':').and_then(|(key, raw)| {
+            let key = key.trim_end();
+            let key = key.strip_prefix('"').and_then(|name| name.strip_suffix('"'))
+                .or_else(|| key.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))).unwrap_or(key);
+            replacements.iter().find(|(name, _, _)| *name == key).map(|row| (row, raw.trim()))
+        });
+        if let Some(((key, localized, value), raw)) = entry {
+            let original = source_values.remove(*key).ok_or_else(|| anyhow!("Repeated source property {key}"))?;
+            // Keep independent comments. Inline comments or multiline
+            // representations need a source-preserving structured edit.
+            ensure!((!raw.contains('#') || serde_json::from_str::<Value>(raw).is_ok())
+                && parse_yaml(row)?.get(*key) == Some(&original), "Cannot safely replace source property {key}");
+            result.extend_from_slice(format!("{localized}: {}", inline_json(value)?).as_bytes());
+            let ending = if row.ends_with(b"\r\n") { b"\r\n".as_slice() } else { b"\n".as_slice() };
+            result.extend_from_slice(ending);
+        } else {
+            result.extend_from_slice(row);
+        }
+    }
+    ensure!(source_values.is_empty(), "Cannot locate source properties: {}", source_values.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
+    result.extend_from_slice(&data[payload_start + payload.len()..]);
+    let after = split(&result)?;
+    ensure!(after.body == parts.body && mapping(after.payload)? == expected, "Localized properties changed unmanaged values or body");
+    Ok(result)
+}
+
 pub fn build(data:&[u8],item_type:&str,confirmed:&Value)->Result<Vec<u8>>{
     let parts=split(data)?;
     let fields=confirmed.as_object().ok_or_else(||anyhow!("confirmed fields must be an object"))?;

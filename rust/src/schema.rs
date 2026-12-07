@@ -1549,7 +1549,7 @@ const SCHEMAS: &[OpSchema] = &[
     },
     OpSchema {
         op: "prepare_source_inventory.prepare_paper",
-        summary: "One-shot source prep: auto-fetch TeX (when tex_target given), run cached/selective PDF layout + figure_candidates, and generate compact matched-glossary.md.",
+        summary: "Prepare TeX and PDF evidence, match the glossary, and optionally render evidence-bound crops in the same process.",
         args: &[req_arg("work_dir", "path")],
         kwargs: &[
             opt_kw("pdf_path", "path|null", "null"),
@@ -1559,6 +1559,7 @@ const SCHEMAS: &[OpSchema] = &[
             opt_kw("dpi", "integer", "150"),
             opt_kw("expected_pdf_sha256", "string|null", "null"),
             opt_kw("compact", "boolean", "false"),
+            opt_kw("render_crops", "boolean", "false"),
             opt_kw("arxiv_timeout_seconds", "integer", "60"),
         ],
     },
@@ -1648,6 +1649,7 @@ const SCHEMAS: &[OpSchema] = &[
             opt_kw("publication_role", "string", "standalone_markdown"),
             opt_kw("source_publication", "object|null", "null"),
             opt_kw("previous_publication", "object|null", "null"),
+            opt_kw("expected_media_sha256", "object|null", "null"),
         ],
     },
     OpSchema {

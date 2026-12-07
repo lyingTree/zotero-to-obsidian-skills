@@ -598,8 +598,7 @@ pub fn inspect_bundle(manifest:&Path,expected:&str)->Result<Value>{
     Ok(json!({"package_manifest":b.binding,"file_count":b.files.len(),"skill_count":SKILLS.len(),"ocr_bundled":ocr_bundled,"qualified":true,"boundary":BOUNDARY}))
 }
 fn skill_files(files:&FileMap,name:&str)->FileMap{
-    // A skill installed by Magpie never contains `runtime/`; those files are
-    // published into ~/.z2o by `publish_runtime`, not into the skill tree.
+    // publish_runtime installs runtime files into ~/.z2o separately.
     let prefix=format!("{name}/");
     files.iter().filter_map(|(p,r)|p.strip_prefix(&prefix).filter(|x|!x.starts_with("runtime/")&&!x.starts_with(STAGED)).map(|x|(x.to_owned(),r.clone()))).collect()
 }
